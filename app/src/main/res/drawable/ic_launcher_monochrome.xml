@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Single-color outlined vector for Android 13+ / Samsung One UI themed icons. -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M31,41 L31,34 Q31,31 34,31 L41,31 M67,31 L74,31 Q77,31 77,34 L77,41 M77,67 L77,74 Q77,77 74,77 L67,77 M41,77 L34,77 Q31,77 31,74 L31,67"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.2" />
+
+    <!-- Hollow document outline with folded corner crease. -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M42,36 L60,36 L69,45 L69,69 Q69,72 66,72 L42,72 Q39,72 39,69 L39,39 Q39,36 42,36 Z M60,36 L60,42 Q60,45 63,45 L69,45"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.8" />
+
+    <!-- Two airy text lines inside. -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M46,51.5 L62,51.5 M46,59 L57.5,59"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.8" />
+</vector>

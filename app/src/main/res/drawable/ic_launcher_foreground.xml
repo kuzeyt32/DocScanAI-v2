@@ -1,17 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Simple document glyph (placeholder branding). -->
+    <!-- Four rounded viewfinder corner brackets strictly inside safe circle [31..77]. -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M31,41 L31,34 Q31,31 34,31 L41,31 M67,31 L74,31 Q77,31 77,34 L77,41 M77,67 L77,74 Q77,77 74,77 L67,77 M41,77 L34,77 Q31,77 31,74 L31,67"
+        android:strokeColor="#A7F3D0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.2" />
+
+    <!-- Centered rounded document sheet. -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M38,28 h22 l12,12 v40 h-34 z" />
+        android:pathData="M42,36 L60,36 L69,45 L69,69 Q69,72 66,72 L42,72 Q39,72 39,69 L39,39 Q39,36 42,36 Z" />
+
+    <!-- Folded top-right dog-ear. -->
     <path
-        android:fillColor="#0B57D0"
-        android:pathData="M60,28 v12 h12 z" />
+        android:fillColor="#6EE7B7"
+        android:pathData="M60,36 L60,42 Q60,45 63,45 L69,45 Z" />
+
+    <!-- Clean rounded text lines. -->
     <path
-        android:strokeColor="#0B57D0"
-        android:strokeWidth="2.5"
-        android:pathData="M44,50 h20 M44,58 h20 M44,66 h14" />
+        android:fillColor="@android:color/transparent"
+        android:pathData="M45.5,48.5 L57.5,48.5 M45.5,55.5 L62.5,55.5 M45.5,62.5 L58.0,62.5"
+        android:strokeColor="#0E4F3C"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.6" />
 </vector>
