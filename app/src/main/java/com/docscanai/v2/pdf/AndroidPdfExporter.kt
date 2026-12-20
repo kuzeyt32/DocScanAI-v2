@@ -5,12 +5,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Matrix
-import android.graphics.Paint
-import android.graphics.RectF
-import android.graphics.pdf.PdfDocument
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -21,6 +16,7 @@ import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import com.docscanai.v2.data.PageSize
 import com.docscanai.v2.data.ScannedPage
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -29,24 +25,26 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Production [PdfExporter] built on the platform `android.graphics.pdf.PdfDocument`
+ * Production [PdfExporter] built on the pure-Kotlin streaming JPEG-in-PDF ([PdfJpegWriter])
  * (TECHNICAL_SPEC.md §8–§9).
  *
  * ### Rendering
  *  - One PDF page per [ScannedPage]; the processed image (`imageFile`) is used, honouring
  *    [ScannedPage.rotationDegrees].
  *  - Page sizes: [PageSize.A4] (595×842 pt), [PageSize.LETTER] (612×792 pt) and [PageSize.AUTO]
- *    (`"Fit"` — the page adopts the (rotated) image's own pixel size in points, drawn 1:1).
- *  - A4/Letter draw the bitmap uniformly scaled to fit a centred content rect inset by the
+ *    (`"Fit"` — preserves image aspect ratio with long edge normalized to A4 height, 842 pt).
+ *  - A4/Letter place the JPEG uniformly scaled inside a centred content rect inset by the
  *    configurable [PdfExportOptions.marginPt] (aspect preserved, never distorted).
- *  - Each bitmap is decoded with `inSampleSize` and precisely downscaled to a quality-derived
- *    maximum long edge (≈150–300 dpi for A4) and recycled immediately after `finishPage`, so memory
- *    stays flat regardless of page count.
+ *  - Each bitmap is decoded with `inSampleSize`, scaled to [PdfCompressionProfile.maxLongEdgePx],
+ *    compressed directly with [PdfCompressionProfile.jpegQuality] into `/Filter /DCTDecode`, and
+ *    recycled immediately so memory stays flat regardless of page count.
  *
  * ### Publishing (TECHNICAL_SPEC.md §8.1)
  *  - **API 29+:** insert a pending MediaStore row (`DISPLAY_NAME`, `MIME_TYPE=application/pdf`,
@@ -65,6 +63,26 @@ class AndroidPdfExporter(
 ) : PdfExporter {
 
     private val appContext: Context get() = context.applicationContext
+
+    override suspend fun estimateSizeBytes(
+        pages: List<ScannedPage>,
+        options: PdfExportOptions
+    ): Long = withContext(Dispatchers.IO) {
+        if (pages.isEmpty()) return@withContext 0L
+        val maxLongEdge = PdfCompressionProfile.maxLongEdgePx(options.quality)
+        val jpegQ = PdfCompressionProfile.jpegQuality(options.quality)
+        val indices = PdfCompressionProfile.sampleIndices(pages.size, maxSamples = 4)
+        if (indices.isEmpty()) return@withContext 0L
+
+        var totalSampleBytes = 0L
+        for (idx in indices) {
+            ensureActive()
+            val encoded = encodePageJpeg(pages[idx], maxLongEdge, jpegQ)
+            totalSampleBytes += encoded?.bytes?.size?.toLong() ?: 0L
+        }
+        val avgPageBytes = totalSampleBytes.toDouble() / indices.size.toDouble()
+        (avgPageBytes * pages.size).toLong() + PdfCompressionProfile.estimateOverheadBytes(pages.size)
+    }
 
     override suspend fun exportToStream(
         output: OutputStream,
@@ -104,84 +122,95 @@ class AndroidPdfExporter(
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * Streams a multi-page PDF for [pages] into [output]. Blocking; callers dispatch to IO.
-     * The [PdfDocument] is always closed in a `finally` block, and every decoded bitmap is recycled
-     * after its page is finished.
+     * Streams a multi-page JPEG-in-PDF (`DCTDecode`) for [pages] into [output]. Blocking; callers
+     * dispatch to IO. Every decoded bitmap is recycled immediately after JPEG compression.
      */
     private fun renderToStream(pages: List<ScannedPage>, options: PdfExportOptions, output: OutputStream) {
         require(pages.isNotEmpty()) { "Cannot write a PDF with no pages" }
-        val maxLongEdge = maxLongEdgeForQuality(options.quality)
-        val document = PdfDocument()
-        try {
-            pages.forEachIndexed { index, page ->
-                val pageNumber = index + 1
-                val bitmap = decodePageBitmap(page.imageFile, maxLongEdge, page.rotationDegrees)
-                if (bitmap == null) {
-                    // Unreadable/missing image: emit a blank A4 page so the page count is preserved
-                    // instead of aborting the whole export.
-                    Log.w(TAG, "Skipping unreadable page ${page.id} (${page.imageFile})")
-                    drawBlankPage(document, pageNumber)
-                } else {
-                    try {
-                        drawBitmapPage(document, bitmap, options, pageNumber)
-                    } finally {
-                        if (!bitmap.isRecycled) bitmap.recycle()
-                    }
-                }
+        val maxLongEdge = PdfCompressionProfile.maxLongEdgePx(options.quality)
+        val jpegQ = PdfCompressionProfile.jpegQuality(options.quality)
+
+        PdfJpegWriter.writePdf(output, pages.size) { index ->
+            val page = pages[index]
+            val enc = encodePageJpeg(page, maxLongEdge, jpegQ)
+            if (enc == null) {
+                // Unreadable/missing image: emit a blank A4 page so the page count is preserved
+                // instead of aborting the whole export.
+                Log.w(TAG, "Skipping unreadable page ${page.id} (${page.imageFile})")
+                JpegPage(
+                    pageWidthPt = A4_WIDTH_PT,
+                    pageHeightPt = A4_HEIGHT_PT,
+                    drawLeftPt = 0f,
+                    drawBottomPt = 0f,
+                    drawWidthPt = 0f,
+                    drawHeightPt = 0f,
+                    imgWidthPx = 0,
+                    imgHeightPx = 0,
+                    jpegBytes = null
+                )
+            } else {
+                val (pageW, pageH) = resolvePageSize(options.pageSize, enc.widthPx, enc.heightPx)
+                val margin = if (options.pageSize == PageSize.AUTO) 0f else options.marginPt.coerceAtLeast(0f)
+                val contentW = (pageW - 2f * margin).coerceAtLeast(1f)
+                val contentH = (pageH - 2f * margin).coerceAtLeast(1f)
+                // Uniform scale => aspect ratio preserved (no distortion). Centre within the content rect.
+                val scale = min(contentW / enc.widthPx, contentH / enc.heightPx)
+                val drawW = enc.widthPx * scale
+                val drawH = enc.heightPx * scale
+                val drawLeft = margin + (contentW - drawW) / 2f
+                val drawBottom = margin + (contentH - drawH) / 2f
+                JpegPage(
+                    pageWidthPt = pageW,
+                    pageHeightPt = pageH,
+                    drawLeftPt = drawLeft,
+                    drawBottomPt = drawBottom,
+                    drawWidthPt = drawW,
+                    drawHeightPt = drawH,
+                    imgWidthPx = enc.widthPx,
+                    imgHeightPx = enc.heightPx,
+                    jpegBytes = enc.bytes
+                )
             }
-            document.writeTo(output)
-        } finally {
-            document.close()
         }
     }
 
-    /** Vectors a single image page, scaled to fit the target paper with a centred margin. */
-    private fun drawBitmapPage(
-        document: PdfDocument,
-        bitmap: Bitmap,
-        options: PdfExportOptions,
-        pageNumber: Int
-    ) {
-        val (pageWidth, pageHeight) = resolvePageSize(options.pageSize, bitmap)
-        val margin = if (options.pageSize == PageSize.AUTO) 0f else options.marginPt.coerceAtLeast(0f)
+    private data class EncodedJpeg(
+        val widthPx: Int,
+        val heightPx: Int,
+        val bytes: ByteArray
+    )
 
-        val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
-        val page = document.startPage(pageInfo)
-        val canvas: Canvas = page.canvas
-        canvas.drawColor(Color.WHITE)
-
-        val contentWidth = (pageWidth - 2f * margin).coerceAtLeast(1f)
-        val contentHeight = (pageHeight - 2f * margin).coerceAtLeast(1f)
-        // Uniform scale => aspect ratio preserved (no distortion). Centre within the content rect.
-        val scale = min(contentWidth / bitmap.width, contentHeight / bitmap.height)
-        val drawWidth = bitmap.width * scale
-        val drawHeight = bitmap.height * scale
-        val left = margin + (contentWidth - drawWidth) / 2f
-        val top = margin + (contentHeight - drawHeight) / 2f
-
-        val dest = RectF(left, top, left + drawWidth, top + drawHeight)
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
-        canvas.drawBitmap(bitmap, null, dest, paint)
-        document.finishPage(page)
-    }
-
-    private fun drawBlankPage(document: PdfDocument, pageNumber: Int) {
-        val pageInfo = PdfDocument.PageInfo.Builder(A4_WIDTH_PT, A4_HEIGHT_PT, pageNumber).create()
-        val page = document.startPage(pageInfo)
-        page.canvas.drawColor(Color.WHITE)
-        document.finishPage(page)
+    private fun encodePageJpeg(
+        page: ScannedPage,
+        maxLongEdge: Int,
+        jpegQuality: Int
+    ): EncodedJpeg? {
+        val bitmap = decodePageBitmap(page.imageFile, maxLongEdge, page.rotationDegrees) ?: return null
+        return try {
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+            EncodedJpeg(bitmap.width, bitmap.height, out.toByteArray())
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
     }
 
     /**
      * Resolves the PDF page size in points (1 pt = 1/72").
      * - A4 → 595×842 pt
      * - Letter → 612×792 pt
-     * - AUTO ("Fit") → the (already rotated) bitmap's pixel dimensions in points (drawn 1:1).
+     * - AUTO ("Fit") → preserves image aspect ratio with long edge normalized to A4 height (842 pt)
+     *   so physical page dimensions stay consistent across quality settings.
      */
-    private fun resolvePageSize(size: PageSize, bitmap: Bitmap): Pair<Int, Int> = when (size) {
+    private fun resolvePageSize(size: PageSize, imgWidthPx: Int, imgHeightPx: Int): Pair<Int, Int> = when (size) {
         PageSize.A4 -> A4_WIDTH_PT to A4_HEIGHT_PT
         PageSize.LETTER -> LETTER_WIDTH_PT to LETTER_HEIGHT_PT
-        PageSize.AUTO -> bitmap.width.coerceAtLeast(1) to bitmap.height.coerceAtLeast(1)
+        PageSize.AUTO -> {
+            val longEdge = max(imgWidthPx, imgHeightPx).coerceAtLeast(1)
+            val scale = A4_HEIGHT_PT.toFloat() / longEdge.toFloat()
+            (imgWidthPx * scale).roundToInt().coerceAtLeast(1) to
+                (imgHeightPx * scale).roundToInt().coerceAtLeast(1)
+        }
     }
 
     /**
@@ -233,17 +262,6 @@ class AndroidPdfExporter(
             longEdge /= 2
         }
         return sample
-    }
-
-    /**
-     * Maps the 0–100 [quality] hint onto a maximum long edge. 100 → 2480 px (~300 dpi on A4),
-     * 10 → 1240 px (~150 dpi). This is the dominant lever for PDF size with [PdfDocument], which
-     * stores the drawn raster itself.
-     */
-    private fun maxLongEdgeForQuality(quality: Int): Int {
-        val clamped = quality.coerceIn(10, 100)
-        val fraction = (clamped - 10).toFloat() / 90f
-        return (MIN_LONG_EDGE + ((MAX_LONG_EDGE - MIN_LONG_EDGE) * fraction)).toInt()
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -440,10 +458,6 @@ class AndroidPdfExporter(
         private const val A4_HEIGHT_PT = 842
         private const val LETTER_WIDTH_PT = 612
         private const val LETTER_HEIGHT_PT = 792
-
-        // Raster cap range (long edge, px). ~300 dpi on A4 at the top end.
-        private const val MAX_LONG_EDGE = 2480
-        private const val MIN_LONG_EDGE = 1240
 
         /** Fallback chain for the API 29+ MediaStore path (TECHNICAL_SPEC.md §8.1). */
         private val MEDIASTORE_DIRECTORIES = listOf(

@@ -1,5 +1,6 @@
 package com.docscanai.v2.ui.screens.export
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,10 +33,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,10 +59,15 @@ import com.docscanai.v2.pdf.PdfExportOptions
 import com.docscanai.v2.pdf.PdfExportResult
 import com.docscanai.v2.ui.components.PdfIntents
 import com.docscanai.v2.ui.session.ScanSessionViewModel
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 /**
  * PDF options + save (TECHNICAL_SPEC.md §6.1/§8/§9).
@@ -86,8 +94,32 @@ fun ExportPdfScreen(
     var pageSize by rememberSaveable { mutableStateOf(PageSize.A4) }
     var marginsEnabled by rememberSaveable { mutableStateOf(true) }
     var quality by rememberSaveable { mutableStateOf(DEFAULT_QUALITY) }
+    var sourceTotalBytes by remember { mutableStateOf(0L) }
+    var estimatedBytes by remember { mutableStateOf<Long?>(null) }
+    var estimating by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<PdfExportResult?>(null) }
+
+    LaunchedEffect(document.pages) {
+        sourceTotalBytes = withContext(Dispatchers.IO) {
+            document.pages.sumOf { File(it.imageFile).length() }
+        }
+    }
+
+    LaunchedEffect(document.pages, quality) {
+        if (document.pages.isEmpty()) {
+            estimatedBytes = null
+            estimating = false
+            return@LaunchedEffect
+        }
+        estimating = true
+        delay(150L)
+        estimatedBytes = ServiceLocator.pdfExporter.estimateSizeBytes(
+            document.pages,
+            PdfExportOptions(pageSize = pageSize, quality = quality)
+        )
+        estimating = false
+    }
 
     fun startExport() {
         if (exporting) return
@@ -167,20 +199,100 @@ fun ExportPdfScreen(
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Quality", style = MaterialTheme.typography.titleSmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Quality", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "${quality}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         SelectableChip("High", quality == 90) { quality = 90 }
                         SelectableChip("Medium", quality == 70) { quality = 70 }
                         SelectableChip("Low", quality == 50) { quality = 50 }
+                        SelectableChip("Tiny", quality == 30) { quality = 30 }
                     }
+                    Slider(
+                        value = quality.toFloat(),
+                        onValueChange = { quality = it.roundToInt() },
+                        valueRange = 25f..95f,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
 
-                Text(
-                    text = if (document.pageCount == 1) "1 page  •  ${pageSizeLabel(pageSize)}"
-                    else "${document.pageCount} pages  •  ${pageSizeLabel(pageSize)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (document.pageCount == 1) "1 page  •  ${pageSizeLabel(pageSize)}"
+                            else "${document.pageCount} pages  •  ${pageSizeLabel(pageSize)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Estimated PDF size", style = MaterialTheme.typography.bodyMedium)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (estimating) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    Text(
+                                        text = estimatedBytes?.let {
+                                            "~${PdfIntents.formatFileSize(it)}"
+                                        } ?: "Estimating…",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                } else {
+                                    Text(
+                                        text = estimatedBytes?.let {
+                                            "~${PdfIntents.formatFileSize(it)}"
+                                        } ?: "—",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                        if (sourceTotalBytes > 0L) {
+                            val est = estimatedBytes
+                            val reduction = if (!estimating && est != null && est < sourceTotalBytes) {
+                                val pct = ((sourceTotalBytes - est) * 100L) / sourceTotalBytes
+                                "  •  ~${pct}% smaller"
+                            } else {
+                                ""
+                            }
+                            Text(
+                                text = "Source pages: ${PdfIntents.formatFileSize(sourceTotalBytes)}$reduction",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
 
                 if (exporting) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

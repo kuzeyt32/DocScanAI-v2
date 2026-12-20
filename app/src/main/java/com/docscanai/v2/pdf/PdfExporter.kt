@@ -9,12 +9,11 @@ import java.io.OutputStream
  * PDF export configuration (TECHNICAL_SPEC.md §9).
  *
  * @param pageSize target paper size. [PageSize.AUTO] is surfaced in the UI as **"Fit"** and makes
- *   every PDF page adopt the (rotated) image's own aspect ratio.
- * @param quality 0–100 hint that drives the maximum raster resolution used per page (higher = more
- *   detail, larger file). See [AndroidPdfExporter.maxLongEdgeForQuality].
+ *   every PDF page adopt the (rotated) image's own aspect ratio (long edge normalized to A4 height).
+ * @param quality 20–100 hint that drives both the maximum raster resolution and JPEG encoder quality
+ *   used per page (higher = more detail, larger file). See [PdfCompressionProfile].
  * @param fileName explicit file name; when null the exporter generates `Scan_yyyyMMdd_HHmmss.pdf`.
- * @param title document title metadata. NOTE: the platform `android.graphics.pdf.PdfDocument` API
- *   does not expose document-info setters, so this is currently recorded but not written.
+ * @param title document title metadata (reserved for future info dictionary support).
  * @param marginPt uniform margin (in PDF points, 1/72") applied on A4/Letter pages. Ignored for
  *   [PageSize.AUTO] (a Fit page is exactly the image, so there is nothing to inset).
  */
@@ -59,16 +58,23 @@ sealed interface PdfExportResult {
  * MediaStore.
  *
  * Contract (TECHNICAL_SPEC.md §8–§9, ARCHITECTURE.md §3):
- *  - Uses the platform `android.graphics.pdf.PdfDocument` (no third-party dependency).
- *  - Pages are drawn one at a time; bitmaps are decoded with `inSampleSize` and recycled after each
- *    page to bound memory even for multi-hundred-page documents.
+ *  - Uses the pure-Kotlin streaming PDF 1.4 JPEG-in-PDF ([PdfJpegWriter]) with `/Filter /DCTDecode`
+ *    (no third-party dependency).
+ *  - Pages are encoded one at a time; bitmaps are decoded with `inSampleSize` and recycled after
+ *    each page to bound memory even for multi-hundred-page documents.
  *  - Publish order: `Documents/DocScanAI` → `Downloads/DocScanAI` → `DCIM/DocScanAI` →
  *    app-specific external dir; API 26–28 uses the legacy `File` + `MediaScanner` path.
  *
- * The concrete implementation is [AndroidPdfExporter]; both methods are safe to call from any thread
+ * The concrete implementation is [AndroidPdfExporter]; all methods are safe to call from any thread
  * and dispatch their blocking work to `Dispatchers.IO`.
  */
 interface PdfExporter {
+
+    /** Estimates the exported PDF size in bytes for [pages] using [options]. */
+    suspend fun estimateSizeBytes(
+        pages: List<ScannedPage>,
+        options: PdfExportOptions
+    ): Long
 
     /** Renders the page images (in order) into a PDF written to [output]. */
     suspend fun exportToStream(
