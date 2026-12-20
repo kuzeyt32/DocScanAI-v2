@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import com.docscanai.v2.core.util.BitmapUtils
 import com.docscanai.v2.core.util.Diag
+import com.docscanai.v2.data.EnhancementMode
 import com.docscanai.v2.data.PageEnhanceSettings
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
@@ -50,6 +51,7 @@ class ScanPipeline(
         source: Bitmap,
         manualQuadOverride: Quad? = null,
         enhancement: PageEnhanceSettings,
+        saveRaw: Boolean = true,
         onStage: ((PipelineStage) -> Unit)? = null
     ): ScannedPage = withContext(dispatcher) {
         val pageId = UUID.randomUUID().toString()
@@ -117,8 +119,9 @@ class ScanPipeline(
             }
 
             report(PipelineStage.WARPING, onStage)
-            val warped: Bitmap = if (!detectedOk) {
-                Diag.log("Warp", "skipped (no confident detection)")
+            val skipWarp = enhancement.mode == EnhancementMode.UNCUT || !detectedOk
+            val warped: Bitmap = if (skipWarp) {
+                Diag.log("Warp", if (enhancement.mode == EnhancementMode.UNCUT) "skipped (uncut mode)" else "skipped (no confident detection)")
                 working
             } else try {
                 val out = dewarpProcessor.dewarp(working, workingQuad)
@@ -138,7 +141,11 @@ class ScanPipeline(
             }
 
             report(PipelineStage.STORING, onStage)
-            val rawSaved = runCatching { BitmapUtils.saveJpeg(source, rawFile, 92) }.getOrDefault(false)
+            val rawSaved = if (saveRaw) {
+                runCatching { BitmapUtils.saveJpeg(source, rawFile, 92) }.getOrDefault(false)
+            } else {
+                false
+            }
             val pageSaved = runCatching { BitmapUtils.saveJpeg(enhanced, pageFile, 92) }.getOrDefault(false)
             val thumbPath: String? = try {
                 val thumb = BitmapUtils.createThumbnail(enhanced, THUMB_LONG_EDGE)
@@ -172,7 +179,7 @@ class ScanPipeline(
         } catch (t: Throwable) {
             Diag.logThrowable("Pipeline", t)
             report(PipelineStage.FAILED, onStage)
-            runCatching { BitmapUtils.saveJpeg(source, rawFile, 92) }
+            if (saveRaw) runCatching { BitmapUtils.saveJpeg(source, rawFile, 92) }
             ScannedPage(
                 id = pageId,
                 imageFile = rawFile.absolutePath,

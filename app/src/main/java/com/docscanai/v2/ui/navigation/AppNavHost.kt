@@ -76,7 +76,8 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
             PageViewerScreen(
                 viewModel = sessionViewModel,
                 startPageId = backStackEntry.arguments?.getString(Routes.ARG_PAGE_ID).orEmpty(),
-                onClose = { navController.popBackStack() }
+                onClose = { navController.popBackStack() },
+                onEditPage = { pageId -> navController.navigate(Routes.editPage(pageId)) }
             )
         }
 

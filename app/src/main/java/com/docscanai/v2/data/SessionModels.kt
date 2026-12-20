@@ -4,6 +4,7 @@ import java.util.UUID
 
 /** Enhancement / clean-up mode. */
 enum class EnhancementMode(val id: String) {
+    UNCUT("uncut"),
     ORIGINAL("original"),
     ENHANCED("enhanced"),
     BW("bw");

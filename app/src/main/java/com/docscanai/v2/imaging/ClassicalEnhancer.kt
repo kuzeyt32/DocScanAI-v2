@@ -33,9 +33,9 @@ class ClassicalEnhancer : Enhancer {
         val start = System.currentTimeMillis()
         Diag.stageEnter("Enhance", "mode=${settings.mode.id} ${Diag.describe(source)}")
 
-        if (settings.mode == EnhancementMode.ORIGINAL) {
+        if (settings.mode == EnhancementMode.ORIGINAL || settings.mode == EnhancementMode.UNCUT) {
             val out = source.copy(Bitmap.Config.ARGB_8888, false) ?: source
-            Diag.stageExit("Enhance", System.currentTimeMillis() - start, "mode=original")
+            Diag.stageExit("Enhance", System.currentTimeMillis() - start, "mode=${settings.mode.id}")
             return out
         }
 

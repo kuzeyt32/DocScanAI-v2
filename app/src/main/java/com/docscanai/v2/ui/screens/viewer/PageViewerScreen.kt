@@ -20,10 +20,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -152,7 +155,8 @@ internal fun viewerClampOffset(
 fun PageViewerScreen(
     viewModel: ScanSessionViewModel,
     startPageId: String,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onEditPage: ((String) -> Unit)? = null
 ) {
     val document by viewModel.document.collectAsStateWithLifecycle()
     val pages = document.pages
@@ -166,7 +170,7 @@ fun PageViewerScreen(
     LaunchedEffect(Unit) { Diag.log("Viewer", "open page=$startPageId pages=${pages.size}") }
     DisposableEffect(Unit) { onDispose { Diag.log("Viewer", "close") } }
 
-    PageViewerContent(pages = pages, startIndex = startIndex, onClose = onClose)
+    PageViewerContent(pages = pages, startIndex = startIndex, onClose = onClose, onEditPage = onEditPage)
 }
 
 /**
@@ -178,7 +182,8 @@ fun PageViewerContent(
     pages: List<ScannedPage>,
     startIndex: Int,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onEditPage: ((String) -> Unit)? = null
 ) {
     // Hardware/gesture back returns to the previous screen (navigation pop), preserving session.
     BackHandler(onBack = onClose)
@@ -252,6 +257,18 @@ fun PageViewerContent(
                     modifier = Modifier.testTag(ViewerTags.PAGE_INDICATOR)
                 )
                 Spacer(Modifier.weight(1f))
+                if (onEditPage != null && currentPage != null) {
+                    TextButton(onClick = { onEditPage(currentPage.id) }) {
+                        Icon(
+                            imageVector = Icons.Filled.Crop,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Crop / Edit", color = Color.White)
+                    }
+                }
                 if (rawAvailable) {
                     TextButton(
                         onClick = { showRaw = !showRaw },

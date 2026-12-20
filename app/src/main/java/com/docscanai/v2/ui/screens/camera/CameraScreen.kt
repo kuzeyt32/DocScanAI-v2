@@ -558,7 +558,12 @@ private fun CameraControls(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ControlToggle(enhancementMode != EnhancementMode.ORIGINAL, Icons.Filled.AutoFixHigh, enhancementLabel(enhancementMode), onCycleEnhancement)
+            ControlToggle(
+                enhancementMode == EnhancementMode.ENHANCED || enhancementMode == EnhancementMode.BW,
+                Icons.Filled.AutoFixHigh,
+                enhancementLabel(enhancementMode),
+                onCycleEnhancement
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(onClick = onImport, enabled = importEnabled) { Text("Import") }
                 OutlinedButton(onClick = onOpenReview) { Text("Review") }
@@ -623,6 +628,7 @@ private fun openAppSettings(context: Context) {
 }
 
 private fun enhancementLabel(mode: EnhancementMode): String = when (mode) {
+    EnhancementMode.UNCUT -> "Uncut"
     EnhancementMode.ORIGINAL -> "Original"
     EnhancementMode.ENHANCED -> "Enhanced"
     EnhancementMode.BW -> "B&W"
@@ -631,7 +637,8 @@ private fun enhancementLabel(mode: EnhancementMode): String = when (mode) {
 private fun nextMode(mode: EnhancementMode): EnhancementMode = when (mode) {
     EnhancementMode.ORIGINAL -> EnhancementMode.ENHANCED
     EnhancementMode.ENHANCED -> EnhancementMode.BW
-    EnhancementMode.BW -> EnhancementMode.ORIGINAL
+    EnhancementMode.BW -> EnhancementMode.UNCUT
+    EnhancementMode.UNCUT -> EnhancementMode.ORIGINAL
 }
 
 private const val MAX_IMPORT_ITEMS = 20

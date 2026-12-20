@@ -3,6 +3,7 @@ package com.docscanai.v2.ui.screens.edit
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.RotateLeft
@@ -46,8 +48,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -180,30 +184,46 @@ fun PageEditScreen(
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                FilterChip(
-                    selected = !adjustCorners && !showProcessed,
-                    onClick = { adjustCorners = false; showProcessed = false; cropError = null },
-                    label = { Text("Before") }
-                )
                 FilterChip(
                     selected = !adjustCorners && showProcessed,
                     onClick = { adjustCorners = false; showProcessed = true; cropError = null },
                     label = { Text("After") }
                 )
                 FilterChip(
+                    selected = !adjustCorners && !showProcessed,
+                    onClick = { adjustCorners = false; showProcessed = false; cropError = null },
+                    label = { Text("Before") }
+                )
+                FilterChip(
                     selected = adjustCorners,
                     onClick = { adjustCorners = !adjustCorners; cropError = null },
                     leadingIcon = { Icon(Icons.Filled.Crop, contentDescription = null) },
-                    label = { Text("Adjust corners") }
+                    label = { Text("Crop") }
                 )
             }
 
             if (adjustCorners) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = {
+                            val rw = rawSize.first.toFloat()
+                            val rh = rawSize.second.toFloat()
+                            cropError = null
+                            draftCorners = listOf(
+                                Point(0f, 0f),
+                                Point(rw, 0f),
+                                Point(rw, rh),
+                                Point(0f, rh)
+                            )
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Full") }
+
                     OutlinedButton(
                         enabled = !busy,
                         onClick = {
@@ -217,7 +237,7 @@ fun PageEditScreen(
                             }
                         },
                         modifier = Modifier.weight(1f)
-                    ) { Text("Auto detect") }
+                    ) { Text("Auto") }
 
                     Button(
                         enabled = !busy,
@@ -250,7 +270,7 @@ fun PageEditScreen(
                             }
                         },
                         modifier = Modifier.weight(1f)
-                    ) { Text("Apply crop") }
+                    ) { Text("Apply") }
                 }
                 if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             } else {
@@ -274,17 +294,19 @@ fun PageEditScreen(
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Enhancement", style = MaterialTheme.typography.titleSmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Mode", style = MaterialTheme.typography.titleSmall)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         EnhancementMode.entries.forEach { mode ->
                             FilterChip(
-                                selected = document.enhancementMode == mode,
+                                selected = page.enhancement.mode == mode,
                                 enabled = !busy,
                                 onClick = {
-                                    viewModel.setEnhancementMode(mode)
                                     busy = true
                                     scope.launch {
-                                        viewModel.reEnhance(pageId, redetect = false)
+                                        viewModel.setPageEnhancementMode(pageId, mode)
                                         showProcessed = true
                                         busy = false
                                     }
@@ -337,9 +359,9 @@ private fun CornerCropEditor(
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
-    val touchRadiusPx = with(density) { 44.dp.toPx() }
-    val handleRadiusPx = with(density) { 12.dp.toPx() }
-    val innerDotPx = with(density) { 5.dp.toPx() }
+    val touchRadiusPx = with(density) { 52.dp.toPx() }
+    val handleRadiusPx = with(density) { 14.dp.toPx() }
+    val innerDotPx = with(density) { 6.dp.toPx() }
 
     BoxWithConstraints(modifier = modifier, contentAlignment = Alignment.Center) {
         val boxW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
@@ -403,14 +425,21 @@ private fun CornerCropEditor(
         ) {
             val pts = corners.map(::toCanvas)
             if (pts.size == 4) {
-                val path = Path().apply {
+                val quadPath = Path().apply {
                     moveTo(pts[0].x, pts[0].y)
                     lineTo(pts[1].x, pts[1].y)
                     lineTo(pts[2].x, pts[2].y)
                     lineTo(pts[3].x, pts[3].y)
                     close()
                 }
-                drawPath(path, color = Color(0xFF00E5FF), style = Stroke(width = 6f))
+                val imageRectPath = Path().apply {
+                    addRect(Rect(fit.left, fit.top, fit.left + fit.width, fit.top + fit.height))
+                }
+                val scrimPath = Path().apply {
+                    op(imageRectPath, quadPath, PathOperation.Difference)
+                }
+                drawPath(scrimPath, color = Color.Black.copy(alpha = 0.45f))
+                drawPath(quadPath, color = Color(0xFF00E5FF), style = Stroke(width = 6f))
                 pts.forEachIndexed { idx, center ->
                     val fill = if (idx == activeIndex) Color(0xFF66E08A) else Color(0xFF00E5FF)
                     drawCircle(color = fill, radius = handleRadiusPx, center = center)
@@ -422,6 +451,7 @@ private fun CornerCropEditor(
 }
 
 private fun enhancementLabel(mode: EnhancementMode): String = when (mode) {
+    EnhancementMode.UNCUT -> "Uncut"
     EnhancementMode.ORIGINAL -> "Original"
     EnhancementMode.ENHANCED -> "Enhanced"
     EnhancementMode.BW -> "B&W"

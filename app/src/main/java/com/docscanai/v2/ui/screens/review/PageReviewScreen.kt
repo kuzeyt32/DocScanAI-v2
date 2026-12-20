@@ -1,6 +1,7 @@
 package com.docscanai.v2.ui.screens.review
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -104,12 +106,17 @@ fun PageReviewScreen(
                     tint = MaterialTheme.colorScheme.primary
                 )
                 Text("Enhance:", style = MaterialTheme.typography.bodyMedium)
-                EnhancementMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = document.enhancementMode == mode,
-                        onClick = { viewModel.setEnhancementMode(mode) },
-                        label = { Text(enhancementLabel(mode)) }
-                    )
+                Row(
+                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    EnhancementMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = document.enhancementMode == mode,
+                            onClick = { viewModel.setEnhancementMode(mode) },
+                            label = { Text(enhancementLabel(mode)) }
+                        )
+                    }
                 }
             }
 
@@ -192,13 +199,15 @@ private fun ReviewPageRow(
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text("Page ${index + 1}", style = MaterialTheme.typography.bodyLarge)
-                if (page.rotationDegrees != 0) {
-                    Text(
-                        text = "Rotated ${page.rotationDegrees}°",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                val subtitle = buildString {
+                    append(enhancementLabel(page.enhancement.mode))
+                    if (page.rotationDegrees != 0) append(" • ${page.rotationDegrees}°")
                 }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             IconButton(onClick = onMoveUp, enabled = index > 0) {
                 Icon(Icons.Filled.ArrowUpward, contentDescription = "Move up")
@@ -236,6 +245,7 @@ private fun movePage(
 }
 
 private fun enhancementLabel(mode: EnhancementMode): String = when (mode) {
+    EnhancementMode.UNCUT -> "Uncut"
     EnhancementMode.ORIGINAL -> "Original"
     EnhancementMode.ENHANCED -> "Enhanced"
     EnhancementMode.BW -> "B&W"

@@ -92,8 +92,8 @@ class ScanSessionViewModel(
         }
     }
 
-    /** Re-warps and enhances an existing page using explicit user-dragged [corners]. */
-    suspend fun reCropWithCorners(pageId: String, corners: Quad): ScannedPage? {
+    /** Updates a single page's enhancement mode (`Uncut` / `Original` / `Enhanced` / `B&W`) without changing other pages. */
+    suspend fun setPageEnhancementMode(pageId: String, mode: EnhancementMode): ScannedPage? {
         val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
         val rawPath = page.rawFile ?: page.imageFile
         val bitmap = withContext(Dispatchers.IO) {
@@ -104,8 +104,43 @@ class ScanSessionViewModel(
             val reprocessed = pipeline.process(
                 sessionId = session.sessionId,
                 source = bitmap,
+                manualQuadOverride = page.corners,
+                enhancement = page.enhancement.copy(mode = mode),
+                saveRaw = false
+            )
+            val updated = page.copy(
+                imageFile = reprocessed.imageFile,
+                thumbnailFile = reprocessed.thumbnailFile,
+                enhancement = reprocessed.enhancement,
+                corners = page.corners
+            )
+            repository.updatePage(pageId) { updated }
+            updated
+        } catch (t: Throwable) {
+            Diag.logThrowable("ViewModel", t)
+            _processingError.value = "Mode change failed. [${t.message ?: t.javaClass.simpleName}]"
+            null
+        } finally {
+            runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
+        }
+    }
+
+    /** Re-warps and enhances an existing page using explicit user-dragged [corners]. */
+    suspend fun reCropWithCorners(pageId: String, corners: Quad): ScannedPage? {
+        val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
+        val rawPath = page.rawFile ?: page.imageFile
+        val bitmap = withContext(Dispatchers.IO) {
+            runCatching { BitmapFactory.decodeFile(rawPath) }.getOrNull()
+        } ?: return null
+        return try {
+            val session = repository.document.value
+            val targetMode = if (page.enhancement.mode == EnhancementMode.UNCUT) EnhancementMode.ORIGINAL else page.enhancement.mode
+            val reprocessed = pipeline.process(
+                sessionId = session.sessionId,
+                source = bitmap,
                 manualQuadOverride = corners,
-                enhancement = page.enhancement.copy(mode = session.enhancementMode)
+                enhancement = page.enhancement.copy(mode = targetMode),
+                saveRaw = false
             )
             val updated = page.copy(
                 imageFile = reprocessed.imageFile,
@@ -127,8 +162,8 @@ class ScanSessionViewModel(
     /**
      * Re-runs enhancement from the raw capture.
      *
-     * When [redetect] is `false` (default when switching enhancement mode), preserves existing
-     * user/detected corners. When `true` ("Auto detect"), re-runs FairScan on the full raw image.
+     * When [redetect] is `false`, preserves existing user/detected corners. When `true` ("Auto"),
+     * re-runs FairScan on the full raw image (switching `UNCUT` to `ORIGINAL` so the crop is visible).
      */
     suspend fun reEnhance(pageId: String, redetect: Boolean = false): ScannedPage? {
         val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
@@ -138,13 +173,15 @@ class ScanSessionViewModel(
         } ?: return null
         return try {
             val session = repository.document.value
-            val settings = page.enhancement.copy(mode = session.enhancementMode)
+            val targetMode = if (redetect && page.enhancement.mode == EnhancementMode.UNCUT) EnhancementMode.ORIGINAL else page.enhancement.mode
+            val settings = page.enhancement.copy(mode = targetMode)
             val override = if (redetect) null else page.corners
             val reprocessed = pipeline.process(
                 sessionId = session.sessionId,
                 source = bitmap,
                 manualQuadOverride = override,
-                enhancement = settings
+                enhancement = settings,
+                saveRaw = false
             )
             val updated = page.copy(
                 imageFile = reprocessed.imageFile,

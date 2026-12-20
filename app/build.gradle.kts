@@ -21,7 +21,10 @@ android {
         }
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += listOf("arm64-v8a")
+            if (project.findProperty("includeX86")?.toString()?.toBoolean() == true) {
+                abiFilters += "x86_64"
+            }
         }
     }
 
