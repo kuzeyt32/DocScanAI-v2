@@ -9,7 +9,7 @@
 - **100% on-device at runtime** (no cloud APIs, no login, no telemetry).
 - **Zero ads, zero paywalls, zero watermarks.**
 - **Fast continuous multi-page loop** (~1 s confirmation toast, immediate return to viewfinder).
-- **Commercial-safe stack only:** Apache-2.0 / MIT code and weights exclusively (never AGPL-3.0 or non-commercial academic licenses).
+- **License policy (Updated 2026-12-20):** Personal-use priority — **GPL-3.0 is acceptable** for the bundled **FairScan v1.2.0** segmentation model and its `ContourOrientation` quad extractor (with full GPL-3.0 attribution in `THIRD_PARTY_LICENSES.md` and `app/src/main/assets/licenses/FAIRSCAN_GPL3_LICENSE.txt`). All other components remain Apache-2.0 / MIT. Never ship unverified re-hosted weights without clear provenance.
 
 ## 2. Documentation Map
 
@@ -40,7 +40,7 @@
 1. **Sealed Evaluation Split:** Group user photos by physical book / capture session BEFORE splitting. Seal the test split (~35%) and open it **exactly once** at final Phase 4 evaluation. Never tune thresholds, augmentations, or heuristics on the test split.
 2. **Script-Backed Numbers Only:** Every accuracy, IoU, latency, or memory claim must be produced by a versioned script in this repo with saved JSON/log output. No unmeasured claims.
 3. **Photo-by-Photo Regression Reporting:** Never hide regressions behind averages. Report both gains and losses per photo.
-4. **Commercial-Safe Licenses Only:** Use **Apache-2.0** or **MIT** code and weights only. Never ship `Ultralytics YOLOv8/11` (AGPL-3.0), `DocTr`/`DocTr++`/`DocScanner` (non-commercial), or unverified re-hosted weights without clear provenance.
+4. **License Policy (Updated 2026-12-20):** Personal-use priority allows **GPL-3.0** specifically for FairScan v1.2.0 (`DeepLabV3+ MobileNetV2` segmentation weights + `ContourOrientation` quad extractor, attributed under GPL-3.0). Keep all other components **Apache-2.0** or **MIT**. Never ship `Ultralytics YOLOv8/11` (AGPL-3.0), `DocTr`/`DocTr++`/`DocScanner` (non-commercial), or unverified re-hosted weights without clear provenance.
 5. **Private Data Hygiene:** User photos (`corpus_owner`, `holdout42`, private scans) must NEVER be committed to git, embedded in public releases, or uploaded to public services. Only private local disk or the user's private Google Drive (for Colab) may hold them.
 6. **Respect the Graveyard:** Never retry an approach listed in Section 5 below (or [`docs/02_V1_POSTMORTEM_AND_GRAVEYARD.md`](docs/02_V1_POSTMORTEM_AND_GRAVEYARD.md)) unless you bring new, falsifying evidence explaining why the prior measurement no longer applies.
 
@@ -59,10 +59,17 @@
 | `XNNPACK` on dynamic UVDoc / `NNAPI` | Observed `SIGABRT` on dynamic UVDoc; NNAPI deprecated on Android 15 |
 | `SAM 2.1` as blind automated GT | Over-covers fanned background pages (**5/16** errors); failed real GT gate (0.517 IoU). Use only for human-corrected pre-annotation |
 
-## 6. Current Phase Status
+## 6. Architecture Decision Update (2026-12-20) & Current Phase Status
 
-- **Phase 0 (Done):** Industry research, v1 forensic post-mortem, v2 system architecture, Google Colab training playbook, and evaluation protocol authored.
-- **Phase 1 (Next):** Offline Python evaluation harness + 0/90/180/270° rotation test + session-grouped dataset split + human-verified instance annotations (`page`, `gutter`, `hand`).
-- **Phase 2:** Connect Google Colab → real-only baseline → synthetic data augmentation → train & export static ONNX `v2_page_seg`.
-- **Phase 3:** Scaffold clean Android DocScan AI v2 app (porting proven v1 `UVDoc` single-remap grid, `ClassicalEnhancer`, `CameraX` 4:3 parity, and `AndroidPdfExporter`).
-- **Phase 4:** On-device S25 FE benchmarking + one-shot sealed-test evaluation + optional v2.1 neural illumination map / finger removal.
+> **Decision Summary (2026-12-20):**
+> - **Product scope:** Single smart boundary mode (no dual-leaf spread splitting). When framing a single page with a partial sliver/spiral of the adjacent page, wrap only the target page; when two open pages are centered together, wrap the full spread.
+> - **Primary detector:** **FairScan v1.2.0 (`DeepLabV3+ MobileNetV2`)** exported from `.pt` to **static FP32 ONNX opset 17** (`[1, 3, 256, 256]` NCHW RGB ImageNet-normalized → `[1, 1, 256, 256]` sigmoid probabilities, ~17.8 MB, zero quantization loss), bundled inside APK assets (`app/src/main/assets/models/fairscan_v1.2.0_fp32.onnx`, git-ignored, generated via `tools/export_fairscan_onnx.py`) and executed on ONNX Runtime CPU EP (`allowXnnpack = false`, deterministic compute).
+> - **Live tracking & capture:** CameraX with all 3 streams (`Preview`, `ImageAnalysis`, `ImageCapture`) pinned to **4:3** (`PreviewView.ScaleType.FIT_CENTER`), 8-state **Kalman filter** (`QuadKalmanFilter`), **IMU + content-MAD** dual motion gate (`ImuMotionMonitor` + `FrameAnalyzer`), segmentation-aware `PagePlausibility`, and **interactive 4-corner manual drag re-crop** in `PageEditScreen`.
+> - **Dewarp, enhancement & PDF:** Clean ports of v1's proven `UVDoc 45×31` single-remap (`NeuralGridDewarp` + `WarpPolicy`), `ClassicalEnhancer`, and `AndroidPdfExporter`. Only `UVDoc 45×31` (~31.8 MB) remains an optional one-time download; FairScan detection works offline out of the box.
+> - **License & packaging:** Personal-use priority — **GPL-3.0 is acceptable** (FairScan model + `ContourOrientation` extractor, attributed). App targets **Samsung Galaxy S25 FE** (`arm64-v8a`, Exynos 2400, 8 GB RAM, Android 15, 16 KB ELF alignment via `onnxruntime 1.22.0` & `opencv 4.12.0`) with `applicationId = "com.docscanai.v2"` for side-by-side install alongside v1.
+> - **Custom Colab training:** Repositioned as optional **v2.1 fine-tuning** starting from FairScan v1.2.0 `.pt` weights if field usage exposes stubborn edge cases (e.g., glossy colored covers or tight spiral crops).
+
+- **Phase 0 (Done):** Industry research, v1 forensic post-mortem, v2 architecture docs, and pretrained model benchmark (`eval/benchmark_pretrained.py`).
+- **Phase 1 / v2.0-alpha1 (In Progress):** FairScan v1.2.0 FP32 ONNX export & parity benchmark vs 4.92 MB TFLite; clean Android v2 scaffold (`com.docscanai.v2`) with bundled FairScan FP32 ONNX, 4:3 CameraX parity, Kalman/IMU tracking, manual 4-corner drag re-crop, and ported `UVDoc 45×31` / `ClassicalEnhancer` / `AndroidPdfExporter`.
+- **Phase 2 (Optional v2.1):** Google Colab fine-tuning from FairScan `.pt` weights if real-world S25 FE usage shows gaps (e.g., colored covers, tight spirals).
+- **Phase 3 (Device Verification):** Physical Galaxy S25 FE latency/memory/sharpness/negative-room testing and tuning.

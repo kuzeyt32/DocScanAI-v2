@@ -7,9 +7,9 @@ Welcome to the engineering knowledge base for **DocScan AI v2**. Every document 
 1. **[`../AGENTS.md`](../AGENTS.md)** — Non-negotiable rules, local paths, donor repo map, and quick graveyard.
 2. **[`01_INDUSTRY_RESEARCH.md`](01_INDUSTRY_RESEARCH.md)** — How Scanner Pro, Genius Scan, Adobe Scan, vFlat, CamScanner, Samsung, and ML Kit work, plus the commercial-safe SOTA open-source model matrix (2023–2026).
 3. **[`02_V1_POSTMORTEM_AND_GRAVEYARD.md`](02_V1_POSTMORTEM_AND_GRAVEYARD.md)** — Measured v1 (`0.3.18`) results, exact local data inventory, what to port cleanly, and what **never** to retry.
-4. **[`03_SYSTEM_ARCHITECTURE_V2.md`](03_SYSTEM_ARCHITECTURE_V2.md)** — Full working logic (preview loop, capture pipeline, pure-logic decision layer, single-remap dewarp, illumination map, PDF export), package structure, threading, and performance budgets.
-5. **[`04_MODEL_TRAINING_AND_COLAB_PLAYBOOK.md`](04_MODEL_TRAINING_AND_COLAB_PLAYBOOK.md)** — Model architecture options, dataset & split strategy, synthetic data factory, and step-by-step Google Colab notebook workflow.
-6. **[`05_EVALUATION_AND_AGENT_PROTOCOL.md`](05_EVALUATION_AND_AGENT_PROTOCOL.md)** — Ship gates, harness requirements, rotation invariance protocol, and Phase 0–4 roadmap.
+4. **[`03_SYSTEM_ARCHITECTURE_V2.md`](03_SYSTEM_ARCHITECTURE_V2.md)** — Active v2.0 architecture (2026-12-20 decision): bundled FairScan v1.2.0 FP32 ONNX, `ContourOrientation` quad extractor, single smart boundary mode, 3-stream 4:3 CameraX parity, Kalman + IMU/MAD gate, manual 4-corner drag re-crop, single-remap `UVDoc 45×31`, `ClassicalEnhancer`, and PDF export.
+5. **[`04_MODEL_TRAINING_AND_COLAB_PLAYBOOK.md`](04_MODEL_TRAINING_AND_COLAB_PLAYBOOK.md)** — Optional v2.1 fine-tuning playbook starting from FairScan v1.2.0 `.pt` weights (plus historical 3-class custom training design).
+6. **[`05_EVALUATION_AND_AGENT_PROTOCOL.md`](05_EVALUATION_AND_AGENT_PROTOCOL.md)** — Ship gates, harness requirements, rotation invariance protocol, and updated roadmap.
 
 ## Quick Lookup ("I am working on X → read Y")
 

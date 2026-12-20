@@ -27,8 +27,15 @@ keystore.properties
 *.keystore
 local.properties
 .gradle/
+.kotlin/
 build/
+*.apk
+*.aab
+*.iml
+.idea/
+app/src/main/assets/models/
 __pycache__/
 *.pyc
 .venv/
 venv/
+!gradle/wrapper/gradle-wrapper.jar

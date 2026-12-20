@@ -1,0 +1,178 @@
+package com.docscanai.v2.capture
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.util.Log
+import android.util.Size
+import androidx.camera.core.AspectRatio
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
+import com.docscanai.v2.core.util.BitmapUtils
+import com.docscanai.v2.core.util.Diag
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/**
+ * CameraX wrapper with **3-stream 4:3 parity**:
+ *  - `Preview`: pinned to `4:3`, rendered `FIT_CENTER` (shows full sensor FOV, never cropped).
+ *  - `ImageAnalysis`: pinned to `4:3` (`960x720`, `RGBA_8888`, `KEEP_ONLY_LATEST`).
+ *  - `ImageCapture`: pinned to `4:3`, `CAPTURE_MODE_MAXIMIZE_QUALITY`, JPEG quality 95.
+ */
+class CameraController(
+    private val context: Context,
+    private val previewView: PreviewView
+) {
+
+    var analyzer: ImageAnalysis.Analyzer? = null
+
+    private val analysisExecutor: ExecutorService =
+        Executors.newSingleThreadExecutor { r -> Thread(r, "docscan-analysis") }
+    private val captureExecutor: ExecutorService =
+        Executors.newSingleThreadExecutor { r -> Thread(r, "docscan-capture") }
+
+    private var provider: ProcessCameraProvider? = null
+    private var camera: Camera? = null
+    private var imageCapture: ImageCapture? = null
+    private var imageAnalysis: ImageAnalysis? = null
+
+    val isBound: Boolean get() = camera != null
+    val hasFlashUnit: Boolean get() = camera?.cameraInfo?.hasFlashUnit() == true
+
+    fun bind(lifecycleOwner: LifecycleOwner, onReady: () -> Unit = {}) {
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener({
+            try {
+                val cameraProvider = future.get()
+                provider = cameraProvider
+
+                val aspect43 = AspectRatioStrategy(
+                    AspectRatio.RATIO_4_3,
+                    AspectRatioStrategy.FALLBACK_RULE_AUTO
+                )
+
+                val preview = Preview.Builder()
+                    .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(aspect43)
+                            .build()
+                    )
+                    .build()
+                    .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(aspect43)
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    Size(960, 720),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                )
+                            )
+                            .build()
+                    )
+                    .build()
+                analyzer?.let { analysis.setAnalyzer(analysisExecutor, it) }
+                imageAnalysis = analysis
+
+                val capture = ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    .setJpegQuality(95)
+                    .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(aspect43)
+                            .build()
+                    )
+                    .build()
+                imageCapture = capture
+
+                cameraProvider.unbindAll()
+                camera = cameraProvider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    analysis,
+                    capture
+                )
+                onReady()
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to bind camera use cases", t)
+            }
+        }, ContextCompat.getMainExecutor(context))
+    }
+
+    fun unbind() {
+        imageCapture = null
+        runCatching { imageAnalysis?.clearAnalyzer() }
+        imageAnalysis = null
+        runCatching { provider?.unbindAll() }
+        camera = null
+    }
+
+    fun setTorchEnabled(enabled: Boolean) {
+        runCatching { camera?.cameraControl?.enableTorch(enabled) }
+            .onFailure { Log.w(TAG, "Torch toggle failed", it) }
+    }
+
+    fun capture(onResult: (Bitmap?) -> Unit) {
+        val capture = imageCapture
+        if (capture == null) {
+            Diag.warn("Camera", "capture() called before use cases bound")
+            safeResult(onResult, null)
+            return
+        }
+        val start = System.currentTimeMillis()
+        Diag.stageEnter("Camera.capture")
+        capture.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(image: ImageProxy) {
+                val bitmap = try {
+                    BitmapUtils.imageProxyToBitmap(image)
+                } catch (t: Throwable) {
+                    Diag.logThrowable("Camera.capture", t)
+                    null
+                } finally {
+                    runCatching { image.close() }
+                }
+                Diag.stageExit("Camera.capture", System.currentTimeMillis() - start, Diag.describe(bitmap))
+                safeResult(onResult, bitmap)
+            }
+
+            override fun onError(exception: ImageCaptureException) {
+                Diag.error("Camera.capture", "ImageCapture error: ${exception.message}", exception)
+                safeResult(onResult, null)
+            }
+        })
+    }
+
+    private fun safeResult(onResult: (Bitmap?) -> Unit, bitmap: Bitmap?) {
+        try {
+            onResult(bitmap)
+        } catch (t: Throwable) {
+            Diag.logThrowable("Camera.capture", t)
+        }
+    }
+
+    fun release() {
+        unbind()
+        analysisExecutor.shutdown()
+        captureExecutor.shutdown()
+    }
+
+    companion object {
+        private const val TAG = "CameraController"
+    }
+}

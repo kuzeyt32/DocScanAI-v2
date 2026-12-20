@@ -1,6 +1,12 @@
 # 04 — Model Training, Dataset & Google Colab Playbook
 
-> **Purpose:** Specify everything required to prepare human-verified data, run a leak-free session-grouped split, train the commercial-safe custom **3-class instance segmenter (`v2_page_seg`)** and Stage 1 tracker on **Google Colab** with private Drive checkpointing, benchmark candidate architectures fairly, and export crash-proof static ONNX opset 17 artifacts for Android.
+> [!IMPORTANT]
+> **Architecture Decision Update (2026-12-20) — Repositioned as Optional v2.1 Fine-Tuning**
+> DocScan AI v2.0 ships with the pretrained **FairScan v1.2.0 (`DeepLabV3+ MobileNetV2`)** model exported to **static FP32 ONNX opset 17** (~17.8 MB, zero quantization loss, GPL-3.0 attributed, generated via [`tools/export_fairscan_onnx.py`](../tools/export_fairscan_onnx.py)) bundled directly inside APK assets — **no custom training or Google Colab session is required for v2.0.**
+>
+> Use this playbook only for **optional v2.1 fine-tuning** if real-world Galaxy S25 FE usage exposes stubborn edge cases (such as inner-panel locks on glossy colored covers or tight spiral close-ups). In v2.1, **fine-tune starting from FairScan v1.2.0 `.pt` weights** on a small curated set of owner photos + hard negatives rather than training a 3-class instance segmenter from scratch (personal-use GPL-3.0 is acceptable; product scope uses a single smart boundary mode without dual-leaf spread splitting). The 3-class `page`/`gutter`/`hand` design below is retained as historical/reference material.
+
+> **Purpose:** Specify everything required to prepare human-verified data, run a leak-free session-grouped split, train/fine-tune segmentation models on **Google Colab** with private Drive checkpointing, benchmark candidate architectures fairly, and export crash-proof static ONNX opset 17 artifacts for Android.
 > **Related reading:** [`01_INDUSTRY_RESEARCH.md`](01_INDUSTRY_RESEARCH.md) (SOTA & license audit) · [`02_V1_POSTMORTEM_AND_GRAVEYARD.md`](02_V1_POSTMORTEM_AND_GRAVEYARD.md) (v1 failures & SAM 2.1 caveat) · [`03_SYSTEM_ARCHITECTURE_V2.md`](03_SYSTEM_ARCHITECTURE_V2.md) (Android runtime contracts) · [`05_EVALUATION_AND_AGENT_PROTOCOL.md`](05_EVALUATION_AND_AGENT_PROTOCOL.md) (hard ship gates & harness).
 
 ## Status & Evidence Tags Used in This Document

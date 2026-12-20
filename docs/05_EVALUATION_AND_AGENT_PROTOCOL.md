@@ -1,5 +1,9 @@
 # 05 — Evaluation Protocol, Ship Gates & Agent Operating Guide
 
+> [!IMPORTANT]
+> **Architecture Decision Update (2026-12-20)**
+> DocScan AI v2.0 ships with a **single smart boundary mode** (no dual-leaf spread splitting), **GPL-3.0 accepted** for personal use (FairScan v1.2.0 `DeepLabV3+ MobileNetV2` static FP32 ONNX opset 17 + `ContourOrientation` extractor, attributed), **all 3 CameraX streams pinned to 4:3**, **Kalman + IMU/content-MAD motion gate**, **interactive 4-corner manual drag re-crop**, and **optional `UVDoc 45×31` download** on **`com.docscanai.v2`** (Galaxy S25 FE, `arm64-v8a`, Android 15, 16 KB ELF alignment). Note that benchmark IoU against v1's SAM `holdout42` boxes is interpreted carefully because SAM over-covered adjacent slivers/fanned stacks while v2.0 intentionally wraps only the framed target page. Custom Colab training is optional v2.1 fine-tuning from FairScan v1.2.0 `.pt` weights.
+
 > **Purpose:** Lock objective, release-blocking **hard ship gates**, define the reproducible offline Python evaluation & rotation-invariance harness (including JSON contracts and photo-by-photo regression reporting), codify non-negotiable agent operating rules, and lay out the **Phase 0–4 roadmap**.
 > **Related reading:** [`../AGENTS.md`](../AGENTS.md) · [`02_V1_POSTMORTEM_AND_GRAVEYARD.md`](02_V1_POSTMORTEM_AND_GRAVEYARD.md) · [`03_SYSTEM_ARCHITECTURE_V2.md`](03_SYSTEM_ARCHITECTURE_V2.md) · [`04_MODEL_TRAINING_AND_COLAB_PLAYBOOK.md`](04_MODEL_TRAINING_AND_COLAB_PLAYBOOK.md).
 

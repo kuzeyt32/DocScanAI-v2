@@ -1,0 +1,225 @@
+package com.docscanai.v2.capture
+
+import android.content.Context
+import android.graphics.Bitmap
+import com.docscanai.v2.core.util.BitmapUtils
+import com.docscanai.v2.core.util.Diag
+import com.docscanai.v2.data.PageEnhanceSettings
+import com.docscanai.v2.data.Point
+import com.docscanai.v2.data.Quad
+import com.docscanai.v2.data.ScannedPage
+import com.docscanai.v2.detection.PageDetector
+import com.docscanai.v2.imaging.DewarpProcessor
+import com.docscanai.v2.imaging.Enhancer
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+
+enum class PipelineStage { IDLE, DETECTING, WARPING, ENHANCING, STORING, DONE, FAILED }
+
+/**
+ * Clean DocScan AI v2 still processing pipeline:
+ *   full-still FairScan detect (or explicit `manualQuadOverride`) -> bounded working copy (<=2000 px)
+ *   -> Perspective + UVDoc 45x31 single-remap -> ClassicalEnhancer -> persist raw / page / thumb.
+ */
+class ScanPipeline(
+    private val context: Context,
+    private val pageDetector: PageDetector,
+    private val dewarpProcessor: DewarpProcessor,
+    private val enhancer: Enhancer
+) {
+
+    private val executor: ExecutorService =
+        Executors.newSingleThreadExecutor { r -> Thread(r, "docscan-pipeline") }
+    private val dispatcher: CoroutineDispatcher = executor.asCoroutineDispatcher()
+
+    private val _stage = MutableStateFlow(PipelineStage.IDLE)
+    val stage: StateFlow<PipelineStage> = _stage.asStateFlow()
+
+    suspend fun process(
+        sessionId: String,
+        source: Bitmap,
+        manualQuadOverride: Quad? = null,
+        enhancement: PageEnhanceSettings,
+        onStage: ((PipelineStage) -> Unit)? = null
+    ): ScannedPage = withContext(dispatcher) {
+        val pageId = UUID.randomUUID().toString()
+        val dir = sessionDir(sessionId)
+        val rawFile = File(File(dir, DIR_RAW), "$pageId.jpg")
+        val pageFile = File(File(dir, DIR_PAGE), "$pageId.jpg")
+        val thumbFile = File(File(dir, DIR_THUMB), "$pageId.jpg")
+
+        val overallStart = System.currentTimeMillis()
+        Diag.stageEnter(
+            "Pipeline",
+            "session=$sessionId page=${pageId.take(8)} mode=${enhancement.mode.id} manual=${manualQuadOverride != null} ${Diag.describe(source)}"
+        )
+
+        try {
+            report(PipelineStage.DETECTING, onStage)
+            val detectStart = System.currentTimeMillis()
+            val detectedOk: Boolean
+            val effectiveQuad: Quad
+
+            if (manualQuadOverride != null) {
+                detectedOk = true
+                effectiveQuad = manualQuadOverride
+                Diag.stageExit("Detect", 0L, "manualQuadOverride=true")
+            } else {
+                val detectedRaw = try {
+                    pageDetector.detect(source)
+                } catch (t: Throwable) {
+                    Diag.logThrowable("Detect", t)
+                    null
+                }
+                val detection = pageDetector.lastDetection
+                val gate = detectedRaw?.let {
+                    PagePlausibility.evaluate(source, it, "still", detection, requireLineProof = false)
+                }
+                val passed = detectedRaw != null && (gate == null || gate.passed)
+                detectedOk = passed
+                effectiveQuad = if (passed) detectedRaw!! else BitmapUtils.fullFrameQuad(source.width, source.height)
+                Diag.stageExit(
+                    "Detect",
+                    System.currentTimeMillis() - detectStart,
+                    "found=$detectedOk prov=${detection?.provenance?.name ?: "NONE"} score=${fmt4(gate?.score ?: -1.0)}"
+                )
+            }
+
+            // Downscale working copy to <= 2000 px long edge for bounded memory during warp/enhance.
+            var working: Bitmap = source
+            var workingOwned = false
+            var workingQuad: Quad = effectiveQuad
+            val srcLong = max(source.width, source.height)
+            if (srcLong > MAX_PROCESS_LONG_EDGE) {
+                val scale = MAX_PROCESS_LONG_EDGE.toFloat() / srcLong.toFloat()
+                val w = (source.width * scale).roundToInt().coerceAtLeast(1)
+                val h = (source.height * scale).roundToInt().coerceAtLeast(1)
+                val scaled = runCatching { Bitmap.createScaledBitmap(source, w, h, true) }.getOrNull()
+                if (scaled != null && scaled !== source) {
+                    working = scaled
+                    workingOwned = true
+                    workingQuad = scaleQuad(
+                        effectiveQuad,
+                        scaled.width.toFloat() / source.width.toFloat(),
+                        scaled.height.toFloat() / source.height.toFloat()
+                    )
+                }
+            }
+
+            report(PipelineStage.WARPING, onStage)
+            val warped: Bitmap = if (!detectedOk) {
+                Diag.log("Warp", "skipped (no confident detection)")
+                working
+            } else try {
+                val out = dewarpProcessor.dewarp(working, workingQuad)
+                if (out.isRecycled) working else out
+            } catch (t: Throwable) {
+                Diag.logThrowable("Warp", t)
+                working
+            }
+
+            report(PipelineStage.ENHANCING, onStage)
+            val enhanced: Bitmap = try {
+                val out = enhancer.enhance(warped, enhancement)
+                if (out.isRecycled) warped else out
+            } catch (t: Throwable) {
+                Diag.logThrowable("Enhance", t)
+                warped
+            }
+
+            report(PipelineStage.STORING, onStage)
+            val rawSaved = runCatching { BitmapUtils.saveJpeg(source, rawFile, 92) }.getOrDefault(false)
+            val pageSaved = runCatching { BitmapUtils.saveJpeg(enhanced, pageFile, 92) }.getOrDefault(false)
+            val thumbPath: String? = try {
+                val thumb = BitmapUtils.createThumbnail(enhanced, THUMB_LONG_EDGE)
+                try {
+                    if (BitmapUtils.saveJpeg(thumb, thumbFile, 85)) thumbFile.absolutePath else null
+                } finally {
+                    if (!thumb.isRecycled) thumb.recycle()
+                }
+            } catch (_: Throwable) {
+                null
+            }
+
+            val owned = LinkedHashSet<Bitmap>()
+            if (workingOwned && working !== source) owned.add(working)
+            if (warped !== working && warped !== source) owned.add(warped)
+            if (enhanced !== working && enhanced !== source && enhanced !== warped) owned.add(enhanced)
+            owned.forEach { runCatching { if (!it.isRecycled) it.recycle() } }
+
+            report(PipelineStage.DONE, onStage)
+            Diag.stageExit("Pipeline", System.currentTimeMillis() - overallStart, "raw=$rawSaved page=$pageSaved ${Diag.memString()}")
+
+            ScannedPage(
+                id = pageId,
+                imageFile = if (pageSaved) pageFile.absolutePath else rawFile.absolutePath,
+                rawFile = if (rawSaved) rawFile.absolutePath else null,
+                thumbnailFile = thumbPath,
+                corners = effectiveQuad,
+                order = 0,
+                enhancement = enhancement
+            )
+        } catch (t: Throwable) {
+            Diag.logThrowable("Pipeline", t)
+            report(PipelineStage.FAILED, onStage)
+            runCatching { BitmapUtils.saveJpeg(source, rawFile, 92) }
+            ScannedPage(
+                id = pageId,
+                imageFile = rawFile.absolutePath,
+                rawFile = rawFile.absolutePath,
+                thumbnailFile = null,
+                corners = manualQuadOverride ?: BitmapUtils.fullFrameQuad(source.width, source.height),
+                order = 0,
+                enhancement = enhancement
+            )
+        }
+    }
+
+    fun sessionDir(sessionId: String): File = File(File(context.filesDir, SCANS_DIR), sessionId)
+
+    fun deleteSession(sessionId: String) {
+        runCatching { sessionDir(sessionId).deleteRecursively() }
+    }
+
+    fun pruneOrphanSessions(activeSessionId: String) {
+        runCatching {
+            val root = File(context.filesDir, SCANS_DIR)
+            root.listFiles()?.forEach { child ->
+                if (child.isDirectory && child.name != activeSessionId) child.deleteRecursively()
+            }
+        }
+    }
+
+    private fun report(stage: PipelineStage, onStage: ((PipelineStage) -> Unit)?) {
+        _stage.value = stage
+        runCatching { onStage?.invoke(stage) }
+    }
+
+    private fun scaleQuad(quad: Quad, sx: Float, sy: Float): Quad = Quad(
+        topLeft = Point(quad.topLeft.x * sx, quad.topLeft.y * sy),
+        topRight = Point(quad.topRight.x * sx, quad.topRight.y * sy),
+        bottomRight = Point(quad.bottomRight.x * sx, quad.bottomRight.y * sy),
+        bottomLeft = Point(quad.bottomLeft.x * sx, quad.bottomLeft.y * sy)
+    )
+
+    private fun fmt4(v: Double): String = if (v < 0) "-1" else String.format(java.util.Locale.US, "%.4f", v)
+
+    companion object {
+        const val SCANS_DIR = "scans"
+        const val DIR_RAW = "raw"
+        const val DIR_PAGE = "page"
+        const val DIR_THUMB = "thumb"
+        private const val THUMB_LONG_EDGE = 320
+        private const val MAX_PROCESS_LONG_EDGE = 2000
+    }
+}

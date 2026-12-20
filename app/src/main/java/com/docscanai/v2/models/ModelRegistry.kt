@@ -1,0 +1,108 @@
+package com.docscanai.v2.models
+
+/** Tier classification for downloadable models. */
+enum class ModelTier { FAST, OPTIONAL }
+
+/** One downloadable file belonging to a [ModelSpec]. */
+data class ModelFile(
+    val name: String,
+    val url: String,
+    val sha256: String,
+    val bytes: Long
+)
+
+/** Immutable description of a downloadable on-device model artifact. */
+data class ModelSpec(
+    val id: String,
+    val displayName: String,
+    val fileName: String,
+    val approxSizeBytes: Long,
+    val downloadUrl: String,
+    val sha256: String,
+    val tier: ModelTier,
+    val license: String,
+    val sourceRepository: String,
+    val files: List<ModelFile> = emptyList(),
+    val userFacing: Boolean = true
+) {
+    fun allFiles(): List<ModelFile> =
+        if (files.isNotEmpty()) files
+        else listOf(ModelFile(fileName, downloadUrl, sha256, approxSizeBytes))
+}
+
+/**
+ * Clean DocScan AI v2 model registry.
+ *
+ * Page detection (**FairScan v1.2.0 FP32 ONNX**, GPL-3.0) is **bundled directly in APK assets**
+ * under `assets/models/fairscan_v1.2.0_fp32.onnx`, so detection works offline out of the box.
+ * Only **UVDoc 45x31 grid dewarp** (~31.8 MB, Apache-2.0) is offered as an optional one-time
+ * download for curved-page flattening.
+ */
+class ModelRegistry {
+
+    val models: List<ModelSpec> = listOf(
+        ModelSpec(
+            id = ID_M2_DEWARP_GRID,
+            displayName = "UVDoc curved-page flattening (45x31 grid)",
+            fileName = M2_DEWARP_GRID_GRAPH_NAME,
+            approxSizeBytes = M2_DEWARP_GRID_TOTAL_BYTES,
+            downloadUrl = M2_DEWARP_GRID_URL,
+            sha256 = M2_DEWARP_GRID_SHA256,
+            tier = ModelTier.OPTIONAL,
+            license = "Apache-2.0",
+            sourceRepository = "https://huggingface.co/fredcallagan/uvdoc-grid-onnx",
+            files = listOf(
+                ModelFile(
+                    name = M2_DEWARP_GRID_GRAPH_NAME,
+                    url = M2_DEWARP_GRID_URL,
+                    sha256 = M2_DEWARP_GRID_SHA256,
+                    bytes = M2_DEWARP_GRID_GRAPH_BYTES
+                ),
+                ModelFile(
+                    name = M2_DEWARP_GRID_DATA_NAME,
+                    url = M2_DEWARP_GRID_DATA_URL,
+                    sha256 = M2_DEWARP_GRID_DATA_SHA256,
+                    bytes = M2_DEWARP_GRID_DATA_BYTES
+                )
+            ),
+            userFacing = true
+        )
+    )
+
+    fun byId(id: String): ModelSpec? = models.firstOrNull { it.id == id }
+
+    /** Downloadable optional models offered on the onboarding screen. */
+    val downloadableSpecs: List<ModelSpec> = models.filter { it.userFacing }
+
+    /** Empty because FairScan detection is bundled in APK assets; UVDoc grid is optional. */
+    val fastTierIds: List<String> = emptyList()
+
+    companion object {
+        /** Bundled FairScan v1.2.0 FP32 ONNX asset contract. */
+        const val BUNDLED_FAIRSCAN_ASSET_PATH = "models/fairscan_v1.2.0_fp32.onnx"
+        const val BUNDLED_FAIRSCAN_DIR = "fairscan_v12_fp32"
+        const val BUNDLED_FAIRSCAN_FILE_NAME = "fairscan_v1.2.0_fp32.onnx"
+
+        /** Optional one-time downloaded UVDoc 45x31 grid dewarp model (graph + sidecar). */
+        const val ID_M2_DEWARP_GRID = "m2_dewarp_grid"
+        const val M2_DEWARP_GRID_GRAPH_NAME = "UVDoc_grid.onnx"
+        const val M2_DEWARP_GRID_DATA_NAME = "UVDoc_grid.onnx.data"
+
+        const val M2_DEWARP_GRID_URL =
+            "https://huggingface.co/fredcallagan/uvdoc-grid-onnx/resolve/main/UVDoc_grid.onnx"
+        const val M2_DEWARP_GRID_SHA256 =
+            "044b406398e8accf2b8c896043f22d318221e443bb095c55d184e97f3eb003f7"
+
+        const val M2_DEWARP_GRID_DATA_URL =
+            "https://huggingface.co/fredcallagan/uvdoc-grid-onnx/resolve/main/UVDoc_grid.onnx.data"
+        const val M2_DEWARP_GRID_DATA_SHA256 =
+            "3a58a04944e59578200d7b0ed02ccb3ade934e9d88efa21454fbb8b53fa40f02"
+
+        const val M2_DEWARP_GRID_GRAPH_BYTES = 242_890L
+        const val M2_DEWARP_GRID_DATA_BYTES = 31_588_352L
+        const val M2_DEWARP_GRID_TOTAL_BYTES =
+            M2_DEWARP_GRID_GRAPH_BYTES + M2_DEWARP_GRID_DATA_BYTES
+
+        const val PLACEHOLDER_SHA256 = "REPLACE_WITH_SHA256"
+    }
+}

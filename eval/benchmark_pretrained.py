@@ -43,6 +43,7 @@ HOLDOUT42_SAM_REFEREE_ERR_STEMS = {
 DEFAULT_PATHS = {
     "docaligner": Path(r"C:\Users\Kuzey\Desktop\DocScanAI\tooling\out\h4_models\m1c_detect.onnx"),
     "fairscan": Path(r"E:\DocScanAI-cache\v2_bench_models\fairscan_v1.2.0.tflite"),
+    "fairscan_fp32_onnx": Path(r"E:\DocScanAI-cache\v2_bench_models\fairscan_v1.2.0_fp32.onnx"),
     "deeplab": Path(r"C:\Users\Kuzey\Desktop\DocScanAI\tooling\out\h4_scratch\deeplabv3_mbv3_docseg.onnx"),
     "holdout42_manifest": Path(r"C:\Users\Kuzey\Desktop\DocScanAI\app\src\androidTest\assets\holdout42\oracle_manifest.json"),
     "owner110_manifest": Path(r"C:\Users\Kuzey\Desktop\DocScanAI\app\src\androidTest\assets\owner110\oracle_manifest.json"),
@@ -578,6 +579,38 @@ class FairScanTFLite:
         return quad, mask_full.astype(np.uint8), dt_ms
 
 
+class FairScanFP32ONNX:
+    name = "fairscan_v12_fp32_onnx"
+    license = "GPL-3.0"
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.size_mb = round(path.stat().st_size / (1024 * 1024), 2)
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.intra_op_num_threads = 4
+        self.session = ort.InferenceSession(str(path), sess_options=so, providers=["CPUExecutionProvider"])
+        self.in_name = self.session.get_inputs()[0].name
+        self.out_name = self.session.get_outputs()[0].name
+
+    def predict(self, bgr: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None, float]:
+        h, w = bgr.shape[:2]
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        t0 = time.perf_counter()
+        rz = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_LINEAR)
+        inp = (rz.astype(np.float32) - IMAGENET_MEAN) / IMAGENET_STD
+        inp = np.ascontiguousarray(np.transpose(inp, (2, 0, 1))[None, ...], dtype=np.float32)
+        out = self.session.run([self.out_name], {self.in_name: inp})[0][0, 0]
+        if float(out.min()) < 0.0 or float(out.max()) > 1.0:
+            prob = 1.0 / (1.0 + np.exp(-np.clip(out, -40.0, 40.0)))
+        else:
+            prob = out.astype(np.float32, copy=False)
+        quad = fairscan_detect_document_quad(prob, w, h)
+        mask_full = cv2.resize(prob, (w, h), interpolation=cv2.INTER_LINEAR) >= 0.5
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        return quad, mask_full.astype(np.uint8), dt_ms
+
+
 class DeepLabDocSegONNX:
     name = "deeplabv3_mbv3_docseg"
     license = "Local v1 scratch (unverified provenance)"
@@ -795,9 +828,10 @@ def draw_tile(
         cv2.polylines(canvas, [to_tile(item["union_quad"])], True, (220, 255, 0), 2, cv2.LINE_AA)
 
     colors = {
-        "docaligner_lcnet100": (0, 0, 255),       # Red
-        "fairscan_v12": (255, 160, 0),            # Blue/Cyan (BGR)
-        "deeplabv3_mbv3_docseg": (0, 140, 255),   # Orange
+        "docaligner_lcnet100": (0, 0, 255),        # Red
+        "fairscan_v12": (255, 160, 0),             # Blue/Cyan (BGR)
+        "fairscan_v12_fp32_onnx": (255, 0, 255),   # Magenta
+        "deeplabv3_mbv3_docseg": (0, 140, 255),    # Orange
     }
     for mname, col in colors.items():
         rec = preds.get(mname)
@@ -806,10 +840,11 @@ def draw_tile(
 
     da = preds.get("docaligner_lcnet100", {}).get("quad_iou", 0.0)
     fs = preds.get("fairscan_v12", {}).get("quad_iou", 0.0)
+    fso = preds.get("fairscan_v12_fp32_onnx", {}).get("quad_iou", 0.0)
     dl = preds.get("deeplabv3_mbv3_docseg", {}).get("quad_iou", 0.0)
     tag = f"{item['id']} {title_extra}".strip()
     cv2.putText(canvas, tag[:42], (6, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (240, 240, 240), 1, cv2.LINE_AA)
-    stats = f"DA={da:.2f}  FS={fs:.2f}  DL={dl:.2f}"
+    stats = f"DA={da:.2f} FS={fs:.2f} ONNX={fso:.2f} DL={dl:.2f}" if "fairscan_v12_fp32_onnx" in preds else f"DA={da:.2f}  FS={fs:.2f}  DL={dl:.2f}"
     cv2.putText(canvas, stats, (6, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 230, 255), 1, cv2.LINE_AA)
     return canvas
 
@@ -877,6 +912,13 @@ def run_model_on_dataset(model: Any, items: list[dict[str, Any]], dataset_name: 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark pretrained document boundary models.")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_PATHS["out_dir"])
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        default=None,
+        choices=["docaligner_lcnet100", "fairscan_v12", "fairscan_v12_letterbox", "fairscan_v12_fp32_onnx", "deeplabv3_mbv3_docseg"],
+        help="Optional subset of models to benchmark.",
+    )
     args = parser.parse_args()
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -891,12 +933,15 @@ def main() -> None:
           f"(partial={sum(1 for x in bookspread16 if x['is_partial'])}, "
           f"full_spread={sum(1 for x in bookspread16 if x['is_full_spread'])})")
 
-    models = [
-        DocAlignerLCNet100(DEFAULT_PATHS["docaligner"]),
-        FairScanTFLite(DEFAULT_PATHS["fairscan"], letterbox=False),
-        FairScanTFLite(DEFAULT_PATHS["fairscan"], letterbox=True),
-        DeepLabDocSegONNX(DEFAULT_PATHS["deeplab"]),
-    ]
+    model_factories = {
+        "docaligner_lcnet100": lambda: DocAlignerLCNet100(DEFAULT_PATHS["docaligner"]),
+        "fairscan_v12": lambda: FairScanTFLite(DEFAULT_PATHS["fairscan"], letterbox=False),
+        "fairscan_v12_letterbox": lambda: FairScanTFLite(DEFAULT_PATHS["fairscan"], letterbox=True),
+        "fairscan_v12_fp32_onnx": lambda: FairScanFP32ONNX(DEFAULT_PATHS["fairscan_fp32_onnx"]),
+        "deeplabv3_mbv3_docseg": lambda: DeepLabDocSegONNX(DEFAULT_PATHS["deeplab"]),
+    }
+    selected = args.models or ["docaligner_lcnet100", "fairscan_v12", "fairscan_v12_fp32_onnx", "deeplabv3_mbv3_docseg"]
+    models = [model_factories[name]() for name in selected]
 
     all_records: list[dict[str, Any]] = []
     by_ds_model: dict[str, dict[str, list[dict[str, Any]]]] = {
@@ -986,6 +1031,7 @@ def main() -> None:
             "holdout42_clean37": {},
             "owner110_valid": {},
         },
+        "comparisons_fp32_onnx_vs_tflite": {},
     }
 
     for m in models:
@@ -1002,7 +1048,7 @@ def main() -> None:
                 "best_single_leaf_median_iou": round(float(np.median(l_ious)), 4),
                 "looks_like_union_count": int(np.sum(u_ious > l_ious)),
             }
-        if m.name != "docaligner_lcnet100":
+        if m.name != "docaligner_lcnet100" and "docaligner_lcnet100" in by_ds_model["holdout42"]:
             summary["comparisons_vs_docaligner"]["holdout42_all42"][m.name] = compare_vs_baseline(
                 by_ds_model["holdout42"]["docaligner_lcnet100"], by_ds_model["holdout42"][m.name]
             )
@@ -1014,59 +1060,86 @@ def main() -> None:
                 by_ds_model["owner110"]["docaligner_lcnet100"], by_ds_model["owner110"][m.name]
             )
 
+    if "fairscan_v12" in by_ds_model["holdout42"] and "fairscan_v12_fp32_onnx" in by_ds_model["holdout42"]:
+        summary["comparisons_fp32_onnx_vs_tflite"] = {
+            "holdout42_all42": compare_vs_baseline(
+                by_ds_model["holdout42"]["fairscan_v12"], by_ds_model["holdout42"]["fairscan_v12_fp32_onnx"]
+            ),
+            "holdout42_clean37": compare_vs_baseline(
+                [r for r in by_ds_model["holdout42"]["fairscan_v12"] if not r["sam_referee_err"]],
+                [r for r in by_ds_model["holdout42"]["fairscan_v12_fp32_onnx"] if not r["sam_referee_err"]],
+            ),
+            "owner110_valid": compare_vs_baseline(
+                by_ds_model["owner110"]["fairscan_v12"], by_ds_model["owner110"]["fairscan_v12_fp32_onnx"]
+            ),
+            "bookspread16_partial_sliver": compare_vs_baseline(
+                [r for r in by_ds_model["bookspread16"]["fairscan_v12"] if r["is_partial"]],
+                [r for r in by_ds_model["bookspread16"]["fairscan_v12_fp32_onnx"] if r["is_partial"]],
+            ),
+        }
+
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     with (out_dir / "per_photo.jsonl").open("w", encoding="utf-8") as f:
         for r in all_records:
             f.write(json.dumps(r) + "\n")
 
-    # Contact Sheet 1: holdout42 top 8 FairScan gains + top 8 worst FairScan failures/regressions
-    da_h42 = {r["id"]: r for r in by_ds_model["holdout42"]["docaligner_lcnet100"]}
-    fs_h42 = {r["id"]: r for r in by_ds_model["holdout42"]["fairscan_v12"]}
-    dl_h42 = {r["id"]: r for r in by_ds_model["holdout42"]["deeplabv3_mbv3_docseg"]}
-    item_h42 = {it["id"]: it for it in holdout42}
+    # Contact Sheet 1 & 2 (generated when baseline + fairscan_v12 are present)
+    if "docaligner_lcnet100" in by_ds_model["holdout42"] and "fairscan_v12" in by_ds_model["holdout42"]:
+        da_h42 = {r["id"]: r for r in by_ds_model["holdout42"]["docaligner_lcnet100"]}
+        fs_h42 = {r["id"]: r for r in by_ds_model["holdout42"]["fairscan_v12"]}
+        fso_h42 = {r["id"]: r for r in by_ds_model["holdout42"]["fairscan_v12_fp32_onnx"]} if "fairscan_v12_fp32_onnx" in by_ds_model["holdout42"] else {}
+        dl_h42 = {r["id"]: r for r in by_ds_model["holdout42"]["deeplabv3_mbv3_docseg"]} if "deeplabv3_mbv3_docseg" in by_ds_model["holdout42"] else {}
 
-    gains_sorted = sorted(holdout42, key=lambda it: fs_h42[it["id"]]["quad_iou"] - da_h42[it["id"]]["quad_iou"], reverse=True)
-    top_gains = gains_sorted[:8]
-    gain_ids = {it["id"] for it in top_gains}
-    worst_pool = [it for it in holdout42 if it["id"] not in gain_ids]
-    worst_sorted = sorted(worst_pool, key=lambda it: (fs_h42[it["id"]]["quad_iou"], fs_h42[it["id"]]["quad_iou"] - da_h42[it["id"]]["quad_iou"]))
-    top_worst = worst_sorted[:8]
+        gains_sorted = sorted(holdout42, key=lambda it: fs_h42[it["id"]]["quad_iou"] - da_h42[it["id"]]["quad_iou"], reverse=True)
+        top_gains = gains_sorted[:8]
+        gain_ids = {it["id"] for it in top_gains}
+        worst_pool = [it for it in holdout42 if it["id"] not in gain_ids]
+        worst_sorted = sorted(worst_pool, key=lambda it: (fs_h42[it["id"]]["quad_iou"], fs_h42[it["id"]]["quad_iou"] - da_h42[it["id"]]["quad_iou"]))
+        top_worst = worst_sorted[:8]
 
-    h42_tiles = []
-    for it in top_gains:
-        d = fs_h42[it["id"]]["quad_iou"] - da_h42[it["id"]]["quad_iou"]
-        tag = f"GAIN {d:+.2f}" + (" [REF]" if it["sam_referee_err"] else "")
-        h42_tiles.append(draw_tile(it, {"docaligner_lcnet100": da_h42[it["id"]], "fairscan_v12": fs_h42[it["id"]], "deeplabv3_mbv3_docseg": dl_h42[it["id"]]}, title_extra=tag))
-    for it in top_worst:
-        d = fs_h42[it["id"]]["quad_iou"] - da_h42[it["id"]]["quad_iou"]
-        tag = f"FAIL {d:+.2f}" + (" [REF]" if it["sam_referee_err"] else "")
-        h42_tiles.append(draw_tile(it, {"docaligner_lcnet100": da_h42[it["id"]], "fairscan_v12": fs_h42[it["id"]], "deeplabv3_mbv3_docseg": dl_h42[it["id"]]}, title_extra=tag))
-    sheet_h42 = build_contact_sheet(
-        h42_tiles,
-        cols=4,
-        header="holdout42: Top 8 FairScan Gains (rows 1-2) + 8 Worst Failures (rows 3-4) | GT=Green  DA=Red  FS=Cyan  DL=Orange",
-    )
-    cv2.imwrite(str(out_dir / "contact_holdout42_top_gains_and_losses.jpg"), sheet_h42, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        def pack_preds(iid: str, da_m: dict, fs_m: dict, fso_m: dict, dl_m: dict) -> dict[str, dict[str, Any]]:
+            p = {"docaligner_lcnet100": da_m[iid], "fairscan_v12": fs_m[iid]}
+            if iid in fso_m:
+                p["fairscan_v12_fp32_onnx"] = fso_m[iid]
+            if iid in dl_m:
+                p["deeplabv3_mbv3_docseg"] = dl_m[iid]
+            return p
 
-    # Contact Sheet 2: all 16 manually annotated book spreads
-    da_bs = {r["id"]: r for r in by_ds_model["bookspread16"]["docaligner_lcnet100"]}
-    fs_bs = {r["id"]: r for r in by_ds_model["bookspread16"]["fairscan_v12"]}
-    dl_bs = {r["id"]: r for r in by_ds_model["bookspread16"]["deeplabv3_mbv3_docseg"]}
-    bs_tiles = []
-    for it in bookspread16:
-        extra = ""
-        if it["is_full_spread"]:
-            u = fs_bs[it["id"]].get("union_quad_iou", 0.0)
-            extra = f"[U={u:.2f}]"
-        elif it["is_partial"]:
-            extra = "[SLV]"
-        bs_tiles.append(draw_tile(it, {"docaligner_lcnet100": da_bs[it["id"]], "fairscan_v12": fs_bs[it["id"]], "deeplabv3_mbv3_docseg": dl_bs[it["id"]]}, title_extra=extra))
-    sheet_bs = build_contact_sheet(
-        bs_tiles,
-        cols=4,
-        header="bookspread16 (All 16) | GT=Green  Union=Yellow  DA=Red  FS=Cyan  DL=Orange | [SLV]=Partial  [U]=Union IoU(FS)",
-    )
-    cv2.imwrite(str(out_dir / "contact_bookspread16.jpg"), sheet_bs, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        h42_tiles = []
+        for it in top_gains:
+            d = fs_h42[it["id"]]["quad_iou"] - da_h42[it["id"]]["quad_iou"]
+            tag = f"GAIN {d:+.2f}" + (" [REF]" if it["sam_referee_err"] else "")
+            h42_tiles.append(draw_tile(it, pack_preds(it["id"], da_h42, fs_h42, fso_h42, dl_h42), title_extra=tag))
+        for it in top_worst:
+            d = fs_h42[it["id"]]["quad_iou"] - da_h42[it["id"]]["quad_iou"]
+            tag = f"FAIL {d:+.2f}" + (" [REF]" if it["sam_referee_err"] else "")
+            h42_tiles.append(draw_tile(it, pack_preds(it["id"], da_h42, fs_h42, fso_h42, dl_h42), title_extra=tag))
+        sheet_h42 = build_contact_sheet(
+            h42_tiles,
+            cols=4,
+            header="holdout42: Top 8 Gains (rows 1-2) + 8 Worst (rows 3-4) | GT=Green DA=Red FS=Cyan ONNX=Magenta DL=Orange",
+        )
+        cv2.imwrite(str(out_dir / "contact_holdout42_top_gains_and_losses.jpg"), sheet_h42, [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+        da_bs = {r["id"]: r for r in by_ds_model["bookspread16"]["docaligner_lcnet100"]}
+        fs_bs = {r["id"]: r for r in by_ds_model["bookspread16"]["fairscan_v12"]}
+        fso_bs = {r["id"]: r for r in by_ds_model["bookspread16"]["fairscan_v12_fp32_onnx"]} if "fairscan_v12_fp32_onnx" in by_ds_model["bookspread16"] else {}
+        dl_bs = {r["id"]: r for r in by_ds_model["bookspread16"]["deeplabv3_mbv3_docseg"]} if "deeplabv3_mbv3_docseg" in by_ds_model["bookspread16"] else {}
+        bs_tiles = []
+        for it in bookspread16:
+            extra = ""
+            if it["is_full_spread"]:
+                u = fs_bs[it["id"]].get("union_quad_iou", 0.0)
+                extra = f"[U={u:.2f}]"
+            elif it["is_partial"]:
+                extra = "[SLV]"
+            bs_tiles.append(draw_tile(it, pack_preds(it["id"], da_bs, fs_bs, fso_bs, dl_bs), title_extra=extra))
+        sheet_bs = build_contact_sheet(
+            bs_tiles,
+            cols=4,
+            header="bookspread16 | GT=Green Union=Yellow DA=Red FS=Cyan ONNX=Magenta DL=Orange",
+        )
+        cv2.imwrite(str(out_dir / "contact_bookspread16.jpg"), sheet_bs, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
     print(f"\nSaved benchmark artifacts to {out_dir}")
     print("\n=== QUICK SUMMARY ===")

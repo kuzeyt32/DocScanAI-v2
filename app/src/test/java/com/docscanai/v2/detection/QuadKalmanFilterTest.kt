@@ -1,0 +1,77 @@
+package com.docscanai.v2.detection
+
+import com.docscanai.v2.data.Point
+import com.docscanai.v2.data.Quad
+import kotlin.math.abs
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class QuadKalmanFilterTest {
+
+    private fun rectQuad(l: Float, t: Float, r: Float, b: Float) = Quad(
+        topLeft = Point(l, t),
+        topRight = Point(r, t),
+        bottomRight = Point(r, b),
+        bottomLeft = Point(l, b)
+    )
+
+    @Test
+    fun firstMeasurement_initializesExactQuad() {
+        val kf = QuadKalmanFilter()
+        val m = rectQuad(0.1f, 0.2f, 0.9f, 0.8f)
+        val out = kf.update(m, timestampMs = 100L)
+        assertNotNull(out)
+        assertEquals(0.1f, out!!.topLeft.x, 1e-5f)
+        assertEquals(0.8f, out.bottomRight.y, 1e-5f)
+    }
+
+    @Test
+    fun smallJitter_isSmoothedBelowRawDelta() {
+        val kf = QuadKalmanFilter()
+        val base = rectQuad(0.1f, 0.1f, 0.9f, 0.9f)
+        kf.update(base, timestampMs = 0L)
+        // Stabilize covariance slightly across a few steady frames
+        var t = 33L
+        repeat(4) {
+            kf.update(base, timestampMs = t)
+            t += 33L
+        }
+        val jittered = rectQuad(0.12f, 0.10f, 0.92f, 0.90f)
+        val filtered = kf.update(jittered, timestampMs = t)!!
+        val rawDelta = abs(jittered.topLeft.x - base.topLeft.x)
+        val filteredDelta = abs(filtered.topLeft.x - base.topLeft.x)
+        assertTrue(
+            "expected filtered delta $filteredDelta < raw delta $rawDelta",
+            filteredDelta < rawDelta
+        )
+    }
+
+    @Test
+    fun sharpJumpLowIou_hardResetsImmediately() {
+        val kf = QuadKalmanFilter()
+        val first = rectQuad(0.05f, 0.05f, 0.40f, 0.40f)
+        kf.update(first, timestampMs = 0L)
+        val jumped = rectQuad(0.55f, 0.55f, 0.95f, 0.95f)
+        val out = kf.update(jumped, timestampMs = 40L)!!
+        assertEquals(jumped.topLeft.x, out.topLeft.x, 1e-5f)
+        assertEquals(jumped.bottomRight.y, out.bottomRight.y, 1e-5f)
+    }
+
+    @Test
+    fun missedFrames_holdBrieflyThenClearAfterTolerance() {
+        val kf = QuadKalmanFilter(lostFrameTolerance = 5)
+        val q = rectQuad(0.2f, 0.2f, 0.8f, 0.8f)
+        kf.update(q, timestampMs = 0L)
+
+        // 1..4 consecutive misses still return predicted quad
+        for (i in 1..4) {
+            assertNotNull("miss $i should still hold quad", kf.update(null, timestampMs = i * 40L))
+        }
+        // 5th consecutive miss clears tracking state
+        assertNull("5th miss should clear quad", kf.update(null, timestampMs = 200L))
+        assertNull(kf.currentQuad)
+    }
+}

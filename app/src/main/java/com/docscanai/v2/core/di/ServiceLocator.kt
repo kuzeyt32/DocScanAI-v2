@@ -1,0 +1,172 @@
+package com.docscanai.v2.core.di
+
+import android.content.Context
+import android.util.Log
+import com.docscanai.v2.capture.ScanPipeline
+import com.docscanai.v2.core.util.Diag
+import com.docscanai.v2.data.ScanSessionRepository
+import com.docscanai.v2.data.SessionStore
+import com.docscanai.v2.data.SettingsRepository
+import com.docscanai.v2.detection.FairScanPageDetector
+import com.docscanai.v2.detection.PageDetector
+import com.docscanai.v2.imaging.ClassicalEnhancer
+import com.docscanai.v2.imaging.DewarpProcessor
+import com.docscanai.v2.imaging.Enhancer
+import com.docscanai.v2.imaging.PerspectiveDewarpProcessor
+import com.docscanai.v2.ml.OnnxModel
+import com.docscanai.v2.ml.OrtSessionFactory
+import com.docscanai.v2.models.ModelDownloadManager
+import com.docscanai.v2.models.ModelRegistry
+import com.docscanai.v2.pdf.AndroidPdfExporter
+import com.docscanai.v2.pdf.PdfExporter
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
+import org.opencv.android.OpenCVLoader
+
+/**
+ * Clean manual DI container for DocScan AI v2.
+ *
+ * - FairScan v1.2.0 FP32 ONNX is bundled in APK assets and extracted atomically on first use.
+ * - UVDoc 45x31 grid is an optional one-time download.
+ * - Both ONNX sessions run on deterministic plain CPU EP (`allowXnnpack = false`).
+ */
+object ServiceLocator {
+
+    private const val TAG = "ServiceLocator"
+
+    @Volatile
+    private var applicationContext: Context? = null
+
+    @Volatile
+    var neuralProcessingEnabled: Boolean = true
+
+    fun init(context: Context) {
+        applicationContext = context.applicationContext
+    }
+
+    private fun requireContext(): Context =
+        applicationContext ?: error("ServiceLocator.init(Application) must be called before use")
+
+    private val openCvReady = AtomicBoolean(false)
+
+    fun ensureOpenCv(): Boolean {
+        if (openCvReady.get()) return true
+        synchronized(openCvReady) {
+            if (openCvReady.get()) return true
+            val ok = try {
+                OpenCVLoader.initLocal()
+            } catch (t: Throwable) {
+                Log.e(TAG, "OpenCV native load failed", t)
+                false
+            }
+            openCvReady.set(ok)
+            return ok
+        }
+    }
+
+    private val frameExecutor: ExecutorService by lazy {
+        Executors.newSingleThreadExecutor { r -> Thread(r, "docscan-frame") }
+    }
+    val frameDispatcher: CoroutineDispatcher by lazy { frameExecutor.asCoroutineDispatcher() }
+
+    val settingsRepository: SettingsRepository by lazy { SettingsRepository(requireContext()) }
+    val sessionStore: SessionStore by lazy { SessionStore(requireContext()) }
+    val scanSessionRepository: ScanSessionRepository by lazy { ScanSessionRepository(sessionStore) }
+    val pdfExporter: PdfExporter by lazy { AndroidPdfExporter(requireContext()) }
+
+    /** Deterministic plain CPU EP factory (XNNPACK disabled for crash safety). */
+    val deterministicCpuFactory: OrtSessionFactory by lazy {
+        OrtSessionFactory(
+            enableNnapi = false,
+            enableXnnpack = false,
+            deterministicCompute = true
+        )
+    }
+
+    val modelRegistry: ModelRegistry by lazy { ModelRegistry() }
+    val modelDownloadManager: ModelDownloadManager by lazy {
+        ModelDownloadManager(requireContext(), modelRegistry)
+    }
+
+    private val fairScanModelLazy: Lazy<OnnxModel?> = lazy { createFairScanModel() }
+    val fairScanModel: OnnxModel? by fairScanModelLazy
+
+    private fun createFairScanModel(): OnnxModel? {
+        ensureOpenCv()
+        val file = modelDownloadManager.ensureBundledModel(
+            assetPath = ModelRegistry.BUNDLED_FAIRSCAN_ASSET_PATH,
+            destDirName = ModelRegistry.BUNDLED_FAIRSCAN_DIR,
+            fileName = ModelRegistry.BUNDLED_FAIRSCAN_FILE_NAME
+        ) ?: return null
+        return try {
+            OnnxModel.load(deterministicCpuFactory, file, allowXnnpack = false)?.also {
+                Diag.log(TAG, "FairScan FP32 ONNX loaded bytes=${file.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
+            }
+        } catch (t: Throwable) {
+            Diag.logThrowable(TAG, t)
+            null
+        }
+    }
+
+    private val dewarpGridModelLazy: Lazy<OnnxModel?> = lazy { createDewarpGridModel() }
+    val dewarpGridModel: OnnxModel? by dewarpGridModelLazy
+
+    private fun createDewarpGridModel(): OnnxModel? {
+        ensureOpenCv()
+        val spec = modelRegistry.byId(ModelRegistry.ID_M2_DEWARP_GRID) ?: return null
+        if (!modelDownloadManager.isModelAvailable(spec.id)) return null
+        val file = modelDownloadManager.modelFile(spec)
+        return try {
+            OnnxModel.load(deterministicCpuFactory, file, allowXnnpack = false)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to load UVDoc grid model", t)
+            null
+        }
+    }
+
+    suspend fun warmFairScanModel(): Long = withContext(frameDispatcher) {
+        if (!neuralProcessingEnabled) return@withContext 0L
+        val t0 = System.currentTimeMillis()
+        val ok = runCatching { fairScanModel != null }.getOrDefault(false)
+        val dt = System.currentTimeMillis() - t0
+        Diag.log(TAG, "FairScan prewarm ok=$ok tookMs=$dt")
+        dt
+    }
+
+    val pageDetector: PageDetector by lazy {
+        ensureOpenCv()
+        FairScanPageDetector(
+            modelProvider = { if (neuralProcessingEnabled) fairScanModel else null }
+        )
+    }
+
+    val dewarpProcessor: DewarpProcessor by lazy {
+        ensureOpenCv()
+        PerspectiveDewarpProcessor(
+            dewarpGridModelProvider = { if (neuralProcessingEnabled) dewarpGridModel else null }
+        )
+    }
+
+    val enhancer: Enhancer by lazy {
+        ensureOpenCv()
+        ClassicalEnhancer()
+    }
+
+    val pipeline: ScanPipeline by lazy {
+        ScanPipeline(requireContext(), pageDetector, dewarpProcessor, enhancer)
+    }
+
+    fun modelPresenceSummary(): String = runCatching {
+        "fairScanBundled=true " +
+            "uvDocGridDownloaded=${modelDownloadManager.isModelAvailable(ModelRegistry.ID_M2_DEWARP_GRID)} " +
+            "neuralEnabled=$neuralProcessingEnabled"
+    }.getOrElse { "modelPresence=<error>" }
+
+    fun logModelPresence() {
+        Diag.log("Models", modelPresenceSummary())
+    }
+}
