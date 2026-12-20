@@ -323,12 +323,6 @@ private fun CameraContent(
                 torchOn = !torchOn
                 controller.setTorchEnabled(torchOn)
             },
-            onResetDetector = {
-                ServiceLocator.pageDetector.reset()
-                analyzer.resetTracking()
-                stateMachine.reset()
-                Diag.log("Reset", "detector + tracker + capture state reset")
-            },
             shutterEnabled = captureState == CaptureState.DETECTING || captureState == CaptureState.LOCKED,
             onShutter = { stateMachine.requestManualCapture() },
             pages = document.pages,
@@ -514,7 +508,6 @@ private fun CameraControls(
     onCycleEnhancement: () -> Unit,
     torchOn: Boolean,
     onToggleTorch: () -> Unit,
-    onResetDetector: () -> Unit,
     shutterEnabled: Boolean,
     onShutter: () -> Unit,
     pages: List<ScannedPage>,
@@ -567,7 +560,6 @@ private fun CameraControls(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(onClick = onImport, enabled = importEnabled) { Text("Import") }
                 OutlinedButton(onClick = onOpenReview) { Text("Review") }
-                OutlinedButton(onClick = onResetDetector) { Text("Reset") }
             }
         }
     }

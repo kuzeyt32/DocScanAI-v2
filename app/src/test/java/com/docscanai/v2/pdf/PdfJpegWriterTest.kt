@@ -84,8 +84,9 @@ class PdfJpegWriterTest {
     fun compressionProfile_isMonotonicClampedAndSamplesEvenly() {
         assertEquals(960, PdfCompressionProfile.maxLongEdgePx(0))
         assertEquals(960, PdfCompressionProfile.maxLongEdgePx(20))
-        assertEquals(2400, PdfCompressionProfile.maxLongEdgePx(100))
-        assertEquals(2400, PdfCompressionProfile.maxLongEdgePx(150))
+        assertEquals(2395, PdfCompressionProfile.maxLongEdgePx(90))
+        assertEquals(2600, PdfCompressionProfile.maxLongEdgePx(100))
+        assertEquals(2600, PdfCompressionProfile.maxLongEdgePx(150))
 
         assertEquals(30, PdfCompressionProfile.jpegQuality(0))
         assertEquals(35, PdfCompressionProfile.jpegQuality(30))

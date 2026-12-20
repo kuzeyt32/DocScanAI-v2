@@ -44,6 +44,7 @@ class ClassicalEnhancer : Enhancer {
             Utils.bitmapToMat(source, rgba)
             val initial = Mat()
             Imgproc.cvtColor(rgba, initial, Imgproc.COLOR_RGBA2BGR)
+            rgba.release()
             var img = initial
             try {
                 if (settings.shadowRemove) {
@@ -110,7 +111,6 @@ class ClassicalEnhancer : Enhancer {
         val bg3 = Mat()
         val srcF = Mat()
         val bgF = Mat()
-        val outF = Mat()
         val out = Mat()
         return try {
             val w = bgr.cols()
@@ -124,11 +124,12 @@ class ClassicalEnhancer : Enhancer {
             Imgproc.GaussianBlur(small, bgSmall, Size(k.toDouble(), k.toDouble()), 0.0)
             Imgproc.resize(bgSmall, bg, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
             Core.merge(listOf(bg, bg, bg), bg3)
-            bgr.convertTo(srcF, CvType.CV_32FC3)
             bg3.convertTo(bgF, CvType.CV_32FC3)
+            gray.release(); small.release(); bgSmall.release(); bg.release(); bg3.release()
+            bgr.convertTo(srcF, CvType.CV_32FC3)
             Core.add(bgF, Scalar(8.0, 8.0, 8.0), bgF)
-            Core.divide(srcF, bgF, outF, 255.0)
-            outF.convertTo(out, CvType.CV_8UC3)
+            Core.divide(srcF, bgF, srcF, 255.0)
+            srcF.convertTo(out, CvType.CV_8UC3)
             out
         } catch (t: Throwable) {
             Log.w(TAG, "illumination removal failed", t)
@@ -136,7 +137,7 @@ class ClassicalEnhancer : Enhancer {
             null
         } finally {
             gray.release(); small.release(); bgSmall.release(); bg.release()
-            bg3.release(); srcF.release(); bgF.release(); outF.release()
+            bg3.release(); srcF.release(); bgF.release()
         }
     }
 

@@ -29,14 +29,14 @@
 -keepclassmembers public class * extends androidx.work.ListenableWorker {
     public <init>(...);
 }
--keep class com.docscanai.models.ModelDownloadWorker { *; }
+-keep class com.docscanai.v2.models.ModelDownloadWorker { *; }
 
 # ---------------------------------------------------------------------------
 # Model registry / metadata — ModelSpec + ModelRegistry members are read by the
 # download worker and the processing pipeline. Also guards the `meta.json`
 # field names written/parsed on the model-store path.
 # ---------------------------------------------------------------------------
--keepclassmembers class com.docscanai.models.** { *; }
+-keepclassmembers class com.docscanai.v2.models.** { *; }
 
 # ---------------------------------------------------------------------------
 # Session persistence note: SessionStore serialises the scan document with the

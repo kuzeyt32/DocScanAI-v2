@@ -67,71 +67,80 @@ class FrameAnalyzer(
     val frameAspectRatio: StateFlow<Float> = _frameAspectRatio.asStateFlow()
 
     override fun analyze(image: ImageProxy) {
+        if (!busy.compareAndSet(false, true)) {
+            image.close()
+            return
+        }
+
         val frame: Bitmap? = try {
             val full = BitmapUtils.imageProxyToBitmap(image)
             if (full == null) null else BitmapUtils.downscaleToLongEdge(full, workingLongEdge)
         } catch (_: Throwable) {
             null
+        } finally {
+            image.close()
         }
-        image.close()
 
-        val working = frame ?: return
+        val working = frame ?: run {
+            busy.set(false)
+            return
+        }
         val timestampMs = SystemClock.elapsedRealtime()
         _frameAspectRatio.value = working.width.toFloat() / working.height.toFloat()
         _frameTimestampMs.value = timestampMs
 
-        if (!busy.compareAndSet(false, true)) {
-            working.recycle()
-            return
-        }
+        try {
+            scope.launch(dispatcher) {
+                try {
+                    val signature = signatureOf(working)
+                    val mad = motionMad(lastSignature, signature)
+                    lastSignature = signature
+                    _frameSignature.value = signature
 
-        scope.launch(dispatcher) {
-            try {
-                val signature = signatureOf(working)
-                val mad = motionMad(lastSignature, signature)
-                lastSignature = signature
-                _frameSignature.value = signature
-
-                val imuMoving = imuMotionMonitor.isMoving
-                val madMoving = mad != null && mad > MOTION_SKIP_MAD
-                if (imuMoving || madMoving) {
-                    if (timestampMs - lastMotionLogAtMs >= MOTION_LOG_INTERVAL_MS) {
-                        lastMotionLogAtMs = timestampMs
-                        Diag.log(
-                            "FrameAnalyzer",
-                            String.format(
-                                java.util.Locale.US,
-                                "motion skip imu=%b mad=%.3f",
-                                imuMoving, mad ?: -1.0
+                    val imuMoving = imuMotionMonitor.isMoving
+                    val madMoving = mad != null && mad > MOTION_SKIP_MAD
+                    if (imuMoving || madMoving) {
+                        if (timestampMs - lastMotionLogAtMs >= MOTION_LOG_INTERVAL_MS) {
+                            lastMotionLogAtMs = timestampMs
+                            Diag.log(
+                                "FrameAnalyzer",
+                                String.format(
+                                    java.util.Locale.US,
+                                    "motion skip imu=%b mad=%.3f",
+                                    imuMoving, mad ?: -1.0
+                                )
                             )
-                        )
+                        }
+                        _gatePass.value = false
+                        _autoCaptureEligible.value = false
+                        _gateScore.value = 0.0
+                        updateTracking(null, timestampMs, 0f)
+                        return@launch
                     }
-                    _gatePass.value = false
-                    _autoCaptureEligible.value = false
-                    _gateScore.value = 0.0
-                    updateTracking(null, timestampMs, 0f)
-                    return@launch
-                }
 
-                val rawQuad = try {
-                    pageDetector.detect(working)
-                } catch (_: Throwable) {
-                    null
-                }
-                val detection = pageDetector.lastDetection
-                val gate = rawQuad?.let { PagePlausibility.evaluate(working, it, "live", detection) }
-                val accepted = if (gate != null && gate.passed) rawQuad else null
-                _gatePass.value = accepted != null
-                _autoCaptureEligible.value = gate?.autoCaptureEligible == true
-                _gateScore.value = gate?.score ?: 0.0
+                    val rawQuad = try {
+                        pageDetector.detect(working)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    val detection = pageDetector.lastDetection
+                    val gate = rawQuad?.let { PagePlausibility.evaluate(working, it, "live", detection) }
+                    val accepted = if (gate != null && gate.passed) rawQuad else null
+                    _gatePass.value = accepted != null
+                    _autoCaptureEligible.value = gate?.autoCaptureEligible == true
+                    _gateScore.value = gate?.score ?: 0.0
 
-                val normalized = accepted?.let { normalize(it, working.width, working.height) }
-                val confidence = (detection?.maskScore ?: gate?.score ?: 1.0).toFloat().coerceIn(0.3f, 1.0f)
-                updateTracking(normalized, timestampMs, confidence)
-            } finally {
-                runCatching { if (!working.isRecycled) working.recycle() }
-                busy.set(false)
+                    val normalized = accepted?.let { normalize(it, working.width, working.height) }
+                    val confidence = (detection?.maskScore ?: gate?.score ?: 1.0).toFloat().coerceIn(0.3f, 1.0f)
+                    updateTracking(normalized, timestampMs, confidence)
+                } finally {
+                    runCatching { if (!working.isRecycled) working.recycle() }
+                    busy.set(false)
+                }
             }
+        } catch (_: Throwable) {
+            runCatching { if (!working.isRecycled) working.recycle() }
+            busy.set(false)
         }
     }
 

@@ -29,8 +29,9 @@ enum class PipelineStage { IDLE, DETECTING, WARPING, ENHANCING, STORING, DONE, F
 
 /**
  * Clean DocScan AI v2 still processing pipeline:
- *   full-still FairScan detect (or explicit `manualQuadOverride`) -> bounded working copy (<=2000 px)
- *   -> Perspective + UVDoc 45x31 single-remap -> ClassicalEnhancer -> persist raw / page / thumb.
+ *   full-still FairScan detect (or explicit `manualQuadOverride`) -> full-res source (<=4096 px)
+ *   -> Perspective + UVDoc 45x31 single-remap -> capped page (<=2600 px) -> ClassicalEnhancer
+ *   -> persist raw / page / thumb.
  */
 class ScanPipeline(
     private val context: Context,
@@ -97,13 +98,14 @@ class ScanPipeline(
                 )
             }
 
-            // Downscale working copy to <= 2000 px long edge for bounded memory during warp/enhance.
+            // Pass normal 12 MP captures straight through so crop/dewarp samples full-res pixels once.
+            // Only downscale oversized imports (> 4096 px) for memory safety.
             var working: Bitmap = source
             var workingOwned = false
             var workingQuad: Quad = effectiveQuad
             val srcLong = max(source.width, source.height)
-            if (srcLong > MAX_PROCESS_LONG_EDGE) {
-                val scale = MAX_PROCESS_LONG_EDGE.toFloat() / srcLong.toFloat()
+            if (srcLong > MAX_SOURCE_LONG_EDGE) {
+                val scale = MAX_SOURCE_LONG_EDGE.toFloat() / srcLong.toFloat()
                 val w = (source.width * scale).roundToInt().coerceAtLeast(1)
                 val h = (source.height * scale).roundToInt().coerceAtLeast(1)
                 val scaled = runCatching { Bitmap.createScaledBitmap(source, w, h, true) }.getOrNull()
@@ -120,7 +122,7 @@ class ScanPipeline(
 
             report(PipelineStage.WARPING, onStage)
             val skipWarp = enhancement.mode == EnhancementMode.UNCUT || !detectedOk
-            val warped: Bitmap = if (skipWarp) {
+            val preCapWarped: Bitmap = if (skipWarp) {
                 Diag.log("Warp", if (enhancement.mode == EnhancementMode.UNCUT) "skipped (uncut mode)" else "skipped (no confident detection)")
                 working
             } else try {
@@ -129,6 +131,22 @@ class ScanPipeline(
             } catch (t: Throwable) {
                 Diag.logThrowable("Warp", t)
                 working
+            }
+
+            // Cap delivered page (including UNCUT / warp fallbacks) at <= 2600 px before enhancement.
+            var warped: Bitmap = preCapWarped
+            val warpedLong = max(preCapWarped.width, preCapWarped.height)
+            if (warpedLong > MAX_PAGE_LONG_EDGE) {
+                val scale = MAX_PAGE_LONG_EDGE.toFloat() / warpedLong.toFloat()
+                val w = (preCapWarped.width * scale).roundToInt().coerceAtLeast(1)
+                val h = (preCapWarped.height * scale).roundToInt().coerceAtLeast(1)
+                val scaled = runCatching { Bitmap.createScaledBitmap(preCapWarped, w, h, true) }.getOrNull()
+                if (scaled != null && scaled !== preCapWarped) {
+                    warped = scaled
+                    if (preCapWarped !== working && preCapWarped !== source) {
+                        runCatching { if (!preCapWarped.isRecycled) preCapWarped.recycle() }
+                    }
+                }
             }
 
             report(PipelineStage.ENHANCING, onStage)
@@ -142,11 +160,11 @@ class ScanPipeline(
 
             report(PipelineStage.STORING, onStage)
             val rawSaved = if (saveRaw) {
-                runCatching { BitmapUtils.saveJpeg(source, rawFile, 92) }.getOrDefault(false)
+                runCatching { BitmapUtils.saveJpeg(source, rawFile, PAGE_JPEG_QUALITY) }.getOrDefault(false)
             } else {
                 false
             }
-            val pageSaved = runCatching { BitmapUtils.saveJpeg(enhanced, pageFile, 92) }.getOrDefault(false)
+            val pageSaved = runCatching { BitmapUtils.saveJpeg(enhanced, pageFile, PAGE_JPEG_QUALITY) }.getOrDefault(false)
             val thumbPath: String? = try {
                 val thumb = BitmapUtils.createThumbnail(enhanced, THUMB_LONG_EDGE)
                 try {
@@ -160,8 +178,9 @@ class ScanPipeline(
 
             val owned = LinkedHashSet<Bitmap>()
             if (workingOwned && working !== source) owned.add(working)
-            if (warped !== working && warped !== source) owned.add(warped)
-            if (enhanced !== working && enhanced !== source && enhanced !== warped) owned.add(enhanced)
+            if (preCapWarped !== working && preCapWarped !== source) owned.add(preCapWarped)
+            if (warped !== preCapWarped && warped !== working && warped !== source) owned.add(warped)
+            if (enhanced !== working && enhanced !== source && enhanced !== warped && enhanced !== preCapWarped) owned.add(enhanced)
             owned.forEach { runCatching { if (!it.isRecycled) it.recycle() } }
 
             report(PipelineStage.DONE, onStage)
@@ -179,7 +198,7 @@ class ScanPipeline(
         } catch (t: Throwable) {
             Diag.logThrowable("Pipeline", t)
             report(PipelineStage.FAILED, onStage)
-            if (saveRaw) runCatching { BitmapUtils.saveJpeg(source, rawFile, 92) }
+            if (saveRaw) runCatching { BitmapUtils.saveJpeg(source, rawFile, PAGE_JPEG_QUALITY) }
             ScannedPage(
                 id = pageId,
                 imageFile = rawFile.absolutePath,
@@ -227,6 +246,8 @@ class ScanPipeline(
         const val DIR_PAGE = "page"
         const val DIR_THUMB = "thumb"
         private const val THUMB_LONG_EDGE = 320
-        private const val MAX_PROCESS_LONG_EDGE = 2000
+        private const val MAX_SOURCE_LONG_EDGE = 4096
+        private const val MAX_PAGE_LONG_EDGE = 2600
+        private const val PAGE_JPEG_QUALITY = 95
     }
 }

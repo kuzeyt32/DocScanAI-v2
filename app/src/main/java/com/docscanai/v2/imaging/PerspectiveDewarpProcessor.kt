@@ -61,13 +61,6 @@ class PerspectiveDewarpProcessor(
                 Diag.stageExit("Warp", System.currentTimeMillis() - start, "fallback=source")
                 return source
             }
-            perspective = warpWithGeometry(rgba, geometry)
-            if (perspective == null) {
-                Diag.warn("Warp", "perspectiveWarp returned null; keeping un-warped page")
-                Diag.stageExit("Warp", System.currentTimeMillis() - start, "fallback=source")
-                return source
-            }
-            stage = perspective
 
             val rectScore = try {
                 alreadyRectifiedScore(corners, rgba.cols(), rgba.rows())
@@ -84,12 +77,16 @@ class PerspectiveDewarpProcessor(
                 null
             }
 
-            if (gridOut != null && gridOut !== perspective) {
-                perspective.release()
-                perspective = null
+            if (gridOut != null) {
                 stage = gridOut
                 Diag.log("Warp", "stage2 UVDoc 45x31 single-remap applied")
             } else {
+                perspective = warpWithGeometry(rgba, geometry)
+                if (perspective == null) {
+                    Diag.warn("Warp", "perspectiveWarp returned null; keeping un-warped page")
+                    Diag.stageExit("Warp", System.currentTimeMillis() - start, "fallback=source")
+                    return source
+                }
                 val curved = curvature.correct(perspective)
                 if (curved != null && curved !== perspective) {
                     perspective.release()
@@ -97,10 +94,13 @@ class PerspectiveDewarpProcessor(
                     stage = curved
                     Diag.log("Warp", "stage3 classical curvature applied")
                 } else {
+                    stage = perspective
                     Diag.log("Warp", "perspective homography only")
                 }
             }
 
+            // Release full-res source Mat (~48 MB at 12 MP) before allocating output Bitmap.
+            rgba.release()
             val out = Bitmap.createBitmap(stage.cols(), stage.rows(), Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(stage, out)
             Diag.stageExit("Warp", System.currentTimeMillis() - start, Diag.describe(out))
@@ -109,7 +109,7 @@ class PerspectiveDewarpProcessor(
             Diag.logThrowable("Warp", t)
             return source
         } finally {
-            stage?.release()
+            if (stage !== perspective) stage?.release()
             perspective?.release()
             geometry?.transform?.release()
             rgba.release()
@@ -252,7 +252,7 @@ class PerspectiveDewarpProcessor(
     private fun fmt4(v: Double): String = String.format(java.util.Locale.US, "%.4f", v)
 
     companion object {
-        private const val MAX_LONG_EDGE = 2000
+        private const val MAX_LONG_EDGE = 2600
         private const val MIN_EDGE = 64
         private const val MIN_AREA_FRACTION = 0.02
         private const val RECTIFIED_SKIP_THRESHOLD = 0.90

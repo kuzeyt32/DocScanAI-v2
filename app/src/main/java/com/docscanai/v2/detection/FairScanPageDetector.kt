@@ -90,8 +90,8 @@ class FairScanPageDetector(
     private fun detectWithFairScan(model: OnnxModel, bitmap: Bitmap, startMs: Long): DetectionResult? {
         var ownedArgb: Bitmap? = null
         val rgba = Mat()
-        val rgb = Mat()
-        val resized = Mat()
+        val resizedRgba = Mat()
+        val resizedRgb = Mat()
         return try {
             val argb = if (bitmap.config == Bitmap.Config.ARGB_8888) {
                 bitmap
@@ -104,22 +104,25 @@ class FairScanPageDetector(
                 Diag.warn(TAG, "unexpected input Mat channels=${rgba.channels()} empty=${rgba.empty()}")
                 return null
             }
+            // Direct 256x256 INTER_LINEAR resize FIRST (FairScan was trained without letterboxing),
+            // then drop full-res rgba before converting the tiny 256x256 Mat to RGB (avoids ~36 MB alloc on stills).
+            Imgproc.resize(rgba, resizedRgba, Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            rgba.release()
             // Mandatory RGBA -> RGB conversion (silent OpenCV bug guard from v1).
-            Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
-            // Direct 256x256 INTER_LINEAR resize (FairScan was trained without letterboxing).
-            Imgproc.resize(rgb, resized, Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
-            if (!resized.isContinuous || resized.channels() != 3) {
-                Diag.warn(TAG, "resized RGB Mat invalid: continuous=${resized.isContinuous} ch=${resized.channels()}")
+            Imgproc.cvtColor(resizedRgba, resizedRgb, Imgproc.COLOR_RGBA2RGB)
+            resizedRgba.release()
+            if (!resizedRgb.isContinuous || resizedRgb.channels() != 3) {
+                Diag.warn(TAG, "resized RGB Mat invalid: continuous=${resizedRgb.isContinuous} ch=${resizedRgb.channels()}")
                 return null
             }
 
             val plane = INPUT_SIZE * INPUT_SIZE
-            val bytes = ByteArray(plane * 3)
-            resized.get(0, 0, bytes)
+            val bytes = rgbBytesTl.get()!!
+            resizedRgb.get(0, 0, bytes)
 
             var minByte = 255
             var maxByte = 0
-            val buffer = FloatBuffer.allocate(plane * 3)
+            val buffer = floatBufTl.get()!!.apply { clear() }
             for (i in 0 until plane) {
                 val base = i * 3
                 val r = bytes[base].toInt() and 0xFF
@@ -195,8 +198,8 @@ class FairScanPageDetector(
             Diag.logThrowable(TAG, t)
             null
         } finally {
-            resized.release()
-            rgb.release()
+            resizedRgb.release()
+            resizedRgba.release()
             rgba.release()
             ownedArgb?.let { if (!it.isRecycled) it.recycle() }
         }
@@ -288,6 +291,9 @@ class FairScanPageDetector(
         const val INPUT_SIZE = 256
         private const val OUTPUT_NAME = "probs"
         private const val CLASSICAL_WORK_EDGE = 512
+
+        private val rgbBytesTl = ThreadLocal.withInitial { ByteArray(INPUT_SIZE * INPUT_SIZE * 3) }
+        private val floatBufTl = ThreadLocal.withInitial { FloatBuffer.allocate(INPUT_SIZE * INPUT_SIZE * 3) }
 
         // Exact ImageNet RGB normalization from FairScan train.py (Albumentations default).
         private const val MEAN_R = 123.675f

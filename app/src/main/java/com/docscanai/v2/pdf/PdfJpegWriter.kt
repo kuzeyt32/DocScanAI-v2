@@ -14,11 +14,11 @@ object PdfCompressionProfile {
     private const val MIN_QUALITY = 20
     private const val MAX_QUALITY = 100
     private const val MIN_LONG_EDGE_PX = 960f
-    private const val MAX_LONG_EDGE_PX = 2400f
+    private const val MAX_LONG_EDGE_PX = 2600f
     private const val MIN_JPEG_QUALITY = 30
     private const val MAX_JPEG_QUALITY = 95
 
-    /** Maps a 20–100 UI quality setting linearly onto a target long edge (960 px .. 2400 px). */
+    /** Maps a 20–100 UI quality setting linearly onto a target long edge (960 px .. 2600 px). */
     fun maxLongEdgePx(quality: Int): Int {
         val clamped = quality.coerceIn(MIN_QUALITY, MAX_QUALITY)
         val fraction = (clamped - MIN_QUALITY).toFloat() / (MAX_QUALITY - MIN_QUALITY).toFloat()

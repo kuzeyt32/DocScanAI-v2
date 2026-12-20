@@ -3,6 +3,7 @@ package com.docscanai.v2.core.util
 import android.graphics.Bitmap
 import android.os.Debug
 import android.util.Log
+import com.docscanai.v2.BuildConfig
 import java.util.Locale
 
 /**
@@ -26,6 +27,7 @@ object Diag {
 
     /** Verbose trace line for a pipeline stage (info-level detail, `Log.d`). */
     fun log(stage: String, msg: String) {
+        if (!BuildConfig.DEBUG) return
         runCatching { Log.d(TAG, "[$stage] $msg") }
     }
 
@@ -49,12 +51,14 @@ object Diag {
 
     /** Convenience entry marker so stage timings bracket cleanly. */
     fun stageEnter(stage: String, detail: String = "") {
+        if (!BuildConfig.DEBUG) return
         val suffix = if (detail.isBlank()) "" else " $detail"
         log(stage, "enter$suffix | ${memString()}")
     }
 
     /** Convenience exit marker carrying the elapsed milliseconds for a stage. */
     fun stageExit(stage: String, elapsedMs: Long, detail: String = "") {
+        if (!BuildConfig.DEBUG) return
         val suffix = if (detail.isBlank()) "" else " $detail"
         log(stage, "exit${suffix} | ${elapsedMs}ms | ${memString()}")
     }

@@ -884,7 +884,7 @@ class NeuralGridDewarp(
         private const val MAX_OUTPUT_PLANE = 720L * 720L
 
         /** Upper bound on the delivered page pixel count for the composed grid map. */
-        private const val MAX_PAGE_PIXELS = 2001L * 2001L
+        private const val MAX_PAGE_PIXELS = 2601L * 2601L
 
         /** Minimum normalized span a valid UVDoc grid must have (rejects a degenerate/flat grid). */
         private const val MIN_GRID_SPAN = 0.20f

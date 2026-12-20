@@ -12,8 +12,8 @@ android {
         applicationId = "com.docscanai.v2"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "2.0.0-alpha1"
+        versionCode = 2
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -37,6 +37,8 @@ android {
             isMinifyEnabled = false
         }
         release {
+            // Debug keystore enables in-place personal-device installs over existing debug builds.
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -101,7 +103,6 @@ dependencies {
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
-    implementation(libs.androidx.camera.extensions)
 
     // ML / CV (16 KB ELF aligned: ORT >= 1.22.0, OpenCV >= 4.12.0)
     implementation(libs.onnxruntime.android)
@@ -117,7 +118,6 @@ dependencies {
     implementation(libs.androidx.work.runtime.ktx)
 
     // Misc
-    implementation(libs.accompanist.permissions)
     implementation(libs.androidx.exifinterface)
 
     // Debug tooling
