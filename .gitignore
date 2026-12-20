@@ -1,0 +1,34 @@
+# Strictly private datasets, annotations & embeddings
+corpus_owner/
+data_private/
+eval_out/
+manifests/split_v1.json
+annotations/*private*.json
+*.jpg
+*.jpeg
+*.png
+!docs/assets/*.png
+
+# Large model binaries, weights & archive caches
+*.onnx
+*.onnx.data
+*.onnx_data
+*.tflite
+*.pt
+*.pth
+*.keras
+*.h5
+*.tar
+*.zip
+
+# Keys, secrets & local build/environment files
+keystore.properties
+*.jks
+*.keystore
+local.properties
+.gradle/
+build/
+__pycache__/
+*.pyc
+.venv/
+venv/
