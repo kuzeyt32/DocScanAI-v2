@@ -43,6 +43,7 @@
 4. **License Policy (Updated 2026-12-20):** Personal-use priority allows **GPL-3.0** specifically for FairScan v1.2.0 (`DeepLabV3+ MobileNetV2` segmentation weights + `ContourOrientation` quad extractor, attributed under GPL-3.0). Keep all other components **Apache-2.0** or **MIT**. Never ship `Ultralytics YOLOv8/11` (AGPL-3.0), `DocTr`/`DocTr++`/`DocScanner` (non-commercial), or unverified re-hosted weights without clear provenance.
 5. **Private Data Hygiene:** User photos (`corpus_owner`, `holdout42`, private scans) must NEVER be committed to git, embedded in public releases, or uploaded to public services. Only private local disk or the user's private Google Drive (for Colab) may hold them.
 6. **Respect the Graveyard:** Never retry an approach listed in Section 5 below (or [`docs/02_V1_POSTMORTEM_AND_GRAVEYARD.md`](docs/02_V1_POSTMORTEM_AND_GRAVEYARD.md)) unless you bring new, falsifying evidence explaining why the prior measurement no longer applies.
+7. **Field-Regression Preservation Gate:** Whenever the user shares a photo or screenshot of a real-world failure, save the raw image locally under git-ignored `data_private/field_regressions/` (`positives/` or `negatives/`), append an entry to `data_private/field_regressions/manifest.json`, and run `E:\DocScanAI-cache\export-venv\Scripts\python.exe eval\run_field_regressions.py` as a mandatory regression gate before shipping.
 
 ## 5. Quick-Reference "Do Not Repeat" Graveyard (from v1)
 
