@@ -30,8 +30,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -159,7 +161,8 @@ private fun CameraContent(
             pageDetector = ServiceLocator.pageDetector,
             imuMotionMonitor = imuMonitor,
             scope = scope,
-            dispatcher = ServiceLocator.frameDispatcher
+            dispatcher = ServiceLocator.frameDispatcher,
+            documentPresenceGate = ServiceLocator.documentPresenceGate
         )
     }
     val stateMachine = remember { CaptureStateMachine(scope) }
@@ -302,7 +305,7 @@ private fun CameraContent(
                     runCatching { ServiceLocator.settingsRepository.setNeuralProcessingEnabled(next) }
                 }
             },
-            modifier = Modifier.align(Alignment.TopCenter)
+            modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding()
         )
 
         CaptureHint(
@@ -311,7 +314,7 @@ private fun CameraContent(
         )
 
         CameraControls(
-            modifier = Modifier.align(Alignment.BottomCenter),
+            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
             autoCaptureEnabled = autoCapture,
             onToggleAutoCapture = { enabled ->
                 scope.launch { ServiceLocator.settingsRepository.setAutoCaptureEnabled(enabled) }
@@ -339,7 +342,7 @@ private fun CameraContent(
             visible = captureState == CaptureState.THUMBNAIL_1S && lastThumbPath != null,
             enter = fadeIn() + scaleIn(initialScale = 0.8f),
             exit = fadeOut() + scaleOut(targetScale = 0.8f),
-            modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)
+            modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(16.dp)
         ) {
             lastThumbPath?.let { path ->
                 Surface(

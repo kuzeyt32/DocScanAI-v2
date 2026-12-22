@@ -83,6 +83,12 @@ class ModelRegistry {
         const val BUNDLED_FAIRSCAN_DIR = "fairscan_v12_fp32"
         const val BUNDLED_FAIRSCAN_FILE_NAME = "fairscan_v1.2.0_fp32.onnx"
 
+        /** Bundled MobileCLIP2-S0 W16 vision encoder + precomputed prompt bank (doc presence gate). */
+        const val BUNDLED_DOC_GATE_ASSET_PATH = "models/mobileclip2_s0_vision_w16.onnx"
+        const val BUNDLED_DOC_GATE_DIR = "mobileclip2_s0_w16"
+        const val BUNDLED_DOC_GATE_FILE_NAME = "mobileclip2_s0_vision_w16.onnx"
+        const val BUNDLED_DOC_GATE_PROMPTS_ASSET_PATH = "models/doc_gate_prompts_v1.bin"
+
         /** Optional one-time downloaded UVDoc 45x31 grid dewarp model (graph + sidecar). */
         const val ID_M2_DEWARP_GRID = "m2_dewarp_grid"
         const val M2_DEWARP_GRID_GRAPH_NAME = "UVDoc_grid.onnx"

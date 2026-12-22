@@ -7,6 +7,7 @@ import com.docscanai.v2.core.util.Diag
 import com.docscanai.v2.data.ScanSessionRepository
 import com.docscanai.v2.data.SessionStore
 import com.docscanai.v2.data.SettingsRepository
+import com.docscanai.v2.detection.DocumentPresenceGate
 import com.docscanai.v2.detection.FairScanPageDetector
 import com.docscanai.v2.detection.PageDetector
 import com.docscanai.v2.imaging.ClassicalEnhancer
@@ -128,13 +129,41 @@ object ServiceLocator {
         }
     }
 
+    private val docGateModelLazy: Lazy<OnnxModel?> = lazy { createDocGateModel() }
+    val docGateModel: OnnxModel? by docGateModelLazy
+
+    private fun createDocGateModel(): OnnxModel? {
+        ensureOpenCv()
+        val file = modelDownloadManager.ensureBundledModel(
+            assetPath = ModelRegistry.BUNDLED_DOC_GATE_ASSET_PATH,
+            destDirName = ModelRegistry.BUNDLED_DOC_GATE_DIR,
+            fileName = ModelRegistry.BUNDLED_DOC_GATE_FILE_NAME
+        ) ?: return null
+        return try {
+            OnnxModel.load(deterministicCpuFactory, file, allowXnnpack = false)?.also {
+                Diag.log(TAG, "MobileCLIP2-S0 W16 ONNX loaded bytes=${file.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
+            }
+        } catch (t: Throwable) {
+            Diag.logThrowable(TAG, t)
+            null
+        }
+    }
+
+    val documentPresenceGate: DocumentPresenceGate by lazy {
+        ensureOpenCv()
+        DocumentPresenceGate(requireContext()) { if (neuralProcessingEnabled) docGateModel else null }
+    }
+
     suspend fun warmFairScanModel(): Long = withContext(frameDispatcher) {
         if (!neuralProcessingEnabled) return@withContext 0L
         val t0 = System.currentTimeMillis()
-        val ok = runCatching { fairScanModel != null }.getOrDefault(false)
-        val dt = System.currentTimeMillis() - t0
-        Diag.log(TAG, "FairScan prewarm ok=$ok tookMs=$dt")
-        dt
+        val fsOk = runCatching { fairScanModel != null }.getOrDefault(false)
+        val fsDt = System.currentTimeMillis() - t0
+        val t1 = System.currentTimeMillis()
+        val dgOk = runCatching { docGateModel != null }.getOrDefault(false)
+        val dgDt = System.currentTimeMillis() - t1
+        Diag.log(TAG, "Prewarm fairScan ok=$fsOk tookMs=${fsDt} | docGate ok=$dgOk tookMs=${dgDt}")
+        fsDt + dgDt
     }
 
     val pageDetector: PageDetector by lazy {
@@ -162,6 +191,7 @@ object ServiceLocator {
 
     fun modelPresenceSummary(): String = runCatching {
         "fairScanBundled=true " +
+            "docGateBundled=true " +
             "uvDocGridDownloaded=${modelDownloadManager.isModelAvailable(ModelRegistry.ID_M2_DEWARP_GRID)} " +
             "neuralEnabled=$neuralProcessingEnabled"
     }.getOrElse { "modelPresence=<error>" }

@@ -20,6 +20,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point as CvPoint
@@ -79,6 +80,12 @@ object FairScanMaskQuadExtractor {
         val binU8 = Mat()
         val closed = Mat()
         try {
+            var totalProb = 0.0
+            for (i in 0 until count) {
+                val v = probs[i]
+                if (v.isFinite()) totalProb += v.coerceIn(0f, 1f).toDouble()
+            }
+
             probF.put(0, 0, probs.copyOfRange(0, count))
             probU8.put(0, 0, probBytes)
             Imgproc.GaussianBlur(probU8, probSmooth, Size(3.0, 3.0), 0.0)
@@ -97,14 +104,33 @@ object FairScanMaskQuadExtractor {
                 val scaledContour = Array(contour.size) { idx ->
                     Vec2(contour[idx].x * scaleX, contour[idx].y * scaleY)
                 }
-                val qOrig = findQuadFromContourOrientation(scaledContour) ?: continue
-                val qMask = Array(4) { idx -> Vec2(qOrig[idx].x / scaleX, qOrig[idx].y / scaleY) }
-                if (!allInsideBounds(qMask, mw.toDouble(), mh.toDouble())) continue
 
-                val score = scoreQuadAgainstProbMap(qMask, probs, mw, mh, MIN_AREA_RATIO)
-                if (score > bestScore) {
-                    bestScore = score
-                    bestQuadMask = qMask
+                val candidates = ArrayList<Array<Vec2>>(3)
+                findQuadFromContourOrientation(
+                    scaledContour,
+                    maxAngleVarRad = Math.toRadians(5.0),
+                    mergeAngleRad = Math.toRadians(7.0)
+                )?.let { qOrig ->
+                    candidates.add(Array(4) { idx -> Vec2(qOrig[idx].x / scaleX, qOrig[idx].y / scaleY) })
+                }
+                findQuadFromContourOrientation(
+                    scaledContour,
+                    maxAngleVarRad = Math.toRadians(10.0),
+                    mergeAngleRad = Math.toRadians(14.0)
+                )?.let { qCurved ->
+                    candidates.add(Array(4) { idx -> Vec2(qCurved[idx].x / scaleX, qCurved[idx].y / scaleY) })
+                }
+                convexHullApproxQuad(contour)?.let { candidates.add(it) }
+
+                for (qMask in candidates) {
+                    if (!allInsideBounds(qMask, mw.toDouble(), mh.toDouble())) continue
+                    val ordered = orderQuadCw(qMask)
+                    if (!isConvexQuad(ordered)) continue
+                    val score = softIouAgainstProbMap(ordered, probs, totalProb, mw, mh, MIN_AREA_RATIO)
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestQuadMask = ordered
+                    }
                 }
             }
 
@@ -218,28 +244,80 @@ object FairScanMaskQuadExtractor {
         }
     }
 
-    private fun scoreQuadAgainstProbMap(
+    private fun softIouAgainstProbMap(
         quadMask: Array<Vec2>,
         probs: FloatArray,
+        totalProb: Double,
         mw: Int,
         mh: Int,
         minAreaRatio: Double
     ): Double {
         val mask = rasterizeMask(quadMask, mw, mh)
-        var insideSum = 0.0
+        return softIouScore(mask, probs, totalProb, minAreaRatio)
+    }
+
+    internal fun softIouScore(
+        mask: ByteArray,
+        probs: FloatArray,
+        totalProb: Double,
+        minAreaRatio: Double
+    ): Double {
+        if (mask.isEmpty() || probs.size < mask.size) return 0.0
+        var tp = 0.0
+        var fp = 0.0
         var insideCount = 0
         for (i in mask.indices) {
             if (mask[i].toInt() != 0) {
-                val p = probs[i]
-                insideSum += if (p.isFinite()) p.coerceIn(0f, 1f).toDouble() else 0.0
+                val raw = probs[i]
+                val p = if (raw.isFinite()) raw.coerceIn(0f, 1f).toDouble() else 0.0
+                tp += p
+                fp += 1.0 - p
                 insideCount++
             }
         }
         if (insideCount == 0) return 0.0
-        val areaRatio = insideCount.toDouble() / (mw * mh).toDouble()
+        val areaRatio = insideCount.toDouble() / mask.size.toDouble()
         if (areaRatio < minAreaRatio) return 0.0
-        val meanProb = insideSum / insideCount.toDouble()
-        return meanProb * (0.7 + 0.3 * areaRatio)
+        val denom = totalProb + fp
+        return if (denom <= 1e-6) 0.0 else tp / denom
+    }
+
+    private fun convexHullApproxQuad(contourMask: Array<Vec2>): Array<Vec2>? {
+        if (contourMask.size < 4) return null
+        val ptsMat = MatOfPoint(
+            *Array(contourMask.size) { i ->
+                CvPoint(contourMask[i].x, contourMask[i].y)
+            }
+        )
+        val hullIdx = MatOfInt()
+        val hull2f = MatOfPoint2f()
+        val approx = MatOfPoint2f()
+        return try {
+            Imgproc.convexHull(ptsMat, hullIdx)
+            val indices = hullIdx.toArray()
+            if (indices.size < 4) return null
+            val hullPts = Array(indices.size) { i ->
+                val src = contourMask[indices[i]]
+                CvPoint(src.x, src.y)
+            }
+            hull2f.fromArray(*hullPts)
+            val peri = Imgproc.arcLength(hull2f, true)
+            if (peri <= 1e-6) return null
+            val epsilons = doubleArrayOf(0.02, 0.03, 0.04, 0.05, 0.07, 0.09, 0.12)
+            for (eps in epsilons) {
+                Imgproc.approxPolyDP(hull2f, approx, eps * peri, true)
+                val pts = approx.toArray()
+                if (pts.size == 4) {
+                    return Array(4) { i -> Vec2(pts[i].x, pts[i].y) }
+                }
+            }
+            null
+        } finally {
+            approx.release()
+            hull2f.release()
+            hullIdx.release()
+            ptsMat.release()
+        }
     }
 
     private fun computeMaskInsideOutsideStats(
@@ -319,7 +397,7 @@ object FairScanMaskQuadExtractor {
         }
         if (segments.isEmpty()) return null
 
-        val mergedList: List<Segment> = if (segments.size > 4) {
+        val mergedList: MutableList<Segment> = if (segments.size > 4) {
             val merged = ArrayList<Segment>()
             var cur = segments[0]
             for (i in 1 until segments.size) {
@@ -332,9 +410,19 @@ object FairScanMaskQuadExtractor {
                 }
             }
             merged.add(cur)
+            if (merged.size > 4 && angleDiff(merged.first().angle, merged.last().angle) < mergeAngleRad) {
+                val last = merged.removeAt(merged.lastIndex)
+                val first = merged[0]
+                merged[0] = Segment(
+                    last.start,
+                    first.end,
+                    angleMean(last.angle, first.angle),
+                    last.length + first.length
+                )
+            }
             merged
         } else {
-            segments
+            segments.toMutableList()
         }
 
         val minSepRad = Math.toRadians(25.0)

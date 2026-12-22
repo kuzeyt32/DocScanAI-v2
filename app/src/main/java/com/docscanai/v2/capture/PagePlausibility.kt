@@ -48,9 +48,7 @@ object PagePlausibility {
     private const val SEG_PASS_GAP = 0.38
     private const val SEG_AUTO_MASK_SCORE = 0.72
     private const val SEG_AUTO_TEXT_MIN = 0.22
-    private const val SEG_AUTO_HIGH_MASK = 0.84
-    private const val SEG_AUTO_OUTSIDE_MAX = 0.12
-    private const val SEG_AUTO_PAPER_MIN = 0.28
+    private const val SEG_AUTO_COHERENCE_MIN = 0.30
 
     private const val WORK_EDGE = 480
     private const val RECT_LONG_EDGE = 300
@@ -155,12 +153,8 @@ object PagePlausibility {
                 )
             }
             val content = analyseContent(source, quad)
-            val autoOk = detection.maskScore >= SEG_AUTO_MASK_SCORE && (
-                content.text >= SEG_AUTO_TEXT_MIN ||
-                    (detection.maskScore >= SEG_AUTO_HIGH_MASK &&
-                        detection.outsideMean <= SEG_AUTO_OUTSIDE_MAX &&
-                        content.paper >= SEG_AUTO_PAPER_MIN)
-                )
+            val autoOk = detection.maskScore >= SEG_AUTO_MASK_SCORE &&
+                (content.text >= SEG_AUTO_TEXT_MIN || content.coherence >= SEG_AUTO_COHERENCE_MIN)
             return Result(
                 passed = true,
                 score = detection.maskScore,
@@ -539,9 +533,9 @@ object PagePlausibility {
     private const val LINE_SPAN_LO = 0.20
     private const val LINE_SPAN_HI = 0.75
     private const val LINE_MIN_SCORE = 0.55
-    private const val LINE_MIN_ACCEPTED = 5
+    private const val LINE_MIN_ACCEPTED = 3
     private const val LINE_SPAN_PROOF_MIN = 0.45
-    private const val LINE_COUNT_TARGET = 4
+    private const val LINE_COUNT_TARGET = 5
     private const val LINE_CENTRE_TOL = 0.55
     private const val LINE_SPACING_CV_MAX = 0.90
     private const val CV_LO = 0.35

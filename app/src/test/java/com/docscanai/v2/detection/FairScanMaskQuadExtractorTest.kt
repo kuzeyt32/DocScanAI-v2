@@ -66,6 +66,80 @@ class FairScanMaskQuadExtractorTest {
         }
     }
 
+    @Test
+    fun softIouScore_prefersFullPageOverSmallerDiagonalCut() {
+        val side = 100
+        val total = side * side
+        val probs = FloatArray(total)
+        val fullMask = ByteArray(total)
+        val cutMask = ByteArray(total)
+        var totalProb = 0.0
+
+        // Full page occupies x in [20, 80), y in [10, 90) with soft border confidence (0.85 on leftmost 12 cols).
+        for (y in 10 until 90) {
+            for (x in 20 until 80) {
+                val idx = y * side + x
+                val p = if (x < 32) 0.85f else 0.99f
+                probs[idx] = p
+                totalProb += p.toDouble()
+                fullMask[idx] = 1
+                // Smaller diagonal-cut quad misses 20%+ of the left side, keeping only ultra-high-prob core.
+                if (x >= 32 + (90 - y) / 8) {
+                    cutMask[idx] = 1
+                }
+            }
+        }
+
+        val fullScore = FairScanMaskQuadExtractor.softIouScore(fullMask, probs, totalProb, minAreaRatio = 0.02)
+        val cutScore = FairScanMaskQuadExtractor.softIouScore(cutMask, probs, totalProb, minAreaRatio = 0.02)
+        assertTrue(
+            "Expected full-page Soft IoU ($fullScore) > cut-quad Soft IoU ($cutScore)",
+            fullScore > cutScore + 0.15
+        )
+    }
+
+    @Test
+    fun findQuadFromContourOrientation_handlesCurvedSpineWithWiderToleranceAndWrapMerge() {
+        val expected = arrayOf(
+            Vec2(100.0, 80.0),
+            Vec2(500.0, 80.0),
+            Vec2(500.0, 620.0),
+            Vec2(100.0, 620.0)
+        )
+        val pts = ArrayList<Vec2>(240)
+        val steps = 60
+        // Top, right, bottom straight edges
+        for (i in 0 until 3) {
+            val a = expected[i]
+            val b = expected[i + 1]
+            for (s in 0 until steps) {
+                val t = s.toDouble() / steps.toDouble()
+                pts.add(Vec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+            }
+        }
+        // Left spine edge gently bowed outward (sin curve ~22 px max bulge)
+        val bl = expected[3]
+        val tl = expected[0]
+        for (s in 0 until steps) {
+            val t = s.toDouble() / steps.toDouble()
+            val bow = -22.0 * kotlin.math.sin(Math.PI * t)
+            pts.add(Vec2(bl.x + (tl.x - bl.x) * t + bow, bl.y + (tl.y - bl.y) * t))
+        }
+
+        val found = FairScanMaskQuadExtractor.findQuadFromContourOrientation(
+            pts.toTypedArray(),
+            maxAngleVarRad = Math.toRadians(10.0),
+            mergeAngleRad = Math.toRadians(14.0)
+        )
+        assertNotNull("Expected valid quad with curved left spine under wider tolerance", found)
+        val ordered = FairScanMaskQuadExtractor.orderQuadCw(found!!)
+        assertTrue(FairScanMaskQuadExtractor.isConvexQuad(ordered))
+        for (i in 0 until 4) {
+            val err = hypot(ordered[i].x - expected[i].x, ordered[i].y - expected[i].y)
+            assertTrue("Corner $i error $err px >= 30.0 px", err < 30.0)
+        }
+    }
+
     private fun samplePolygonContour(corners: Array<Vec2>, pointsPerEdge: Int): Array<Vec2> {
         val pts = ArrayList<Vec2>(corners.size * pointsPerEdge)
         for (i in corners.indices) {

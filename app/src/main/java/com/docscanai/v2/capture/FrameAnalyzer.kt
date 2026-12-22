@@ -8,6 +8,7 @@ import com.docscanai.v2.core.util.BitmapUtils
 import com.docscanai.v2.core.util.Diag
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
+import com.docscanai.v2.detection.DocumentPresenceGate
 import com.docscanai.v2.detection.ImuMotionMonitor
 import com.docscanai.v2.detection.PageDetector
 import com.docscanai.v2.detection.QuadKalmanFilter
@@ -31,6 +32,7 @@ class FrameAnalyzer(
     private val imuMotionMonitor: ImuMotionMonitor,
     private val scope: CoroutineScope,
     private val dispatcher: CoroutineDispatcher,
+    private val documentPresenceGate: DocumentPresenceGate? = null,
     private val workingLongEdge: Int = 512,
     private val maxJitter: Float = 0.045f
 ) : ImageAnalysis.Analyzer {
@@ -41,6 +43,9 @@ class FrameAnalyzer(
 
     private var lastSignature: ByteArray? = null
     private var lastMotionLogAtMs = 0L
+    private var lastDocGateScore: DocumentPresenceGate.Score? = null
+    private var lastDocGateAtMs = 0L
+    private var lastDocGateSig: ByteArray? = null
 
     private val _quad = MutableStateFlow<Quad?>(null)
     val quad: StateFlow<Quad?> = _quad.asStateFlow()
@@ -125,9 +130,39 @@ class FrameAnalyzer(
                     }
                     val detection = pageDetector.lastDetection
                     val gate = rawQuad?.let { PagePlausibility.evaluate(working, it, "live", detection) }
-                    val accepted = if (gate != null && gate.passed) rawQuad else null
+                    var accepted = if (gate != null && gate.passed) rawQuad else null
+                    var autoEligible = gate?.autoCaptureEligible == true
+
+                    if (accepted != null && documentPresenceGate != null) {
+                        val cached = lastDocGateScore
+                        val canReuse = cached != null &&
+                            (timestampMs - lastDocGateAtMs) < DOC_GATE_CACHE_MS &&
+                            (motionMad(lastDocGateSig, signature)?.let { it <= DOC_GATE_REUSE_MAD } == true)
+                        val docScore = if (canReuse) {
+                            cached
+                        } else {
+                            runCatching { documentPresenceGate.evaluate(working) }.getOrNull()?.also {
+                                lastDocGateScore = it
+                                lastDocGateAtMs = timestampMs
+                                lastDocGateSig = signature
+                            }
+                        }
+                        if (docScore != null) {
+                            if (!docScore.isDocumentLive) {
+                                accepted = null
+                                _gatePass.value = false
+                                _autoCaptureEligible.value = false
+                                _gateScore.value = 0.0
+                                updateTracking(null, timestampMs, 0f)
+                                return@launch
+                            }
+                            autoEligible = (detection != null && detection.maskScore >= DOC_GATE_MASK_AUTO_MIN) &&
+                                docScore.isDocumentAuto
+                        }
+                    }
+
                     _gatePass.value = accepted != null
-                    _autoCaptureEligible.value = gate?.autoCaptureEligible == true
+                    _autoCaptureEligible.value = autoEligible
                     _gateScore.value = gate?.score ?: 0.0
 
                     val normalized = accepted?.let { normalize(it, working.width, working.height) }
@@ -148,6 +183,9 @@ class FrameAnalyzer(
         synchronized(stateLock) {
             kalman.reset()
             lastSignature = null
+            lastDocGateScore = null
+            lastDocGateAtMs = 0L
+            lastDocGateSig = null
         }
         _quad.value = null
         _stableFrames.value = 0
@@ -231,5 +269,8 @@ class FrameAnalyzer(
         const val SIG_EDGE = 16
         const val MOTION_SKIP_MAD = 0.055
         const val MOTION_LOG_INTERVAL_MS = 1000L
+        const val DOC_GATE_CACHE_MS = 300L
+        const val DOC_GATE_REUSE_MAD = 0.035
+        const val DOC_GATE_MASK_AUTO_MIN = 0.72
     }
 }
