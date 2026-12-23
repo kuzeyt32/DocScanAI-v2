@@ -20,9 +20,6 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 
 enum class PipelineStage { IDLE, DETECTING, WARPING, ENHANCING, STORING, DONE, FAILED }
@@ -44,9 +41,6 @@ class ScanPipeline(
         Executors.newSingleThreadExecutor { r -> Thread(r, "docscan-pipeline") }
     private val dispatcher: CoroutineDispatcher = executor.asCoroutineDispatcher()
 
-    private val _stage = MutableStateFlow(PipelineStage.IDLE)
-    val stage: StateFlow<PipelineStage> = _stage.asStateFlow()
-
     suspend fun process(
         sessionId: String,
         source: Bitmap,
@@ -67,6 +61,20 @@ class ScanPipeline(
             "session=$sessionId page=${pageId.take(8)} mode=${enhancement.mode.id} manual=${manualQuadOverride != null} ${Diag.describe(source)}"
         )
 
+        // All pipeline-owned intermediate bitmaps; `source` is never recycled here.
+        val owned = ArrayList<Bitmap>()
+        var current: Bitmap = source
+        fun adopt(next: Bitmap): Bitmap {
+            if (next !== current && next !== source) {
+                owned.add(next)
+                if (current !== source && owned.remove(current)) {
+                    runCatching { if (!current.isRecycled) current.recycle() }
+                }
+            }
+            current = next
+            return next
+        }
+
         try {
             report(PipelineStage.DETECTING, onStage)
             val detectStart = System.currentTimeMillis()
@@ -78,15 +86,22 @@ class ScanPipeline(
                 effectiveQuad = manualQuadOverride
                 Diag.stageExit("Detect", 0L, "manualQuadOverride=true")
             } else {
-                val detectedRaw = try {
-                    pageDetector.detect(source)
+                val detection = try {
+                    pageDetector.detectWithResult(source)
                 } catch (t: Throwable) {
                     Diag.logThrowable("Detect", t)
                     null
                 }
-                val detection = pageDetector.lastDetection
+                val detectedRaw = detection?.quad
                 val gate = detectedRaw?.let {
-                    PagePlausibility.evaluate(source, it, "still", detection, requireLineProof = false)
+                    PagePlausibility.evaluate(
+                        source,
+                        it,
+                        "still",
+                        detection,
+                        requireLineProof = false,
+                        runContentAnalysis = false
+                    )
                 }
                 val passed = detectedRaw != null && (gate == null || gate.passed)
                 detectedOk = passed
@@ -100,8 +115,6 @@ class ScanPipeline(
 
             // Pass normal 12 MP captures straight through so crop/dewarp samples full-res pixels once.
             // Only downscale oversized imports (> 4096 px) for memory safety.
-            var working: Bitmap = source
-            var workingOwned = false
             var workingQuad: Quad = effectiveQuad
             val srcLong = max(source.width, source.height)
             if (srcLong > MAX_SOURCE_LONG_EDGE) {
@@ -110,8 +123,7 @@ class ScanPipeline(
                 val h = (source.height * scale).roundToInt().coerceAtLeast(1)
                 val scaled = runCatching { Bitmap.createScaledBitmap(source, w, h, true) }.getOrNull()
                 if (scaled != null && scaled !== source) {
-                    working = scaled
-                    workingOwned = true
+                    adopt(scaled)
                     workingQuad = scaleQuad(
                         effectiveQuad,
                         scaled.width.toFloat() / source.width.toFloat(),
@@ -122,41 +134,37 @@ class ScanPipeline(
 
             report(PipelineStage.WARPING, onStage)
             val skipWarp = enhancement.mode == EnhancementMode.UNCUT || !detectedOk
-            val preCapWarped: Bitmap = if (skipWarp) {
+            if (skipWarp) {
                 Diag.log("Warp", if (enhancement.mode == EnhancementMode.UNCUT) "skipped (uncut mode)" else "skipped (no confident detection)")
-                working
-            } else try {
-                val out = dewarpProcessor.dewarp(working, workingQuad)
-                if (out.isRecycled) working else out
-            } catch (t: Throwable) {
-                Diag.logThrowable("Warp", t)
-                working
+            } else {
+                try {
+                    val out = dewarpProcessor.dewarp(current, workingQuad)
+                    if (!out.isRecycled) adopt(out)
+                } catch (t: Throwable) {
+                    Diag.logThrowable("Warp", t)
+                }
             }
 
             // Cap delivered page (including UNCUT / warp fallbacks) at <= 2600 px before enhancement.
-            var warped: Bitmap = preCapWarped
-            val warpedLong = max(preCapWarped.width, preCapWarped.height)
+            val warpedLong = max(current.width, current.height)
             if (warpedLong > MAX_PAGE_LONG_EDGE) {
                 val scale = MAX_PAGE_LONG_EDGE.toFloat() / warpedLong.toFloat()
-                val w = (preCapWarped.width * scale).roundToInt().coerceAtLeast(1)
-                val h = (preCapWarped.height * scale).roundToInt().coerceAtLeast(1)
-                val scaled = runCatching { Bitmap.createScaledBitmap(preCapWarped, w, h, true) }.getOrNull()
-                if (scaled != null && scaled !== preCapWarped) {
-                    warped = scaled
-                    if (preCapWarped !== working && preCapWarped !== source) {
-                        runCatching { if (!preCapWarped.isRecycled) preCapWarped.recycle() }
-                    }
+                val w = (current.width * scale).roundToInt().coerceAtLeast(1)
+                val h = (current.height * scale).roundToInt().coerceAtLeast(1)
+                val scaled = runCatching { Bitmap.createScaledBitmap(current, w, h, true) }.getOrNull()
+                if (scaled != null && scaled !== current) {
+                    adopt(scaled)
                 }
             }
 
             report(PipelineStage.ENHANCING, onStage)
-            val enhanced: Bitmap = try {
-                val out = enhancer.enhance(warped, enhancement)
-                if (out.isRecycled) warped else out
+            try {
+                val out = enhancer.enhance(current, enhancement)
+                if (!out.isRecycled) adopt(out)
             } catch (t: Throwable) {
                 Diag.logThrowable("Enhance", t)
-                warped
             }
+            val enhanced = current
 
             report(PipelineStage.STORING, onStage)
             val rawSaved = if (saveRaw) {
@@ -175,13 +183,6 @@ class ScanPipeline(
             } catch (_: Throwable) {
                 null
             }
-
-            val owned = LinkedHashSet<Bitmap>()
-            if (workingOwned && working !== source) owned.add(working)
-            if (preCapWarped !== working && preCapWarped !== source) owned.add(preCapWarped)
-            if (warped !== preCapWarped && warped !== working && warped !== source) owned.add(warped)
-            if (enhanced !== working && enhanced !== source && enhanced !== warped && enhanced !== preCapWarped) owned.add(enhanced)
-            owned.forEach { runCatching { if (!it.isRecycled) it.recycle() } }
 
             report(PipelineStage.DONE, onStage)
             Diag.stageExit("Pipeline", System.currentTimeMillis() - overallStart, "raw=$rawSaved page=$pageSaved ${Diag.memString()}")
@@ -208,6 +209,9 @@ class ScanPipeline(
                 order = 0,
                 enhancement = enhancement
             )
+        } finally {
+            owned.forEach { runCatching { if (!it.isRecycled) it.recycle() } }
+            owned.clear()
         }
     }
 
@@ -227,7 +231,6 @@ class ScanPipeline(
     }
 
     private fun report(stage: PipelineStage, onStage: ((PipelineStage) -> Unit)?) {
-        _stage.value = stage
         runCatching { onStage?.invoke(stage) }
     }
 

@@ -34,8 +34,9 @@ object CrashReporter {
     /** The most recent crash report. */
     const val LAST_CRASH_FILE = "last_crash.txt"
 
-    /** Rolling history of previous crash reports (append-only). */
+    /** Rolling history of previous crash reports (capped at [MAX_HISTORY_BYTES]). */
     const val CRASH_HISTORY_FILE = "crash_history.txt"
+    private const val MAX_HISTORY_BYTES = 64 * 1024
 
     /**
      * Installs the handler, chaining to whatever handler was previously installed. Idempotent-ish:
@@ -56,21 +57,23 @@ object CrashReporter {
         }
     }
 
-    /** Absolute path of the last-crash file (for UI/help text). */
-    fun lastCrashPath(context: Context): String =
-        File(File(context.filesDir, CRASH_DIR), LAST_CRASH_FILE).absolutePath
-
     private fun writeReport(context: Context, thread: Thread, throwable: Throwable) {
         val dir = File(context.filesDir, CRASH_DIR).apply { mkdirs() }
         val lastFile = File(dir, LAST_CRASH_FILE)
         val historyFile = File(dir, CRASH_HISTORY_FILE)
 
-        // Preserve any previous report by appending it to the history file first.
+        // Preserve previous report while keeping history capped at MAX_HISTORY_BYTES.
         if (lastFile.exists()) {
             runCatching {
-                historyFile.appendText(
+                val combined = (if (historyFile.exists()) historyFile.readText() else "") +
                     "\n===== previous report (superseded) =====\n" + lastFile.readText() + "\n"
-                )
+                val bytes = combined.toByteArray(Charsets.UTF_8)
+                val trimmed = if (bytes.size > MAX_HISTORY_BYTES) {
+                    bytes.copyOfRange(bytes.size - MAX_HISTORY_BYTES, bytes.size)
+                } else {
+                    bytes
+                }
+                historyFile.writeBytes(trimmed)
             }
         }
 

@@ -14,6 +14,7 @@ import android.provider.MediaStore
 import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
+import androidx.exifinterface.media.ExifInterface
 import com.docscanai.v2.data.PageSize
 import com.docscanai.v2.data.ScannedPage
 import java.io.ByteArrayOutputStream
@@ -82,14 +83,6 @@ class AndroidPdfExporter(
         }
         val avgPageBytes = totalSampleBytes.toDouble() / indices.size.toDouble()
         (avgPageBytes * pages.size).toLong() + PdfCompressionProfile.estimateOverheadBytes(pages.size)
-    }
-
-    override suspend fun exportToStream(
-        output: OutputStream,
-        pages: List<ScannedPage>,
-        options: PdfExportOptions
-    ): Unit = withContext(Dispatchers.IO) {
-        renderToStream(pages, options, output)
     }
 
     override suspend fun exportAndPublish(
@@ -241,7 +234,15 @@ class AndroidPdfExporter(
             if (scaled !== bitmap) bitmap.recycle()
             bitmap = scaled
         }
-        return applyRotation(bitmap, rotationDegrees)
+        val exifDeg = runCatching {
+            when (ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        }.getOrDefault(0)
+        return applyRotation(bitmap, rotationDegrees + exifDeg)
     }
 
     /** Applies a clockwise rotation, recycling the source when a new bitmap is produced. */
@@ -331,7 +332,10 @@ class AndroidPdfExporter(
     @RequiresApi(Build.VERSION_CODES.Q)
     private fun clearPending(resolver: ContentResolver, uri: Uri) {
         val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-        runCatching { resolver.update(uri, values, null, null) }
+        val updated = resolver.update(uri, values, null, null)
+        if (updated <= 0) {
+            throw IOException("Failed to clear IS_PENDING for $uri (updated=$updated)")
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -353,6 +357,7 @@ class AndroidPdfExporter(
                 true
             }.getOrElse { t ->
                 Log.w(TAG, "Legacy Documents write failed", t)
+                runCatching { if (file.exists()) file.delete() }
                 false
             }
             if (written) {

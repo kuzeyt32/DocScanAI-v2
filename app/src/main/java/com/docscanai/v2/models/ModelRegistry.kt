@@ -1,7 +1,7 @@
 package com.docscanai.v2.models
 
 /** Tier classification for downloadable models. */
-enum class ModelTier { FAST, OPTIONAL }
+enum class ModelTier { OPTIONAL }
 
 /** One downloadable file belonging to a [ModelSpec]. */
 data class ModelFile(
@@ -73,9 +73,6 @@ class ModelRegistry {
 
     /** Downloadable optional models offered on the onboarding screen. */
     val downloadableSpecs: List<ModelSpec> = models.filter { it.userFacing }
-
-    /** Empty because FairScan detection is bundled in APK assets; UVDoc grid is optional. */
-    val fastTierIds: List<String> = emptyList()
 
     companion object {
         /** Bundled FairScan v1.2.0 FP32 ONNX asset contract. */

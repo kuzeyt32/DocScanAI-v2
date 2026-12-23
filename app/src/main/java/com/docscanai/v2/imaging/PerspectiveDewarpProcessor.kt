@@ -35,7 +35,7 @@ class PerspectiveDewarpProcessor(
     private val maxLongEdge: Int = MAX_LONG_EDGE
 ) : DewarpProcessor {
 
-    private val neural = NeuralGridDewarp(modelProvider = null, gridModelProvider = dewarpGridModelProvider)
+    private val neural = NeuralGridDewarp(gridModelProvider = dewarpGridModelProvider)
 
     private class PerspectiveGeometry(
         val transform: Mat,

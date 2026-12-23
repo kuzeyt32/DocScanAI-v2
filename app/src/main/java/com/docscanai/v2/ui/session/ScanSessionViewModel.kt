@@ -1,12 +1,12 @@
 package com.docscanai.v2.ui.session
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.docscanai.v2.capture.ScanPipeline
 import com.docscanai.v2.core.di.ServiceLocator
+import com.docscanai.v2.core.util.BitmapUtils
 import com.docscanai.v2.core.util.Diag
 import com.docscanai.v2.data.EnhancementMode
 import com.docscanai.v2.data.PageEnhanceSettings
@@ -95,68 +95,26 @@ class ScanSessionViewModel(
     /** Updates a single page's enhancement mode (`Uncut` / `Original` / `Enhanced` / `B&W`) without changing other pages. */
     suspend fun setPageEnhancementMode(pageId: String, mode: EnhancementMode): ScannedPage? {
         val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
-        val rawPath = page.rawFile ?: page.imageFile
-        val bitmap = withContext(Dispatchers.IO) {
-            runCatching { BitmapFactory.decodeFile(rawPath) }.getOrNull()
-        } ?: return null
-        return try {
-            val session = repository.document.value
-            val reprocessed = pipeline.process(
-                sessionId = session.sessionId,
-                source = bitmap,
-                manualQuadOverride = page.corners,
-                enhancement = page.enhancement.copy(mode = mode),
-                saveRaw = false
-            )
-            val updated = page.copy(
-                imageFile = reprocessed.imageFile,
-                thumbnailFile = reprocessed.thumbnailFile,
-                enhancement = reprocessed.enhancement,
-                corners = page.corners
-            )
-            repository.updatePage(pageId) { updated }
-            updated
-        } catch (t: Throwable) {
-            Diag.logThrowable("ViewModel", t)
-            _processingError.value = "Mode change failed. [${t.message ?: t.javaClass.simpleName}]"
-            null
-        } finally {
-            runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
-        }
+        return reprocessPage(
+            pageId = pageId,
+            targetMode = mode,
+            quadOverride = page.corners,
+            updateCornersFromResult = false,
+            errorPrefix = "Mode change failed."
+        )
     }
 
     /** Re-warps and enhances an existing page using explicit user-dragged [corners]. */
     suspend fun reCropWithCorners(pageId: String, corners: Quad): ScannedPage? {
         val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
-        val rawPath = page.rawFile ?: page.imageFile
-        val bitmap = withContext(Dispatchers.IO) {
-            runCatching { BitmapFactory.decodeFile(rawPath) }.getOrNull()
-        } ?: return null
-        return try {
-            val session = repository.document.value
-            val targetMode = if (page.enhancement.mode == EnhancementMode.UNCUT) EnhancementMode.ORIGINAL else page.enhancement.mode
-            val reprocessed = pipeline.process(
-                sessionId = session.sessionId,
-                source = bitmap,
-                manualQuadOverride = corners,
-                enhancement = page.enhancement.copy(mode = targetMode),
-                saveRaw = false
-            )
-            val updated = page.copy(
-                imageFile = reprocessed.imageFile,
-                thumbnailFile = reprocessed.thumbnailFile,
-                corners = corners,
-                enhancement = reprocessed.enhancement
-            )
-            repository.updatePage(pageId) { updated }
-            updated
-        } catch (t: Throwable) {
-            Diag.logThrowable("ViewModel", t)
-            _processingError.value = "Re-crop failed. [${t.message ?: t.javaClass.simpleName}]"
-            null
-        } finally {
-            runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
-        }
+        val targetMode = if (page.enhancement.mode == EnhancementMode.UNCUT) EnhancementMode.ORIGINAL else page.enhancement.mode
+        return reprocessPage(
+            pageId = pageId,
+            targetMode = targetMode,
+            quadOverride = corners,
+            updateCornersFromResult = false,
+            errorPrefix = "Re-crop failed."
+        )
     }
 
     /**
@@ -167,33 +125,59 @@ class ScanSessionViewModel(
      */
     suspend fun reEnhance(pageId: String, redetect: Boolean = false): ScannedPage? {
         val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
+        val targetMode = if (redetect && page.enhancement.mode == EnhancementMode.UNCUT) EnhancementMode.ORIGINAL else page.enhancement.mode
+        return reprocessPage(
+            pageId = pageId,
+            targetMode = targetMode,
+            quadOverride = if (redetect) null else page.corners,
+            updateCornersFromResult = redetect,
+            errorPrefix = "Processing failed — page kept as raw."
+        )
+    }
+
+    private suspend fun reprocessPage(
+        pageId: String,
+        targetMode: EnhancementMode,
+        quadOverride: Quad?,
+        updateCornersFromResult: Boolean,
+        errorPrefix: String
+    ): ScannedPage? {
+        val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
         val rawPath = page.rawFile ?: page.imageFile
         val bitmap = withContext(Dispatchers.IO) {
-            runCatching { BitmapFactory.decodeFile(rawPath) }.getOrNull()
+            BitmapUtils.decodeBoundedFile(rawPath, maxLongEdge = 4096)
         } ?: return null
         return try {
             val session = repository.document.value
-            val targetMode = if (redetect && page.enhancement.mode == EnhancementMode.UNCUT) EnhancementMode.ORIGINAL else page.enhancement.mode
-            val settings = page.enhancement.copy(mode = targetMode)
-            val override = if (redetect) null else page.corners
             val reprocessed = pipeline.process(
                 sessionId = session.sessionId,
                 source = bitmap,
-                manualQuadOverride = override,
-                enhancement = settings,
+                manualQuadOverride = quadOverride,
+                enhancement = page.enhancement.copy(mode = targetMode),
                 saveRaw = false
             )
-            val updated = page.copy(
-                imageFile = reprocessed.imageFile,
-                thumbnailFile = reprocessed.thumbnailFile,
-                enhancement = reprocessed.enhancement,
-                corners = reprocessed.corners
-            )
-            repository.updatePage(pageId) { updated }
-            updated
+            val oldImageFile = page.imageFile
+            val oldThumbFile = page.thumbnailFile
+            repository.updatePage(pageId) { current ->
+                current.copy(
+                    imageFile = reprocessed.imageFile,
+                    thumbnailFile = reprocessed.thumbnailFile,
+                    enhancement = reprocessed.enhancement,
+                    corners = if (updateCornersFromResult) reprocessed.corners else (quadOverride ?: current.corners)
+                )
+            }
+            withContext(Dispatchers.IO) {
+                if (oldImageFile != page.rawFile && oldImageFile != reprocessed.imageFile) {
+                    runCatching { File(oldImageFile).delete() }
+                }
+                if (oldThumbFile != null && oldThumbFile != reprocessed.thumbnailFile) {
+                    runCatching { File(oldThumbFile).delete() }
+                }
+            }
+            repository.document.value.pages.firstOrNull { it.id == pageId }
         } catch (t: Throwable) {
             Diag.logThrowable("ViewModel", t)
-            _processingError.value = "Processing failed — page kept as raw. [${t.message ?: t.javaClass.simpleName}]"
+            _processingError.value = "$errorPrefix [${t.message ?: t.javaClass.simpleName}]"
             null
         } finally {
             runCatching { if (!bitmap.isRecycled) bitmap.recycle() }

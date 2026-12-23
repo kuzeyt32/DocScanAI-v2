@@ -3,11 +3,11 @@ package com.docscanai.v2.data
 import java.util.UUID
 
 /** Enhancement / clean-up mode. */
-enum class EnhancementMode(val id: String) {
-    UNCUT("uncut"),
-    ORIGINAL("original"),
-    ENHANCED("enhanced"),
-    BW("bw");
+enum class EnhancementMode(val id: String, val label: String) {
+    UNCUT("uncut", "Uncut"),
+    ORIGINAL("original", "Original"),
+    ENHANCED("enhanced", "Enhanced"),
+    BW("bw", "B&W");
 
     companion object {
         fun fromId(id: String?): EnhancementMode = entries.firstOrNull { it.id == id } ?: ENHANCED
@@ -35,8 +35,7 @@ data class PageEnhanceSettings(
     val mode: EnhancementMode = EnhancementMode.ENHANCED,
     val gamma: Float = 1.0f,
     val contrast: Float = 1.0f,
-    val shadowRemove: Boolean = true,
-    val binarize: Boolean = false
+    val shadowRemove: Boolean = true
 )
 
 /** A single captured page within the active scan session. */

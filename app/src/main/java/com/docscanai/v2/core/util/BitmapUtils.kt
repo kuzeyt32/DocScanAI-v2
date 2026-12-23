@@ -1,10 +1,13 @@
 package com.docscanai.v2.core.util
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.net.Uri
 import androidx.camera.core.ImageProxy
+import androidx.exifinterface.media.ExifInterface
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
 import java.io.File
@@ -78,16 +81,88 @@ object BitmapUtils {
         return Bitmap.createScaledBitmap(source, w, h, true)
     }
 
-    /** Writes [bitmap] as JPEG to [target] (creating parent dirs). Returns success. */
+    /** Atomically writes [bitmap] as JPEG to [target] via `.part` temp file + rename. */
     fun saveJpeg(bitmap: Bitmap, target: File, quality: Int = 90): Boolean {
-        target.parentFile?.mkdirs()
+        if (bitmap.isRecycled) return false
+        val parent = target.parentFile
+        if (parent != null && !parent.exists() && !parent.mkdirs()) return false
+        val part = File(parent, "${target.name}.part")
         return try {
-            FileOutputStream(target).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            if (part.exists()) part.delete()
+            val ok = FileOutputStream(part).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out).also { out.flush() }
             }
-        } catch (t: Throwable) {
+            if (!ok || part.length() <= 0L) {
+                runCatching { part.delete() }
+                return false
+            }
+            if (target.exists()) target.delete()
+            if (!part.renameTo(target)) {
+                part.copyTo(target, overwrite = true)
+                part.delete()
+            }
+            true
+        } catch (_: Throwable) {
+            runCatching { part.delete() }
             false
         }
+    }
+
+    /** Decodes a local image file bounded to ~[maxLongEdge] with EXIF orientation applied. */
+    fun decodeBoundedFile(path: String, maxLongEdge: Int = 4096): Bitmap? {
+        return try {
+            val file = File(path)
+            if (!file.isFile || file.length() == 0L) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val options = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                var sample = 1
+                while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxLongEdge) sample *= 2
+                inSampleSize = sample
+            }
+            val decoded = BitmapFactory.decodeFile(path, options) ?: return null
+            val deg = exifDegrees(runCatching { ExifInterface(path) }.getOrNull())
+            if (deg == 0) decoded else rotate(decoded, deg)
+        } catch (t: Throwable) {
+            Diag.logThrowable("BitmapUtils", t)
+            null
+        }
+    }
+
+    /** Decodes a gallery-picked [uri] bounded to ~[maxLongEdge] with EXIF orientation applied. */
+    fun decodeImportedBitmap(context: Context, uri: Uri, maxLongEdge: Int = 3000): Bitmap? {
+        return try {
+            val resolver = context.contentResolver
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val options = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                var sample = 1
+                while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxLongEdge) sample *= 2
+                inSampleSize = sample
+            }
+            val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
+            val exif = runCatching {
+                resolver.openInputStream(uri)?.use { ExifInterface(it) }
+            }.getOrNull()
+            val deg = exifDegrees(exif)
+            if (deg == 0) decoded else rotate(decoded, deg)
+        } catch (t: Throwable) {
+            Diag.logThrowable("Import", t)
+            null
+        }
+    }
+
+    private fun exifDegrees(exif: ExifInterface?): Int = when (
+        exif?.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    ) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> 90
+        ExifInterface.ORIENTATION_ROTATE_180 -> 180
+        ExifInterface.ORIENTATION_ROTATE_270 -> 270
+        else -> 0
     }
 
     /** A quad covering the whole image — the safe fallback when detection yields nothing. */
@@ -114,8 +189,11 @@ object BitmapUtils {
         if (pixelStride <= 0) return null
         val rowPadding = rowStride - pixelStride * proxy.width
         val paddedWidth = proxy.width + rowPadding / pixelStride
-        val bitmap = Bitmap.createBitmap(paddedWidth, proxy.height, Bitmap.Config.ARGB_8888)
+        if (paddedWidth <= 0 || proxy.height <= 0) return null
         buffer.rewind()
+        val requiredBytes = paddedWidth.toLong() * proxy.height.toLong() * 4L
+        if (buffer.remaining().toLong() < requiredBytes) return null
+        val bitmap = Bitmap.createBitmap(paddedWidth, proxy.height, Bitmap.Config.ARGB_8888)
         bitmap.copyPixelsFromBuffer(buffer)
         if (paddedWidth == proxy.width) return bitmap
         val cropped = Bitmap.createBitmap(bitmap, 0, 0, proxy.width, proxy.height)

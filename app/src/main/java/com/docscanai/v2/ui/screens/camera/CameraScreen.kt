@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -74,7 +73,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -96,8 +94,9 @@ import com.docscanai.v2.data.ScannedPage
 import com.docscanai.v2.detection.ImuMotionMonitor
 import com.docscanai.v2.ui.session.ScanSessionViewModel
 import java.io.File
-import kotlin.math.max
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -168,14 +167,7 @@ private fun CameraContent(
     val stateMachine = remember { CaptureStateMachine(scope) }
 
     val document by viewModel.document.collectAsStateWithLifecycle()
-    val quad by analyzer.quad.collectAsStateWithLifecycle()
-    val stableFrames by analyzer.stableFrames.collectAsStateWithLifecycle()
-    val frameAspect by analyzer.frameAspectRatio.collectAsStateWithLifecycle()
-    val gatePass by analyzer.gatePass.collectAsStateWithLifecycle()
-    val gateScore by analyzer.gateScore.collectAsStateWithLifecycle()
-    val autoCaptureEligible by analyzer.autoCaptureEligible.collectAsStateWithLifecycle()
-    val frameSignature by analyzer.frameSignature.collectAsStateWithLifecycle()
-    val frameTimestampMs by analyzer.frameTimestampMs.collectAsStateWithLifecycle()
+    val frame by analyzer.snapshot.collectAsStateWithLifecycle()
     val captureState by stateMachine.state.collectAsStateWithLifecycle()
     val indicator by stateMachine.indicator.collectAsStateWithLifecycle()
     val isProcessing by viewModel.isProcessing.collectAsStateWithLifecycle()
@@ -201,7 +193,7 @@ private fun CameraContent(
             importBusy = true
             try {
                 uris.forEach { uri ->
-                    val bitmap = withContext(Dispatchers.IO) { decodeImportedBitmap(context, uri) } ?: return@forEach
+                    val bitmap = withContext(Dispatchers.IO) { BitmapUtils.decodeImportedBitmap(context, uri) } ?: return@forEach
                     try {
                         val page = viewModel.processCapture(bitmap, manualQuadOverride = null)
                         lastThumbPath = page?.thumbnailFile
@@ -217,13 +209,15 @@ private fun CameraContent(
         }
     }
 
-    LaunchedEffect(quad, stableFrames, gatePass, gateScore, autoCaptureEligible, frameSignature, frameTimestampMs) {
-        stateMachine.onQuadUpdate(
-            if (gatePass && autoCaptureEligible) quad else null,
-            gateScore,
-            frameSignature,
-            frameTimestampMs
-        )
+    LaunchedEffect(frame) {
+        if (frame.frameTimestampMs > 0L) {
+            stateMachine.onQuadUpdate(
+                if (frame.gatePass && frame.autoCaptureEligible) frame.quad else null,
+                frame.gateScore,
+                frame.frameSignature,
+                frame.frameTimestampMs
+            )
+        }
     }
     LaunchedEffect(autoCapture) { stateMachine.autoCaptureEnabled = autoCapture }
 
@@ -259,24 +253,22 @@ private fun CameraContent(
     LaunchedEffect(Unit) {
         stateMachine.captureRequests.collect {
             controller.capture { bitmap ->
-                scope.launch {
+                scope.launch(start = CoroutineStart.ATOMIC) {
                     try {
-                        if (bitmap == null) {
-                            stateMachine.onCaptureFailed()
+                        if (!isActive || bitmap == null) {
+                            if (bitmap == null) stateMachine.onCaptureFailed()
                             return@launch
                         }
                         stateMachine.onStillCaptured()
                         // Always detect cleanly on the full-res still (no stale live-seed distortion).
-                        val page = try {
-                            viewModel.processCapture(bitmap, manualQuadOverride = null)
-                        } finally {
-                            runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
-                        }
+                        val page = viewModel.processCapture(bitmap, manualQuadOverride = null)
                         lastThumbPath = page?.thumbnailFile
                         stateMachine.onProcessingComplete()
                     } catch (t: Throwable) {
                         Diag.logThrowable("CameraScreen.capture", t)
                         stateMachine.onCaptureFailed()
+                    } finally {
+                        bitmap?.let { runCatching { if (!it.isRecycled) it.recycle() } }
                     }
                 }
             }
@@ -287,8 +279,8 @@ private fun CameraContent(
         AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
 
         CaptureOverlay(
-            quad = quad,
-            frameAspectRatio = frameAspect,
+            quad = frame.quad,
+            frameAspectRatio = frame.frameAspectRatio,
             previewAspect = PreviewFrameMapping.PREVIEW_ASPECT,
             active = captureState == CaptureState.LOCKED,
             modifier = Modifier.fillMaxSize()
@@ -308,10 +300,29 @@ private fun CameraContent(
             modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding()
         )
 
-        CaptureHint(
-            indicator = indicator,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 188.dp)
-        )
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 184.dp, start = 16.dp, end = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            processingError?.let { msg ->
+                Surface(
+                    color = Color(0xFF7A1F1F).copy(alpha = 0.92f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.clickable { viewModel.clearProcessingError() }
+                ) {
+                    Text(
+                        text = msg,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+            CaptureHint(indicator = indicator)
+        }
 
         CameraControls(
             modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
@@ -370,24 +381,6 @@ private fun CameraContent(
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     style = MaterialTheme.typography.labelLarge
-                )
-            }
-        }
-
-        processingError?.let { msg ->
-            Surface(
-                color = Color(0xFF7A1F1F).copy(alpha = 0.92f),
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 180.dp, start = 16.dp, end = 16.dp)
-                    .clickable { viewModel.clearProcessingError() }
-            ) {
-                Text(
-                    text = msg,
-                    color = Color.White,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    style = MaterialTheme.typography.bodySmall
                 )
             }
         }
@@ -557,7 +550,7 @@ private fun CameraControls(
             ControlToggle(
                 enhancementMode == EnhancementMode.ENHANCED || enhancementMode == EnhancementMode.BW,
                 Icons.Filled.AutoFixHigh,
-                enhancementLabel(enhancementMode),
+                enhancementMode.label,
                 onCycleEnhancement
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -622,13 +615,6 @@ private fun openAppSettings(context: Context) {
     }
 }
 
-private fun enhancementLabel(mode: EnhancementMode): String = when (mode) {
-    EnhancementMode.UNCUT -> "Uncut"
-    EnhancementMode.ORIGINAL -> "Original"
-    EnhancementMode.ENHANCED -> "Enhanced"
-    EnhancementMode.BW -> "B&W"
-}
-
 private fun nextMode(mode: EnhancementMode): EnhancementMode = when (mode) {
     EnhancementMode.ORIGINAL -> EnhancementMode.ENHANCED
     EnhancementMode.ENHANCED -> EnhancementMode.BW
@@ -637,34 +623,3 @@ private fun nextMode(mode: EnhancementMode): EnhancementMode = when (mode) {
 }
 
 private const val MAX_IMPORT_ITEMS = 20
-private const val IMPORT_DECODE_LONG_EDGE = 3000
-
-private fun decodeImportedBitmap(context: Context, uri: Uri): Bitmap? = try {
-    val resolver = context.contentResolver
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-    val options = BitmapFactory.Options().apply {
-        inPreferredConfig = Bitmap.Config.ARGB_8888
-        var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= IMPORT_DECODE_LONG_EDGE) sample *= 2
-        inSampleSize = sample
-    }
-    val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
-    val orientation = try {
-        resolver.openInputStream(uri)?.use {
-            ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-        } ?: ExifInterface.ORIENTATION_NORMAL
-    } catch (_: Throwable) {
-        ExifInterface.ORIENTATION_NORMAL
-    }
-    val deg = when (orientation) {
-        ExifInterface.ORIENTATION_ROTATE_90 -> 90
-        ExifInterface.ORIENTATION_ROTATE_180 -> 180
-        ExifInterface.ORIENTATION_ROTATE_270 -> 270
-        else -> 0
-    }
-    if (deg == 0) decoded else BitmapUtils.rotate(decoded, deg)
-} catch (t: Throwable) {
-    Diag.logThrowable("Import", t)
-    null
-}

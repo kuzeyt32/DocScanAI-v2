@@ -79,7 +79,6 @@ kotlin {
 dependencies {
     // Core / platform
     implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.appcompat)
 
     // Lifecycle + Compose host
     implementation(libs.androidx.lifecycle.runtime.ktx)

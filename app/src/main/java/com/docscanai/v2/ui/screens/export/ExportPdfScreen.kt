@@ -106,7 +106,7 @@ fun ExportPdfScreen(
         }
     }
 
-    LaunchedEffect(document.pages, quality) {
+    LaunchedEffect(document.pages, quality, pageSize) {
         if (document.pages.isEmpty()) {
             estimatedBytes = null
             estimating = false
@@ -167,7 +167,7 @@ fun ExportPdfScreen(
             ) {
                 OutlinedTextField(
                     value = fileName,
-                    onValueChange = { fileName = it },
+                    onValueChange = { fileName = it; result = null },
                     label = { Text("File name") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -176,9 +176,9 @@ fun ExportPdfScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Page size", style = MaterialTheme.typography.titleSmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SelectableChip("A4", pageSize == PageSize.A4) { pageSize = PageSize.A4 }
-                        SelectableChip("Letter", pageSize == PageSize.LETTER) { pageSize = PageSize.LETTER }
-                        SelectableChip("Fit", pageSize == PageSize.AUTO) { pageSize = PageSize.AUTO }
+                        SelectableChip("A4", pageSize == PageSize.A4) { pageSize = PageSize.A4; result = null }
+                        SelectableChip("Letter", pageSize == PageSize.LETTER) { pageSize = PageSize.LETTER; result = null }
+                        SelectableChip("Fit", pageSize == PageSize.AUTO) { pageSize = PageSize.AUTO; result = null }
                     }
                 }
 
@@ -193,7 +193,7 @@ fun ExportPdfScreen(
                     }
                     Switch(
                         checked = marginsEnabled && pageSize != PageSize.AUTO,
-                        onCheckedChange = { marginsEnabled = it },
+                        onCheckedChange = { marginsEnabled = it; result = null },
                         enabled = pageSize != PageSize.AUTO
                     )
                 }
@@ -215,14 +215,14 @@ fun ExportPdfScreen(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        SelectableChip("High", quality == 90) { quality = 90 }
-                        SelectableChip("Medium", quality == 70) { quality = 70 }
-                        SelectableChip("Low", quality == 50) { quality = 50 }
-                        SelectableChip("Tiny", quality == 30) { quality = 30 }
+                        SelectableChip("High", quality == 90) { quality = 90; result = null }
+                        SelectableChip("Medium", quality == 70) { quality = 70; result = null }
+                        SelectableChip("Low", quality == 50) { quality = 50; result = null }
+                        SelectableChip("Tiny", quality == 30) { quality = 30; result = null }
                     }
                     Slider(
                         value = quality.toFloat(),
-                        onValueChange = { quality = it.roundToInt() },
+                        onValueChange = { quality = it.roundToInt(); result = null },
                         valueRange = 25f..95f,
                         modifier = Modifier.fillMaxWidth()
                     )

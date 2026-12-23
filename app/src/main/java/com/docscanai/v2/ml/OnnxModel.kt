@@ -55,8 +55,8 @@ class OnnxModel private constructor(
      * Returns `null` when the session has been closed or inference fails.
      */
     fun run(inputs: Map<String, OnnxTensor>): OrtSession.Result? {
-        if (closed) return null
         return synchronized(lock) {
+            if (closed) return null
             try {
                 session.run(inputs)
             } catch (t: Throwable) {
@@ -64,68 +64,6 @@ class OnnxModel private constructor(
                 null
             }
         }
-    }
-
-    /**
-     * SUBTASK H30 — multi-output inference for graphs that emit several tensors (M-LSD emits
-     * junctions, scores and a displacement map).
-     *
-     * Returns every output that could be read, keyed by its graph name, with the value as a flat
-     * primitive array ([FloatArray], [IntArray] or [LongArray]). The caller must select by
-     * **shape**, not by name or index: ORT's `outputNames` is an unordered set, and the PINTO
-     * export's names are ordinal (`Identity`, `Identity_1`, `Identity_2`) which says nothing about
-     * which is which. Everything (input tensor + result) is allocated and released internally.
-     * Returns `null` when the session is closed or inference fails.
-     */
-    fun runAllOutputs(input: FloatBuffer, shape: LongArray): Map<String, Any>? {
-        if (closed) return null
-        val inputName = inputNames.firstOrNull() ?: return null
-        synchronized(lock) {
-            var tensor: OnnxTensor? = null
-            var result: OrtSession.Result? = null
-            return try {
-                tensor = OnnxTensor.createTensor(environment, input, shape)
-                result = session.run(mapOf(inputName to tensor))
-                val out = LinkedHashMap<String, Any>()
-                for (name in outputNames) {
-                    val t = result.get(name).orElse(null) as? OnnxTensor ?: continue
-                    val value: Any? = runCatching {
-                        t.floatBuffer?.let { buf ->
-                            buf.rewind()
-                            FloatArray(buf.remaining()).also { buf.get(it) }
-                        }
-                    }.getOrNull() ?: runCatching {
-                        t.intBuffer?.let { buf ->
-                            buf.rewind()
-                            IntArray(buf.remaining()).also { buf.get(it) }
-                        }
-                    }.getOrNull() ?: runCatching {
-                        t.longBuffer?.let { buf ->
-                            buf.rewind()
-                            LongArray(buf.remaining()).also { buf.get(it) }
-                        }
-                    }.getOrNull()
-                    if (value != null) out[name] = value
-                }
-                if (out.isEmpty()) null else out
-            } catch (t: Throwable) {
-                Log.w(TAG, "runAllOutputs failed for ${file.name}: ${t.message}")
-                null
-            } finally {
-                runCatching { result?.close() }
-                runCatching { tensor?.close() }
-            }
-        }
-    }
-
-    /**
-     * Shapes of every declared output, keyed by graph name (`null` for a non-tensor output).
-     * Used together with [runAllOutputs] to identify tensors by shape instead of by name.
-     */
-    val outputShapesByType: Map<String, LongArray?> by lazy {
-        runCatching {
-            session.outputInfo.mapValues { (_, node) -> (node.info as? TensorInfo)?.shape }
-        }.getOrDefault(emptyMap())
     }
 
     /**
@@ -143,9 +81,9 @@ class OnnxModel private constructor(
         outputName: String? = null,
         outputIndex: Int = 0
     ): FloatArray? {
-        if (closed) return null
         val inputName = inputNames.firstOrNull() ?: return null
         synchronized(lock) {
+            if (closed) return null
             var tensor: OnnxTensor? = null
             var result: OrtSession.Result? = null
             return try {
@@ -193,19 +131,11 @@ class OnnxModel private constructor(
         /**
          * Loads [file] through [factory], returning a validated [OnnxModel] or `null`.
          * Never throws; safe to call off the main thread (does disk + native work).
-         *
-         * @param allowXnnpack forwarded to [OrtSessionFactory.createSession]; callers pass
-         *   `false` for graphs that natively abort inside XNNPACK (SUBTASK D: dynamic-shape
-         *   UVDoc dewarp) so the session is created on CPU EP instead.
          */
-        fun load(
-            factory: OrtSessionFactory,
-            file: File,
-            allowXnnpack: Boolean = true
-        ): OnnxModel? {
+        fun load(factory: OrtSessionFactory, file: File): OnnxModel? {
             val env = factory.environment ?: return null
             if (!file.isFile || file.length() == 0L) return null
-            val session = factory.createSession(file, allowXnnpack) ?: return null
+            val session = factory.createSession(file) ?: return null
             return try {
                 val model = OnnxModel(env, session, file)
                 if (model.inputNames.isEmpty() || model.outputNames.isEmpty()) {

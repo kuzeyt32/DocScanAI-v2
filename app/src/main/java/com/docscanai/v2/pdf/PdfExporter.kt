@@ -3,7 +3,6 @@ package com.docscanai.v2.pdf
 import android.net.Uri
 import com.docscanai.v2.data.PageSize
 import com.docscanai.v2.data.ScannedPage
-import java.io.OutputStream
 
 /**
  * PDF export configuration (TECHNICAL_SPEC.md §9).
@@ -13,7 +12,6 @@ import java.io.OutputStream
  * @param quality 20–100 hint that drives both the maximum raster resolution and JPEG encoder quality
  *   used per page (higher = more detail, larger file). See [PdfCompressionProfile].
  * @param fileName explicit file name; when null the exporter generates `Scan_yyyyMMdd_HHmmss.pdf`.
- * @param title document title metadata (reserved for future info dictionary support).
  * @param marginPt uniform margin (in PDF points, 1/72") applied on A4/Letter pages. Ignored for
  *   [PageSize.AUTO] (a Fit page is exactly the image, so there is nothing to inset).
  */
@@ -21,7 +19,6 @@ data class PdfExportOptions(
     val pageSize: PageSize = PageSize.AUTO,
     val quality: Int = 90,
     val fileName: String? = null,
-    val title: String? = null,
     val marginPt: Float = 0f
 )
 
@@ -75,13 +72,6 @@ interface PdfExporter {
         pages: List<ScannedPage>,
         options: PdfExportOptions
     ): Long
-
-    /** Renders the page images (in order) into a PDF written to [output]. */
-    suspend fun exportToStream(
-        output: OutputStream,
-        pages: List<ScannedPage>,
-        options: PdfExportOptions
-    )
 
     /** Renders and publishes the PDF to public storage, returning a typed [PdfExportResult]. */
     suspend fun exportAndPublish(

@@ -81,10 +81,10 @@ class SessionStore(private val context: Context) {
                     imageFile = p.getString("imageFile"),
                     rawFile = if (p.isNull("rawFile")) null else p.getString("rawFile"),
                     thumbnailFile = if (p.isNull("thumbnailFile")) null else p.getString("thumbnailFile"),
-                    corners = if (p.has("corners")) decodeQuad(p.getJSONObject("corners")) else null,
+                    corners = if (!p.isNull("corners")) decodeQuad(p.getJSONObject("corners")) else null,
                     order = p.optInt("order", i),
                     rotationDegrees = p.optInt("rotationDegrees", 0),
-                    enhancement = if (p.has("enhancement")) {
+                    enhancement = if (!p.isNull("enhancement")) {
                         decodeEnhancement(p.getJSONObject("enhancement"))
                     } else {
                         PageEnhanceSettings()
@@ -126,14 +126,12 @@ class SessionStore(private val context: Context) {
         put("gamma", settings.gamma.toDouble())
         put("contrast", settings.contrast.toDouble())
         put("shadowRemove", settings.shadowRemove)
-        put("binarize", settings.binarize)
     }
 
     private fun decodeEnhancement(o: JSONObject): PageEnhanceSettings = PageEnhanceSettings(
         mode = EnhancementMode.fromId(o.optString("mode")),
         gamma = o.optDouble("gamma", 1.0).toFloat(),
         contrast = o.optDouble("contrast", 1.0).toFloat(),
-        shadowRemove = o.optBoolean("shadowRemove", true),
-        binarize = o.optBoolean("binarize", false)
+        shadowRemove = o.optBoolean("shadowRemove", true)
     )
 }

@@ -22,7 +22,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -114,7 +113,6 @@ fun ModelDownloadScreen(
         if (navigated) return
         navigated = true
         scope.launch {
-            settings.setModelsSkipped(true)
             settings.setFirstLaunchCompleted(true)
             onContinue()
         }

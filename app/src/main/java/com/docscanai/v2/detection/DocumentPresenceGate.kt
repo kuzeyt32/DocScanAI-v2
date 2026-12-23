@@ -7,13 +7,8 @@ import com.docscanai.v2.ml.OnnxModel
 import com.docscanai.v2.models.ModelRegistry
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.FloatBuffer
 import java.util.Locale
 import kotlin.math.sqrt
-import org.opencv.android.Utils
-import org.opencv.core.Mat
-import org.opencv.core.Size
-import org.opencv.imgproc.Imgproc
 
 /**
  * Lightweight zero-shot document-vs-scene verifier backed by **MobileCLIP2-S0 vision (W16 ONNX)**
@@ -104,65 +99,18 @@ class DocumentPresenceGate(
         } ?: return null
         val bank = resolvePromptBank() ?: return null
 
-        var ownedArgb: Bitmap? = null
-        val rgba = Mat()
-        val resizedRgba = Mat()
-        val resizedRgb = Mat()
         val startMs = System.currentTimeMillis()
         return try {
-            val argb = if (bitmap.config == Bitmap.Config.ARGB_8888) {
-                bitmap
-            } else {
-                bitmap.copy(Bitmap.Config.ARGB_8888, false)?.also { ownedArgb = it } ?: return null
-            }
-
-            Utils.bitmapToMat(argb, rgba)
-            if (rgba.empty() || rgba.channels() != 4) {
-                Diag.warn(TAG, "unexpected input Mat channels=${rgba.channels()} empty=${rgba.empty()}")
-                return null
-            }
-            // Resize first while 4-ch, release full-res Mat immediately, then drop alpha on 256x256.
-            Imgproc.resize(
-                rgba,
-                resizedRgba,
-                Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()),
-                0.0,
-                0.0,
-                Imgproc.INTER_LINEAR
-            )
-            rgba.release()
-            Imgproc.cvtColor(resizedRgba, resizedRgb, Imgproc.COLOR_RGBA2RGB)
-            resizedRgba.release()
-            if (!resizedRgb.isContinuous || resizedRgb.channels() != 3) {
-                Diag.warn(TAG, "resized RGB Mat invalid: ch=${resizedRgb.channels()} cont=${resizedRgb.isContinuous}")
-                return null
-            }
-
-            val plane = INPUT_SIZE * INPUT_SIZE
-            val bytes = rgbBytesTl.get()!!
-            resizedRgb.get(0, 0, bytes)
-
-            var minByte = 255
-            var maxByte = 0
-            val buffer = floatBufTl.get()!!.apply { clear() }
-            for (i in 0 until plane) {
-                val base = i * 3
-                val r = bytes[base].toInt() and 0xFF
-                val g = bytes[base + 1].toInt() and 0xFF
-                val b = bytes[base + 2].toInt() and 0xFF
-                if (r < minByte) minByte = r
-                if (g < minByte) minByte = g
-                if (b < minByte) minByte = b
-                if (r > maxByte) maxByte = r
-                if (g > maxByte) maxByte = g
-                if (b > maxByte) maxByte = b
-                buffer.put(i, r / 255f)
-                buffer.put(plane + i, g / 255f)
-                buffer.put(2 * plane + i, b / 255f)
-            }
-            buffer.rewind()
-
-            if (minByte == maxByte) return null
+            // Raw [0, 1] RGB normalization (MobileCLIP2-S0 preprocessing).
+            val buffer = RgbTensorPrep.prepare256(
+                bitmap = bitmap,
+                meanR = 0f,
+                meanG = 0f,
+                meanB = 0f,
+                stdR = 255f,
+                stdG = 255f,
+                stdB = 255f
+            ) ?: return null
 
             val outputName = if (model.outputNames.contains(OUTPUT_NAME)) {
                 OUTPUT_NAME
@@ -205,24 +153,16 @@ class DocumentPresenceGate(
         } catch (t: Throwable) {
             Diag.logThrowable(TAG, t)
             null
-        } finally {
-            resizedRgb.release()
-            resizedRgba.release()
-            rgba.release()
-            ownedArgb?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 
     companion object {
         private const val TAG = "DocGate"
-        const val INPUT_SIZE = 256
+        const val INPUT_SIZE = RgbTensorPrep.INPUT_SIZE
         private const val OUTPUT_NAME = "image_embeds"
 
         const val LIVE_PASS_MARGIN = -0.015f
         const val AUTO_CAPTURE_MARGIN = 0.005f
-
-        private val rgbBytesTl = ThreadLocal.withInitial { ByteArray(INPUT_SIZE * INPUT_SIZE * 3) }
-        private val floatBufTl = ThreadLocal.withInitial { FloatBuffer.allocate(INPUT_SIZE * INPUT_SIZE * 3) }
 
         /** Pure-Kotlin cosine similarity scorer against L2-normalized prompt banks (JVM-testable). */
         internal fun scoreEmbedding(

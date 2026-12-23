@@ -18,6 +18,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import com.docscanai.v2.core.util.BitmapUtils
 import com.docscanai.v2.core.util.Diag
@@ -47,13 +48,19 @@ class CameraController(
     private var imageCapture: ImageCapture? = null
     private var imageAnalysis: ImageAnalysis? = null
 
-    val isBound: Boolean get() = camera != null
-    val hasFlashUnit: Boolean get() = camera?.cameraInfo?.hasFlashUnit() == true
+    @Volatile private var bindGeneration = 0
+    @Volatile private var released = false
 
     fun bind(lifecycleOwner: LifecycleOwner, onReady: () -> Unit = {}) {
+        val myGen = ++bindGeneration
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
             try {
+                if (released || myGen != bindGeneration ||
+                    !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                ) {
+                    return@addListener
+                }
                 val cameraProvider = future.get()
                 provider = cameraProvider
 
@@ -116,6 +123,7 @@ class CameraController(
     }
 
     fun unbind() {
+        bindGeneration++
         imageCapture = null
         runCatching { imageAnalysis?.clearAnalyzer() }
         imageAnalysis = null
@@ -167,6 +175,7 @@ class CameraController(
     }
 
     fun release() {
+        released = true
         unbind()
         analysisExecutor.shutdown()
         captureExecutor.shutdown()

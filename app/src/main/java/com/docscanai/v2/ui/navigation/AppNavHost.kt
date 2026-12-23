@@ -65,7 +65,11 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
                 onOpenPage = { pageId -> navController.navigate(Routes.viewerPage(pageId)) },
                 onEditPage = { pageId -> navController.navigate(Routes.editPage(pageId)) },
                 onExport = { navController.navigate(Routes.EXPORT) },
-                onAddMore = { navController.navigate(Routes.CAMERA) }
+                onAddMore = {
+                    if (!navController.popBackStack(Routes.CAMERA, inclusive = false)) {
+                        navController.navigate(Routes.CAMERA) { launchSingleTop = true }
+                    }
+                }
             )
         }
 

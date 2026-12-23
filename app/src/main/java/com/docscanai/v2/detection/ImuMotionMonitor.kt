@@ -31,8 +31,6 @@ class ImuMotionMonitor(
     private val lastMotionAtMs = AtomicLong(0L)
     @Volatile private var started = false
 
-    val hasSensors: Boolean get() = gyroSensor != null || accelSensor != null
-
     val isMoving: Boolean
         get() {
             val last = lastMotionAtMs.get()

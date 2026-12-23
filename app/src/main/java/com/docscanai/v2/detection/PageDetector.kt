@@ -31,14 +31,11 @@ data class DetectionResult(
 
 /** Detects a single smart document boundary ([Quad]) in an upright bitmap. */
 interface PageDetector {
-    /** Latest full detection metadata for the last non-null [detect] call (single-flight). */
-    val lastDetection: DetectionResult? get() = null
-
-    /** Convenience provenance accessor for the last [detect] call. */
-    val lastProvenance: QuadProvenance get() = lastDetection?.provenance ?: QuadProvenance.UNKNOWN
-
     /** Returns the detected document quad in [bitmap] pixel coords, or `null` if none found. */
-    suspend fun detect(bitmap: Bitmap): Quad?
+    suspend fun detect(bitmap: Bitmap): Quad? = detectWithResult(bitmap)?.quad
+
+    /** Returns full detection metadata for [bitmap], or `null` if none found. */
+    suspend fun detectWithResult(bitmap: Bitmap): DetectionResult?
 
     /** Clears transient detector state (called on user reset). */
     fun reset() {}

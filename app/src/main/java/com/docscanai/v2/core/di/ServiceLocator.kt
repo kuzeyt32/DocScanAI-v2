@@ -79,13 +79,9 @@ object ServiceLocator {
     val scanSessionRepository: ScanSessionRepository by lazy { ScanSessionRepository(sessionStore) }
     val pdfExporter: PdfExporter by lazy { AndroidPdfExporter(requireContext()) }
 
-    /** Deterministic plain CPU EP factory (XNNPACK disabled for crash safety). */
+    /** Deterministic plain CPU EP factory. */
     val deterministicCpuFactory: OrtSessionFactory by lazy {
-        OrtSessionFactory(
-            enableNnapi = false,
-            enableXnnpack = false,
-            deterministicCompute = true
-        )
+        OrtSessionFactory(deterministicCompute = true)
     }
 
     val modelRegistry: ModelRegistry by lazy { ModelRegistry() }
@@ -93,8 +89,15 @@ object ServiceLocator {
         ModelDownloadManager(requireContext(), modelRegistry)
     }
 
-    private val fairScanModelLazy: Lazy<OnnxModel?> = lazy { createFairScanModel() }
-    val fairScanModel: OnnxModel? by fairScanModelLazy
+    private val modelLock = Any()
+    @Volatile private var cachedFairScanModel: OnnxModel? = null
+    @Volatile private var cachedDewarpGridModel: OnnxModel? = null
+    @Volatile private var cachedDocGateModel: OnnxModel? = null
+
+    val fairScanModel: OnnxModel?
+        get() = cachedFairScanModel ?: synchronized(modelLock) {
+            cachedFairScanModel ?: createFairScanModel()?.also { cachedFairScanModel = it }
+        }
 
     private fun createFairScanModel(): OnnxModel? {
         ensureOpenCv()
@@ -104,7 +107,7 @@ object ServiceLocator {
             fileName = ModelRegistry.BUNDLED_FAIRSCAN_FILE_NAME
         ) ?: return null
         return try {
-            OnnxModel.load(deterministicCpuFactory, file, allowXnnpack = false)?.also {
+            OnnxModel.load(deterministicCpuFactory, file)?.also {
                 Diag.log(TAG, "FairScan FP32 ONNX loaded bytes=${file.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
             }
         } catch (t: Throwable) {
@@ -113,8 +116,10 @@ object ServiceLocator {
         }
     }
 
-    private val dewarpGridModelLazy: Lazy<OnnxModel?> = lazy { createDewarpGridModel() }
-    val dewarpGridModel: OnnxModel? by dewarpGridModelLazy
+    val dewarpGridModel: OnnxModel?
+        get() = cachedDewarpGridModel ?: synchronized(modelLock) {
+            cachedDewarpGridModel ?: createDewarpGridModel()?.also { cachedDewarpGridModel = it }
+        }
 
     private fun createDewarpGridModel(): OnnxModel? {
         ensureOpenCv()
@@ -122,15 +127,17 @@ object ServiceLocator {
         if (!modelDownloadManager.isModelAvailable(spec.id)) return null
         val file = modelDownloadManager.modelFile(spec)
         return try {
-            OnnxModel.load(deterministicCpuFactory, file, allowXnnpack = false)
+            OnnxModel.load(deterministicCpuFactory, file)
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to load UVDoc grid model", t)
             null
         }
     }
 
-    private val docGateModelLazy: Lazy<OnnxModel?> = lazy { createDocGateModel() }
-    val docGateModel: OnnxModel? by docGateModelLazy
+    val docGateModel: OnnxModel?
+        get() = cachedDocGateModel ?: synchronized(modelLock) {
+            cachedDocGateModel ?: createDocGateModel()?.also { cachedDocGateModel = it }
+        }
 
     private fun createDocGateModel(): OnnxModel? {
         ensureOpenCv()
@@ -140,7 +147,7 @@ object ServiceLocator {
             fileName = ModelRegistry.BUNDLED_DOC_GATE_FILE_NAME
         ) ?: return null
         return try {
-            OnnxModel.load(deterministicCpuFactory, file, allowXnnpack = false)?.also {
+            OnnxModel.load(deterministicCpuFactory, file)?.also {
                 Diag.log(TAG, "MobileCLIP2-S0 W16 ONNX loaded bytes=${file.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
             }
         } catch (t: Throwable) {

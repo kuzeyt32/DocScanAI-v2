@@ -9,8 +9,6 @@ object Hashing {
     private const val BUFFER_SIZE = 64 * 1024
     private val HEX = "0123456789abcdef".toCharArray()
 
-    fun sha256Hex(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
-
     fun sha256Hex(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->

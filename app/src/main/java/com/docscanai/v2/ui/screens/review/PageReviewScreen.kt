@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -34,9 +35,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -70,6 +75,7 @@ fun PageReviewScreen(
     onAddMore: () -> Unit
 ) {
     val document by viewModel.document.collectAsStateWithLifecycle()
+    var pendingDeleteId by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
@@ -114,7 +120,7 @@ fun PageReviewScreen(
                         FilterChip(
                             selected = document.enhancementMode == mode,
                             onClick = { viewModel.setEnhancementMode(mode) },
-                            label = { Text(enhancementLabel(mode)) }
+                            label = { Text(mode.label) }
                         )
                     }
                 }
@@ -143,7 +149,7 @@ fun PageReviewScreen(
                             onMoveDown = { movePage(viewModel, document.pages, index, +1) },
                             onRotate = { viewModel.rotatePage(page.id, 90) },
                             onEdit = { onEditPage(page.id) },
-                            onDelete = { viewModel.removePage(page.id) }
+                            onDelete = { pendingDeleteId = page.id }
                         )
                     }
                 }
@@ -166,6 +172,23 @@ fun PageReviewScreen(
                 }
             }
         }
+    }
+
+    pendingDeleteId?.let { id ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteId = null },
+            title = { Text("Delete page?") },
+            text = { Text("This page will be removed from the current scan.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.removePage(id)
+                    pendingDeleteId = null
+                }) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteId = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 
@@ -197,10 +220,10 @@ private fun ReviewPageRow(
                     .clickable { onOpen() } // tap to view full-screen before exporting
             )
             Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("Page ${index + 1}", style = MaterialTheme.typography.bodyLarge)
                 val subtitle = buildString {
-                    append(enhancementLabel(page.enhancement.mode))
+                    append(page.enhancement.mode.label)
                     if (page.rotationDegrees != 0) append(" • ${page.rotationDegrees}°")
                 }
                 Text(
@@ -208,21 +231,27 @@ private fun ReviewPageRow(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            }
-            IconButton(onClick = onMoveUp, enabled = index > 0) {
-                Icon(Icons.Filled.ArrowUpward, contentDescription = "Move up")
-            }
-            IconButton(onClick = onMoveDown, enabled = index < count - 1) {
-                Icon(Icons.Filled.ArrowDownward, contentDescription = "Move down")
-            }
-            IconButton(onClick = onRotate) {
-                Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate")
-            }
-            IconButton(onClick = onEdit) {
-                Icon(Icons.Filled.Edit, contentDescription = "Edit page")
-            }
-            IconButton(onClick = onDelete) {
-                Icon(Icons.Filled.Delete, contentDescription = "Delete page")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onMoveUp, enabled = index > 0, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Filled.ArrowUpward, contentDescription = "Move up", modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = onMoveDown, enabled = index < count - 1, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Filled.ArrowDownward, contentDescription = "Move down", modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = onRotate, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate", modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Filled.Edit, contentDescription = "Edit page", modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Filled.Delete, contentDescription = "Delete page", modifier = Modifier.size(20.dp))
+                    }
+                }
             }
         }
     }
@@ -242,11 +271,4 @@ private fun movePage(
     ids[index] = ids[target]
     ids[target] = tmp
     viewModel.reorderPages(ids)
-}
-
-private fun enhancementLabel(mode: EnhancementMode): String = when (mode) {
-    EnhancementMode.UNCUT -> "Uncut"
-    EnhancementMode.ORIGINAL -> "Original"
-    EnhancementMode.ENHANCED -> "Enhanced"
-    EnhancementMode.BW -> "B&W"
 }

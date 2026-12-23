@@ -13,13 +13,40 @@ import com.docscanai.v2.detection.ImuMotionMonitor
 import com.docscanai.v2.detection.PageDetector
 import com.docscanai.v2.detection.QuadKalmanFilter
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+/**
+ * Atomic per-frame analysis output. Every field is published together in a single
+ * [FrameAnalyzer.snapshot] assignment so consumers never observe torn frame metadata.
+ */
+data class FrameSnapshot(
+    val quad: Quad? = null,
+    val gatePass: Boolean = false,
+    val gateScore: Double = 0.0,
+    val autoCaptureEligible: Boolean = false,
+    val frameSignature: ByteArray? = null,
+    val frameTimestampMs: Long = 0L,
+    val frameAspectRatio: Float = PreviewFrameMapping.PREVIEW_ASPECT
+)
+
+/** Mean absolute difference in `[0, 1]` between two luma frame signatures, or `null` if incomparable. */
+internal fun signatureMotionMad(a: ByteArray?, b: ByteArray?): Double? {
+    if (a == null || b == null || a.size != b.size || a.isEmpty()) return null
+    var sum = 0L
+    for (i in a.indices) {
+        sum += abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF))
+    }
+    return sum.toDouble() / a.size / 255.0
+}
 
 /**
  * Live `ImageAnalysis.Analyzer` combining:
@@ -33,8 +60,7 @@ class FrameAnalyzer(
     private val scope: CoroutineScope,
     private val dispatcher: CoroutineDispatcher,
     private val documentPresenceGate: DocumentPresenceGate? = null,
-    private val workingLongEdge: Int = 512,
-    private val maxJitter: Float = 0.045f
+    private val workingLongEdge: Int = 512
 ) : ImageAnalysis.Analyzer {
 
     private val kalman = QuadKalmanFilter()
@@ -47,29 +73,8 @@ class FrameAnalyzer(
     private var lastDocGateAtMs = 0L
     private var lastDocGateSig: ByteArray? = null
 
-    private val _quad = MutableStateFlow<Quad?>(null)
-    val quad: StateFlow<Quad?> = _quad.asStateFlow()
-
-    private val _stableFrames = MutableStateFlow(0)
-    val stableFrames: StateFlow<Int> = _stableFrames.asStateFlow()
-
-    private val _gatePass = MutableStateFlow(false)
-    val gatePass: StateFlow<Boolean> = _gatePass.asStateFlow()
-
-    private val _gateScore = MutableStateFlow(0.0)
-    val gateScore: StateFlow<Double> = _gateScore.asStateFlow()
-
-    private val _autoCaptureEligible = MutableStateFlow(false)
-    val autoCaptureEligible: StateFlow<Boolean> = _autoCaptureEligible.asStateFlow()
-
-    private val _frameSignature = MutableStateFlow<ByteArray?>(null)
-    val frameSignature: StateFlow<ByteArray?> = _frameSignature.asStateFlow()
-
-    private val _frameTimestampMs = MutableStateFlow(0L)
-    val frameTimestampMs: StateFlow<Long> = _frameTimestampMs.asStateFlow()
-
-    private val _frameAspectRatio = MutableStateFlow(PreviewFrameMapping.PREVIEW_ASPECT)
-    val frameAspectRatio: StateFlow<Float> = _frameAspectRatio.asStateFlow()
+    private val _snapshot = MutableStateFlow(FrameSnapshot())
+    val snapshot: StateFlow<FrameSnapshot> = _snapshot.asStateFlow()
 
     override fun analyze(image: ImageProxy) {
         if (!busy.compareAndSet(false, true)) {
@@ -91,16 +96,15 @@ class FrameAnalyzer(
             return
         }
         val timestampMs = SystemClock.elapsedRealtime()
-        _frameAspectRatio.value = working.width.toFloat() / working.height.toFloat()
-        _frameTimestampMs.value = timestampMs
+        val aspectRatio = working.width.toFloat() / working.height.toFloat()
 
         try {
-            scope.launch(dispatcher) {
+            scope.launch(dispatcher, start = CoroutineStart.ATOMIC) {
                 try {
+                    if (!isActive) return@launch
                     val signature = signatureOf(working)
-                    val mad = motionMad(lastSignature, signature)
+                    val mad = signatureMotionMad(lastSignature, signature)
                     lastSignature = signature
-                    _frameSignature.value = signature
 
                     val imuMoving = imuMotionMonitor.isMoving
                     val madMoving = mad != null && mad > MOTION_SKIP_MAD
@@ -116,58 +120,106 @@ class FrameAnalyzer(
                                 )
                             )
                         }
-                        _gatePass.value = false
-                        _autoCaptureEligible.value = false
-                        _gateScore.value = 0.0
-                        updateTracking(null, timestampMs, 0f)
+                        val filtered = updateTracking(null, timestampMs, 0f)
+                        publish(
+                            quad = filtered,
+                            gatePass = false,
+                            gateScore = 0.0,
+                            autoCaptureEligible = false,
+                            signature = signature,
+                            timestampMs = timestampMs,
+                            aspectRatio = aspectRatio
+                        )
                         return@launch
                     }
 
-                    val rawQuad = try {
-                        pageDetector.detect(working)
+                    val detection = try {
+                        pageDetector.detectWithResult(working)
                     } catch (_: Throwable) {
                         null
                     }
-                    val detection = pageDetector.lastDetection
-                    val gate = rawQuad?.let { PagePlausibility.evaluate(working, it, "live", detection) }
-                    var accepted = if (gate != null && gate.passed) rawQuad else null
-                    var autoEligible = gate?.autoCaptureEligible == true
+                    val rawQuad = detection?.quad
 
-                    if (accepted != null && documentPresenceGate != null) {
-                        val cached = lastDocGateScore
-                        val canReuse = cached != null &&
-                            (timestampMs - lastDocGateAtMs) < DOC_GATE_CACHE_MS &&
-                            (motionMad(lastDocGateSig, signature)?.let { it <= DOC_GATE_REUSE_MAD } == true)
-                        val docScore = if (canReuse) {
-                            cached
+                    var accepted: Quad? = null
+                    var autoEligible = false
+                    var gateScore = 0.0
+
+                    if (rawQuad != null) {
+                        if (documentPresenceGate == null) {
+                            val gate = PagePlausibility.evaluate(
+                                working,
+                                rawQuad,
+                                "live",
+                                detection,
+                                runContentAnalysis = true
+                            )
+                            gateScore = gate.score
+                            if (gate.passed) {
+                                accepted = rawQuad
+                                autoEligible = gate.autoCaptureEligible
+                            }
                         } else {
-                            runCatching { documentPresenceGate.evaluate(working) }.getOrNull()?.also {
-                                lastDocGateScore = it
-                                lastDocGateAtMs = timestampMs
-                                lastDocGateSig = signature
+                            val baseGate = PagePlausibility.evaluate(
+                                working,
+                                rawQuad,
+                                "live",
+                                detection,
+                                runContentAnalysis = false
+                            )
+                            gateScore = baseGate.score
+                            if (baseGate.passed) {
+                                val cached = lastDocGateScore
+                                val canReuse = cached != null &&
+                                    (timestampMs - lastDocGateAtMs) < DOC_GATE_CACHE_MS &&
+                                    (signatureMotionMad(lastDocGateSig, signature)?.let { it <= DOC_GATE_REUSE_MAD } == true)
+                                val docScore = if (canReuse) {
+                                    cached
+                                } else {
+                                    runCatching { documentPresenceGate.evaluate(working) }.getOrNull()?.also {
+                                        lastDocGateScore = it
+                                        lastDocGateAtMs = timestampMs
+                                        lastDocGateSig = signature
+                                    }
+                                }
+                                if (docScore != null) {
+                                    if (docScore.isDocumentLive) {
+                                        accepted = rawQuad
+                                        autoEligible = (detection != null && detection.maskScore >= DOC_GATE_MASK_AUTO_MIN) &&
+                                            docScore.isDocumentAuto
+                                    }
+                                } else {
+                                    // Gate model failed to load/evaluate: fall back to content analysis.
+                                    val fallback = PagePlausibility.evaluate(
+                                        working,
+                                        rawQuad,
+                                        "live",
+                                        detection,
+                                        runContentAnalysis = true
+                                    )
+                                    gateScore = fallback.score
+                                    if (fallback.passed) {
+                                        accepted = rawQuad
+                                        autoEligible = fallback.autoCaptureEligible
+                                    }
+                                }
                             }
-                        }
-                        if (docScore != null) {
-                            if (!docScore.isDocumentLive) {
-                                accepted = null
-                                _gatePass.value = false
-                                _autoCaptureEligible.value = false
-                                _gateScore.value = 0.0
-                                updateTracking(null, timestampMs, 0f)
-                                return@launch
-                            }
-                            autoEligible = (detection != null && detection.maskScore >= DOC_GATE_MASK_AUTO_MIN) &&
-                                docScore.isDocumentAuto
                         }
                     }
 
-                    _gatePass.value = accepted != null
-                    _autoCaptureEligible.value = autoEligible
-                    _gateScore.value = gate?.score ?: 0.0
-
                     val normalized = accepted?.let { normalize(it, working.width, working.height) }
-                    val confidence = (detection?.maskScore ?: gate?.score ?: 1.0).toFloat().coerceIn(0.3f, 1.0f)
-                    updateTracking(normalized, timestampMs, confidence)
+                    val confidence = (detection?.maskScore ?: gateScore.takeIf { it > 0.0 } ?: 1.0)
+                        .toFloat()
+                        .coerceIn(0.3f, 1.0f)
+                    val filtered = updateTracking(normalized, timestampMs, confidence)
+                    publish(
+                        quad = filtered,
+                        gatePass = accepted != null,
+                        gateScore = gateScore,
+                        autoCaptureEligible = autoEligible && accepted != null,
+                        signature = signature,
+                        timestampMs = timestampMs,
+                        aspectRatio = aspectRatio
+                    )
                 } finally {
                     runCatching { if (!working.isRecycled) working.recycle() }
                     busy.set(false)
@@ -187,43 +239,46 @@ class FrameAnalyzer(
             lastDocGateAtMs = 0L
             lastDocGateSig = null
         }
-        _quad.value = null
-        _stableFrames.value = 0
-        _gatePass.value = false
-        _autoCaptureEligible.value = false
-        _gateScore.value = 0.0
+        _snapshot.value = _snapshot.value.copy(
+            quad = null,
+            gatePass = false,
+            gateScore = 0.0,
+            autoCaptureEligible = false
+        )
     }
 
     fun release() {
         resetTracking()
-        _frameSignature.value = null
-        _frameTimestampMs.value = 0L
+        _snapshot.value = _snapshot.value.copy(
+            frameSignature = null,
+            frameTimestampMs = 0L
+        )
     }
 
-    private fun updateTracking(measured: Quad?, timestampMs: Long, confidence: Float) {
+    private fun publish(
+        quad: Quad?,
+        gatePass: Boolean,
+        gateScore: Double,
+        autoCaptureEligible: Boolean,
+        signature: ByteArray?,
+        timestampMs: Long,
+        aspectRatio: Float
+    ) {
+        _snapshot.value = FrameSnapshot(
+            quad = quad,
+            gatePass = gatePass,
+            gateScore = gateScore,
+            autoCaptureEligible = autoCaptureEligible,
+            frameSignature = signature,
+            frameTimestampMs = timestampMs,
+            frameAspectRatio = aspectRatio
+        )
+    }
+
+    private fun updateTracking(measured: Quad?, timestampMs: Long, confidence: Float): Quad? {
         synchronized(stateLock) {
-            val filtered = kalman.update(measured, timestampMs, confidence)
-            _quad.value = filtered
-            if (measured == null || filtered == null) {
-                if (filtered == null) _stableFrames.value = 0
-                return
-            }
-            val jitter = maxCornerDelta(filtered, measured)
-            _stableFrames.value = if (jitter <= maxJitter) {
-                (_stableFrames.value + 1).coerceAtMost(120)
-            } else {
-                0
-            }
+            return kalman.update(measured, timestampMs, confidence)
         }
-    }
-
-    private fun motionMad(a: ByteArray?, b: ByteArray?): Double? {
-        if (a == null || b == null || a.size != b.size || a.isEmpty()) return null
-        var sum = 0L
-        for (i in a.indices) {
-            sum += kotlin.math.abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF))
-        }
-        return sum.toDouble() / a.size / 255.0
     }
 
     private fun signatureOf(bitmap: Bitmap): ByteArray? = try {
@@ -254,15 +309,6 @@ class FrameAnalyzer(
             bottomRight = Point(quad.bottomRight.x / fw, quad.bottomRight.y / fh),
             bottomLeft = Point(quad.bottomLeft.x / fw, quad.bottomLeft.y / fh)
         )
-    }
-
-    private fun maxCornerDelta(a: Quad, b: Quad): Float {
-        var maxDelta = 0f
-        a.points.zip(b.points).forEach { (p, q) ->
-            val d = hypot((p.x - q.x).toDouble(), (p.y - q.y).toDouble()).toFloat()
-            if (d > maxDelta) maxDelta = d
-        }
-        return maxDelta
     }
 
     private companion object {

@@ -42,6 +42,7 @@ import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -101,24 +102,6 @@ internal const val DETAIL_ZOOM_THRESHOLD = 1.8f
  * and the heap-derived pixel budget.
  */
 private const val DETAIL_TARGET_MULTIPLIER = 4f
-
-/**
- * Test/telemetry probe for the detail swap. Instrumented tests cannot read the bitmap a Compose
- * `Image` is drawing, so the viewer records the long edge it actually installed. Internal, no
- * behaviour change (single volatile write when a tier is displayed).
- */
-internal object ViewerDetailProbe {
-    @Volatile
-    var lastPreviewLongEdge: Int = 0
-
-    @Volatile
-    var lastDetailLongEdge: Int = 0
-
-    fun reset() {
-        lastPreviewLongEdge = 0
-        lastDetailLongEdge = 0
-    }
-}
 
 /**
  * SUBTASK H10 — the single pan-clamp rule used by [ZoomableImageView]: at [atScale] the image
@@ -207,12 +190,17 @@ fun PageViewerContent(
         // True while the current page is zoomed in. Disables the pager so panning works unimpeded.
         var zoomed by remember { mutableStateOf(false) }
 
-        // A new page always starts at fit; reset the pager-gating flag with it.
-        LaunchedEffect(pagerState.currentPage) { zoomed = false }
+        // Reset pager-gating zoom flag when switching pages or toggling original/processed.
+        LaunchedEffect(pagerState.currentPage, showRaw) { zoomed = false }
 
         val currentPage = pages.getOrNull(pagerState.currentPage)
-        val rawAvailable = remember(currentPage) {
-            currentPage?.rawFile?.let { File(it).exists() } == true
+        val rawAvailable by produceState(initialValue = false, key1 = currentPage?.rawFile) {
+            value = withContext(Dispatchers.IO) {
+                currentPage?.rawFile?.let { File(it).exists() } == true
+            }
+        }
+        LaunchedEffect(pagerState.currentPage, rawAvailable) {
+            if (!rawAvailable && showRaw) showRaw = false
         }
 
         Box(modifier = Modifier.fillMaxSize()) {
@@ -316,16 +304,15 @@ private fun PageViewerPage(
         // Detail tier: 4× the fitted long edge; the decoder clamps by source size / 4096 / budget.
         val detailTargetLongEdge = (targetLongEdge * DETAIL_TARGET_MULTIPLIER).toInt()
 
-        // Two ownership slots. These state objects are stable per imagePath, so disposal can read
-        // the LATEST bitmap even though it runs after recomposition.
-        val previewState = remember(imagePath) { mutableStateOf<Bitmap?>(null) }
-        val detailState = remember(imagePath) { mutableStateOf<Bitmap?>(null) }
-        var loadError by remember(imagePath) { mutableStateOf<String?>(null) }
+        // Two ownership slots keyed by imagePath + rotationDegrees so disposal stays matched.
+        val previewState = remember(imagePath, rotationDegrees) { mutableStateOf<Bitmap?>(null) }
+        val detailState = remember(imagePath, rotationDegrees) { mutableStateOf<Bitmap?>(null) }
+        var loadError by remember(imagePath, rotationDegrees) { mutableStateOf<String?>(null) }
         // Published by the gesture loop; read only inside snapshotFlow, so no per-frame recompose.
-        val scaleState = remember(imagePath) { mutableFloatStateOf(MIN_SCALE) }
+        val scaleState = remember(imagePath, rotationDegrees) { mutableFloatStateOf(MIN_SCALE) }
 
         // --- Tier 1: preview (unchanged contract, never waits on detail) --------------------
-        LaunchedEffect(imagePath, targetLongEdge) {
+        LaunchedEffect(imagePath, rotationDegrees, targetLongEdge) {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     PageImageDecoder.decode(
@@ -336,10 +323,13 @@ private fun PageViewerPage(
                 }
             }
             val ok = result.getOrNull()
+            if (!isActive) {
+                ok?.let { if (!it.isRecycled) it.recycle() }
+                return@LaunchedEffect
+            }
             if (ok != null) {
                 previewState.value = ok
                 loadError = null
-                ViewerDetailProbe.lastPreviewLongEdge = max(ok.width, ok.height)
             } else {
                 result.exceptionOrNull()?.let { Diag.logThrowable("Viewer.decode", it) }
                 previewState.value = null
@@ -348,7 +338,7 @@ private fun PageViewerPage(
         }
 
         // --- Tier 2: zoom-detail (ONE async decode per page, after the threshold) -----------
-        LaunchedEffect(imagePath, detailTargetLongEdge) {
+        LaunchedEffect(imagePath, rotationDegrees, detailTargetLongEdge) {
             val path = imagePath ?: return@LaunchedEffect
             if (detailState.value != null) return@LaunchedEffect
             // Suspend until the user actually crosses the zoom threshold (fires once).
@@ -382,7 +372,6 @@ private fun PageViewerPage(
             }
             val longEdge = max(decoded.width, decoded.height)
             detailState.value = decoded
-            ViewerDetailProbe.lastDetailLongEdge = longEdge
             val heapDeltaMb = (Debug.getNativeHeapAllocatedSize() - heapBefore)
                 .coerceAtLeast(0L) / PageImageDecoder.BYTES_PER_MB
             Diag.log(
@@ -406,8 +395,8 @@ private fun PageViewerPage(
             if (stale != null && !stale.isRecycled) stale.recycle()
         }
 
-        // Both slots are recycled when the page (imagePath) leaves composition or is replaced.
-        DisposableEffect(imagePath) {
+        // Both slots are recycled when the page/rotation leaves composition or is replaced.
+        DisposableEffect(imagePath, rotationDegrees) {
             val previewSlot = previewState
             val detailSlot = detailState
             onDispose {
@@ -431,6 +420,7 @@ private fun PageViewerPage(
             else -> ZoomableImageView(
                 bitmap = bmp,
                 pageIndex = pageIndex,
+                resetKey = "$pageIndex:${imagePath.orEmpty()}:$rotationDegrees",
                 containerW = containerW,
                 containerH = containerH,
                 scaleState = scaleState,
@@ -455,6 +445,7 @@ private fun PageViewerPage(
 private fun ZoomableImageView(
     bitmap: Bitmap,
     pageIndex: Int,
+    resetKey: String,
     containerW: Float,
     containerH: Float,
     scaleState: MutableFloatState,
@@ -470,10 +461,10 @@ private fun ZoomableImageView(
     val displayH = imgH * fit
     val containerCenter = Offset(containerW / 2f, containerH / 2f)
 
-    // SUBTASK H11: keyed on the PAGE, not the bitmap, so swapping the preview for the detail
-    // bitmap keeps the exact pan/scale state (a detail swap must not reset the user's zoom).
-    var scale by remember(pageIndex) { mutableStateOf(MIN_SCALE) }
-    var offset by remember(pageIndex) { mutableStateOf(Offset.Zero) }
+    // Keyed on page + imagePath + rotation so preview->detail swaps preserve zoom while
+    // page changes or Processed/Original toggles reset zoom and scaleState cleanly together.
+    var scale by remember(resetKey) { mutableStateOf(MIN_SCALE) }
+    var offset by remember(resetKey) { mutableStateOf(Offset.Zero) }
 
     /** Clamps a translation so the (scaled) image always overlaps the viewport. */
     fun clampOffset(candidate: Offset, atScale: Float): Offset =

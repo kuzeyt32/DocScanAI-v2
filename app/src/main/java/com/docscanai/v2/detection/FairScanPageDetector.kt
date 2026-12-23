@@ -5,7 +5,6 @@ import com.docscanai.v2.core.util.Diag
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
 import com.docscanai.v2.ml.OnnxModel
-import java.nio.FloatBuffer
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -31,13 +30,8 @@ class FairScanPageDetector(
     private val modelProvider: () -> OnnxModel?
 ) : PageDetector {
 
-    @Volatile
-    override var lastDetection: DetectionResult? = null
-        private set
-
-    override suspend fun detect(bitmap: Bitmap): Quad? {
+    override suspend fun detectWithResult(bitmap: Bitmap): DetectionResult? {
         if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) {
-            lastDetection = null
             return null
         }
 
@@ -50,101 +44,41 @@ class FairScanPageDetector(
         }
 
         if (model != null) {
-            val segResult = detectWithFairScan(model, bitmap, startMs)
-            if (segResult != null) {
-                lastDetection = segResult
-                return segResult.quad
-            }
-            lastDetection = null
-            return null
+            return detectWithFairScan(model, bitmap, startMs)
         }
 
         // Classical fallback strictly for AI-OFF / missing-asset mode.
         val fallback = detectClassical(bitmap)
         if (fallback != null) {
-            val res = DetectionResult(
+            Diag.log(
+                TAG,
+                "classical fallback found quad in ${System.currentTimeMillis() - startMs}ms"
+            )
+            return DetectionResult(
                 quad = fallback,
                 maskScore = 0.0,
                 outsideMean = 0.0,
                 provenance = QuadProvenance.CLASSICAL_FALLBACK
             )
-            lastDetection = res
-            Diag.log(
-                TAG,
-                "classical fallback found quad in ${System.currentTimeMillis() - startMs}ms"
-            )
-            return fallback
         }
-        lastDetection = null
         return null
     }
 
-    override fun reset() {
-        lastDetection = null
-    }
+    override fun reset() = Unit
 
-    override fun release() {
-        lastDetection = null
-    }
+    override fun release() = Unit
 
     private fun detectWithFairScan(model: OnnxModel, bitmap: Bitmap, startMs: Long): DetectionResult? {
-        var ownedArgb: Bitmap? = null
-        val rgba = Mat()
-        val resizedRgba = Mat()
-        val resizedRgb = Mat()
         return try {
-            val argb = if (bitmap.config == Bitmap.Config.ARGB_8888) {
-                bitmap
-            } else {
-                bitmap.copy(Bitmap.Config.ARGB_8888, false)?.also { ownedArgb = it } ?: return null
-            }
-
-            Utils.bitmapToMat(argb, rgba)
-            if (rgba.empty() || rgba.channels() != 4) {
-                Diag.warn(TAG, "unexpected input Mat channels=${rgba.channels()} empty=${rgba.empty()}")
-                return null
-            }
-            // Direct 256x256 INTER_LINEAR resize FIRST (FairScan was trained without letterboxing),
-            // then drop full-res rgba before converting the tiny 256x256 Mat to RGB (avoids ~36 MB alloc on stills).
-            Imgproc.resize(rgba, resizedRgba, Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
-            rgba.release()
-            // Mandatory RGBA -> RGB conversion (silent OpenCV bug guard from v1).
-            Imgproc.cvtColor(resizedRgba, resizedRgb, Imgproc.COLOR_RGBA2RGB)
-            resizedRgba.release()
-            if (!resizedRgb.isContinuous || resizedRgb.channels() != 3) {
-                Diag.warn(TAG, "resized RGB Mat invalid: continuous=${resizedRgb.isContinuous} ch=${resizedRgb.channels()}")
-                return null
-            }
-
-            val plane = INPUT_SIZE * INPUT_SIZE
-            val bytes = rgbBytesTl.get()!!
-            resizedRgb.get(0, 0, bytes)
-
-            var minByte = 255
-            var maxByte = 0
-            val buffer = floatBufTl.get()!!.apply { clear() }
-            for (i in 0 until plane) {
-                val base = i * 3
-                val r = bytes[base].toInt() and 0xFF
-                val g = bytes[base + 1].toInt() and 0xFF
-                val b = bytes[base + 2].toInt() and 0xFF
-                if (r < minByte) minByte = r
-                if (g < minByte) minByte = g
-                if (b < minByte) minByte = b
-                if (r > maxByte) maxByte = r
-                if (g > maxByte) maxByte = g
-                if (b > maxByte) maxByte = b
-                buffer.put(i, (r - MEAN_R) / STD_R)
-                buffer.put(plane + i, (g - MEAN_G) / STD_G)
-                buffer.put(2 * plane + i, (b - MEAN_B) / STD_B)
-            }
-            buffer.rewind()
-
-            // Guard against blank/all-constant tensors.
-            if (minByte == maxByte) {
-                Diag.warn(TAG, "uniform blank input frame (val=$minByte); skipping inference")
-                return null
-            }
+            val buffer = RgbTensorPrep.prepare256(
+                bitmap = bitmap,
+                meanR = MEAN_R,
+                meanG = MEAN_G,
+                meanB = MEAN_B,
+                stdR = STD_R,
+                stdG = STD_G,
+                stdB = STD_B
+            ) ?: return null
 
             val outputName = if (model.outputNames.contains(OUTPUT_NAME)) {
                 OUTPUT_NAME
@@ -157,6 +91,7 @@ class FairScanPageDetector(
                 outputName = outputName
             ) ?: return null
 
+            val plane = INPUT_SIZE * INPUT_SIZE
             if (probs.size != plane) {
                 Diag.warn(TAG, "unexpected FairScan output length=${probs.size}, expected=$plane")
                 return null
@@ -197,11 +132,6 @@ class FairScanPageDetector(
         } catch (t: Throwable) {
             Diag.logThrowable(TAG, t)
             null
-        } finally {
-            resizedRgb.release()
-            resizedRgba.release()
-            rgba.release()
-            ownedArgb?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 
@@ -288,12 +218,9 @@ class FairScanPageDetector(
 
     companion object {
         private const val TAG = "Detect"
-        const val INPUT_SIZE = 256
+        const val INPUT_SIZE = RgbTensorPrep.INPUT_SIZE
         private const val OUTPUT_NAME = "probs"
         private const val CLASSICAL_WORK_EDGE = 512
-
-        private val rgbBytesTl = ThreadLocal.withInitial { ByteArray(INPUT_SIZE * INPUT_SIZE * 3) }
-        private val floatBufTl = ThreadLocal.withInitial { FloatBuffer.allocate(INPUT_SIZE * INPUT_SIZE * 3) }
 
         // Exact ImageNet RGB normalization from FairScan train.py (Albumentations default).
         private const val MEAN_R = 123.675f

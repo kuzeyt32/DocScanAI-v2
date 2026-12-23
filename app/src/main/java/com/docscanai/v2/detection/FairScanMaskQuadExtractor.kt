@@ -73,7 +73,6 @@ object FairScanMaskQuadExtractor {
             probBytes[i] = (p * 255f).roundToInt().coerceIn(0, 255).toByte()
         }
 
-        val probF = Mat(mh, mw, CvType.CV_32FC1)
         val probU8 = Mat(mh, mw, CvType.CV_8UC1)
         val probSmooth = Mat()
         val kClose = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
@@ -86,7 +85,6 @@ object FairScanMaskQuadExtractor {
                 if (v.isFinite()) totalProb += v.coerceIn(0f, 1f).toDouble()
             }
 
-            probF.put(0, 0, probs.copyOfRange(0, count))
             probU8.put(0, 0, probBytes)
             Imgproc.GaussianBlur(probU8, probSmooth, Size(3.0, 3.0), 0.0)
 
@@ -161,7 +159,6 @@ object FairScanMaskQuadExtractor {
             )
             return ExtractedQuad(quad = quad, maskScore = insideMean, outsideMean = outsideMean)
         } finally {
-            probF.release()
             probU8.release()
             probSmooth.release()
             kClose.release()

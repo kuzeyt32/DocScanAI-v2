@@ -32,7 +32,6 @@ import org.opencv.imgproc.Imgproc
  *   either modest document text structure OR very high confident mask + uniform paper interior.
  * - **`CLASSICAL_FALLBACK` (AI toggle OFF):** preserves v1's strict geometry (`55°..125°`),
  *   `score >= 0.55`, `text >= 0.30`, and `coherence >= 0.38` for live auto-capture.
- * - **`MANUAL`:** always passes (explicit user crop).
  */
 object PagePlausibility {
 
@@ -90,21 +89,12 @@ object PagePlausibility {
         quad: Quad,
         id: String = "frame",
         detection: DetectionResult? = null,
-        requireLineProof: Boolean = true
+        requireLineProof: Boolean = true,
+        runContentAnalysis: Boolean = true
     ): Result {
         val prov = detection?.provenance ?: QuadProvenance.UNKNOWN
-        if (prov == QuadProvenance.MANUAL) {
-            return Result(
-                passed = true,
-                score = 1.0,
-                coverageFrac = polygonArea(quad.points) / max(1.0, source.width.toDouble() * source.height.toDouble()),
-                provenance = QuadProvenance.MANUAL,
-                autoCaptureEligible = false
-            ).also { Diag.log("Gate", it.logLine(id)) }
-        }
-
         val result = try {
-            evaluateInternal(source, quad, detection, prov, requireLineProof)
+            evaluateInternal(source, quad, detection, prov, requireLineProof, runContentAnalysis)
         } catch (t: Throwable) {
             Diag.logThrowable("Gate", t)
             Result(passed = false, score = 0.0, provenance = prov)
@@ -118,7 +108,8 @@ object PagePlausibility {
         quad: Quad,
         detection: DetectionResult?,
         provenance: QuadProvenance,
-        requireLineProof: Boolean
+        requireLineProof: Boolean,
+        runContentAnalysis: Boolean
     ): Result {
         if (source.isRecycled || source.width <= 0 || source.height <= 0) {
             return Result(passed = false, score = 0.0, provenance = provenance)
@@ -150,6 +141,17 @@ object PagePlausibility {
                     outsideMean = detection.outsideMean,
                     provenance = provenance,
                     autoCaptureEligible = false
+                )
+            }
+            if (!runContentAnalysis) {
+                return Result(
+                    passed = true,
+                    score = detection.maskScore,
+                    coverageFrac = coverageFrac,
+                    maskScore = detection.maskScore,
+                    outsideMean = detection.outsideMean,
+                    provenance = provenance,
+                    autoCaptureEligible = detection.maskScore >= SEG_AUTO_MASK_SCORE
                 )
             }
             val content = analyseContent(source, quad)
@@ -198,12 +200,10 @@ object PagePlausibility {
             W_COVERAGE * coverageScore + W_ASPECT * aspectScore + W_ANGLE * angleScore +
                 W_CONVEX * 1.0 + W_PAPER * content.paper + W_TEXT * content.text + W_EDGE * content.edge
             ).coerceIn(0.0, 1.0)
-        val isGuessed = provenance == QuadProvenance.CLASSICAL_FALLBACK || provenance == QuadProvenance.FULL_FRAME
+        val isGuessed = provenance == QuadProvenance.CLASSICAL_FALLBACK
         val lineOk = !requireLineProof || !isGuessed || content.coherence >= FALLBACK_COHERENCE_MIN
         val passed = score >= THRESHOLD && content.text >= TEXT_FLOOR && lineOk
-        val autoEligible = passed &&
-            provenance != QuadProvenance.FULL_FRAME &&
-            (!isGuessed || content.coherence >= FALLBACK_COHERENCE_MIN)
+        val autoEligible = passed && (!isGuessed || content.coherence >= FALLBACK_COHERENCE_MIN)
         return Result(
             passed = passed,
             score = score,

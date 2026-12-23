@@ -5,7 +5,6 @@ import android.content.ContentUris
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import android.util.Log
 import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -36,13 +35,13 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.Button
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,9 +52,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.docscanai.v2.core.util.Diag
 import com.docscanai.v2.pdf.AndroidPdfExporter
 import com.docscanai.v2.ui.components.PdfIntents
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -83,13 +84,14 @@ data class ExportedPdf(
 fun LibraryScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
 
     var items by remember { mutableStateOf<List<ExportedPdf>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var reloadKey by remember { mutableStateOf(0) }
     var pendingDelete by remember { mutableStateOf<ExportedPdf?>(null) }
 
-    // Refresh whenever the screen resumes (e.g. after returning from the Export screen).
+    // Refresh on initial open and every resume via ON_RESUME (avoids duplicate initial query).
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) reloadKey++
@@ -99,6 +101,7 @@ fun LibraryScreen(onBack: () -> Unit) {
     }
 
     LaunchedEffect(reloadKey) {
+        if (reloadKey <= 0) return@LaunchedEffect
         loading = true
         items = withContext(Dispatchers.IO) { queryExportedPdfs(context) }
         loading = false
@@ -148,9 +151,14 @@ fun LibraryScreen(onBack: () -> Unit) {
             text = { Text("\"${item.name}\" will be permanently deleted from storage.") },
             confirmButton = {
                 TextButton(onClick = {
-                    deleteExportedPdf(context, item)
                     pendingDelete = null
-                    reloadKey++
+                    scope.launch {
+                        val deleted = withContext(Dispatchers.IO) { deleteExportedPdf(context, item) }
+                        if (!deleted) {
+                            Toast.makeText(context, "Could not delete ${item.name}", Toast.LENGTH_SHORT).show()
+                        }
+                        reloadKey++
+                    }
                 }) { Text("Delete") }
             },
             dismissButton = {
@@ -283,18 +291,13 @@ private fun queryExportedPdfs(context: Context): List<ExportedPdf> {
                 )
             }
         }
-    }.onFailure { Log.w(TAG, "Failed to query exported PDFs", it) }
+    }.onFailure { Diag.warn("Library", "Failed to query exported PDFs: ${it.message}") }
     return out
 }
 
-/** Deletes the MediaStore row/file backing [item], surfacing failures as a Toast. */
-private fun deleteExportedPdf(context: Context, item: ExportedPdf) {
-    val deleted = runCatching { context.contentResolver.delete(item.uri, null, null) }
-        .getOrDefault(0)
-    if (deleted <= 0) {
-        Toast.makeText(context, "Could not delete ${item.name}", Toast.LENGTH_SHORT).show()
-    }
-}
+/** Deletes the MediaStore row/file backing [item] off the main thread. */
+private fun deleteExportedPdf(context: Context, item: ExportedPdf): Boolean =
+    runCatching { context.contentResolver.delete(item.uri, null, null) }.getOrDefault(0) > 0
 
 private fun formatDate(millis: Long): String =
     SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(millis))

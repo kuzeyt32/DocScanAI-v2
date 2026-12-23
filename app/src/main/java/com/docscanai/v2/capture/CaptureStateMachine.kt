@@ -22,6 +22,9 @@ enum class CaptureIndicator { NONE, DOCUMENT_DETECTED, HOLD_STEADY }
 /**
  * Multi-page continuous capture state machine (clean port from v1).
  * Manual shutter always bypasses stability, motion, and cooldown gates.
+ *
+ * All public state mutators are synchronized on this instance; capture callbacks are guarded so
+ * they never resurrect [CaptureState.IDLE] after the camera has been released.
  */
 class CaptureStateMachine(
     private val scope: CoroutineScope,
@@ -55,10 +58,12 @@ class CaptureStateMachine(
     private var holdStartMs = 0L
     private var lastFrameTsMs = 0L
 
+    @Synchronized
     fun onCameraBound() {
         if (_state.value == CaptureState.IDLE) _state.value = CaptureState.DETECTING
     }
 
+    @Synchronized
     fun onCameraReleased() {
         thumbnailJob?.cancel()
         thumbnailJob = null
@@ -83,6 +88,7 @@ class CaptureStateMachine(
         _state.value = CaptureState.DETECTING
     }
 
+    @Synchronized
     fun onQuadUpdate(
         quad: Quad?,
         gateScore: Double = 0.0,
@@ -91,7 +97,7 @@ class CaptureStateMachine(
     ) {
         currentSignature = frameSignature
         if (frameTimestampMs != null) lastFrameTsMs = frameTimestampMs
-        val motion = motionMad(lastSignature, frameSignature)
+        val motion = signatureMotionMad(lastSignature, frameSignature)
         lastSignature = frameSignature
         if (motion != null && motion > MOTION_MAD) {
             Diag.log("AutoCapture", String.format(Locale.US, "motion mad=%.3f > %.3f -> hold reset", motion, MOTION_MAD))
@@ -123,6 +129,7 @@ class CaptureStateMachine(
         }
     }
 
+    @Synchronized
     fun requestManualCapture() {
         val current = _state.value
         if (current == CaptureState.DETECTING || current == CaptureState.LOCKED) {
@@ -131,25 +138,33 @@ class CaptureStateMachine(
         }
     }
 
+    @Synchronized
     fun onStillCaptured() {
+        if (_state.value == CaptureState.IDLE) return
         stability.reset()
         _indicator.value = CaptureIndicator.NONE
         _state.value = CaptureState.PROCESSING
     }
 
+    @Synchronized
     fun onCaptureFailed() {
+        if (_state.value == CaptureState.IDLE) return
         stability.reset()
         _indicator.value = CaptureIndicator.NONE
         _state.value = CaptureState.DETECTING
     }
 
+    @Synchronized
     fun onProcessingComplete() {
+        if (_state.value == CaptureState.IDLE) return
         _state.value = CaptureState.THUMBNAIL_1S
         thumbnailJob?.cancel()
         thumbnailJob = scope.launch {
             delay(thumbnailDurationMs)
-            if (_state.value == CaptureState.THUMBNAIL_1S) {
-                _state.value = CaptureState.DETECTING
+            synchronized(this@CaptureStateMachine) {
+                if (_state.value == CaptureState.THUMBNAIL_1S) {
+                    _state.value = CaptureState.DETECTING
+                }
             }
         }
     }
@@ -194,25 +209,13 @@ class CaptureStateMachine(
         Diag.log("AutoCapture", "capture triggered ($reason)")
     }
 
-    private fun motionMad(a: ByteArray?, b: ByteArray?): Double? {
-        if (a == null || b == null || a.size != b.size || a.isEmpty()) return null
-        var sum = 0L
-        for (i in a.indices) {
-            sum += kotlin.math.abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF))
-        }
-        return sum.toDouble() / a.size / 255.0
-    }
-
     private fun isDuplicateOfLastCapture(quad: Quad?, signature: ByteArray?): Boolean {
         val lastQuad = lastCaptureQuad ?: return false
         val lastSig = lastCaptureSignature ?: return false
-        if (quad == null || signature == null || signature.size != lastSig.size) return false
+        if (quad == null || signature == null || lastSig.isEmpty()) return false
         if (AutoCaptureStability.iouOf(lastQuad, quad) < DUP_IOU) return false
-        var sum = 0L
-        for (i in signature.indices) {
-            sum += kotlin.math.abs((signature[i].toInt() and 0xFF) - (lastSig[i].toInt() and 0xFF))
-        }
-        return (sum.toDouble() / signature.size / 255.0) <= DUP_MAD
+        val mad = signatureMotionMad(signature, lastSig) ?: return false
+        return mad <= DUP_MAD
     }
 
     private companion object {

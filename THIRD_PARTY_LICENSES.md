@@ -26,4 +26,3 @@ DocScan AI v2 includes or optionally downloads the following third-party models 
 - **AndroidX / CameraX / Jetpack Compose / Material3 / WorkManager / DataStore:** Apache License 2.0
 - **OkHttp (`com.squareup.okhttp3:okhttp:4.12.0`):** Apache License 2.0
 - **Coil (`io.coil-kt:coil-compose:2.7.0`):** Apache License 2.0
-- **Accompanist Permissions (`com.google.accompanist:accompanist-permissions:0.36.0`):** Apache License 2.0

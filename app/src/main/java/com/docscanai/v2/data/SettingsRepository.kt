@@ -19,7 +19,6 @@ class SettingsRepository(private val context: Context) {
         val FIRST_LAUNCH_COMPLETED = booleanPreferencesKey("first_launch_completed")
         val ENHANCEMENT_MODE = stringPreferencesKey("enhancement_mode")
         val AUTO_CAPTURE_ENABLED = booleanPreferencesKey("auto_capture_enabled")
-        val MODELS_SKIPPED = booleanPreferencesKey("models_skipped")
         val NEURAL_PROCESSING_ENABLED = booleanPreferencesKey("neural_processing_enabled")
     }
 
@@ -31,9 +30,6 @@ class SettingsRepository(private val context: Context) {
 
     val autoCaptureEnabled: Flow<Boolean> =
         context.docScanV2DataStore.data.map { it[Keys.AUTO_CAPTURE_ENABLED] ?: true }
-
-    val modelsSkipped: Flow<Boolean> =
-        context.docScanV2DataStore.data.map { it[Keys.MODELS_SKIPPED] ?: false }
 
     val neuralProcessingEnabled: Flow<Boolean> =
         context.docScanV2DataStore.data.map { it[Keys.NEURAL_PROCESSING_ENABLED] ?: true }
@@ -48,10 +44,6 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAutoCaptureEnabled(enabled: Boolean) {
         context.docScanV2DataStore.edit { it[Keys.AUTO_CAPTURE_ENABLED] = enabled }
-    }
-
-    suspend fun setModelsSkipped(skipped: Boolean) {
-        context.docScanV2DataStore.edit { it[Keys.MODELS_SKIPPED] = skipped }
     }
 
     suspend fun setNeuralProcessingEnabled(enabled: Boolean) {

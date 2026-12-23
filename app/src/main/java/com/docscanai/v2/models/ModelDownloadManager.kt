@@ -12,11 +12,9 @@ import com.docscanai.v2.core.util.Diag
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 
 enum class ModelState { MISSING, DOWNLOADING, VERIFYING, READY, FAILED }
@@ -46,10 +44,6 @@ internal object ModelDownloadProgressBus {
     fun update(status: ModelStatus) {
         _statuses.update { it + (status.modelId to status) }
     }
-
-    fun reset() {
-        _statuses.value = emptyMap()
-    }
 }
 
 /**
@@ -61,9 +55,9 @@ class ModelDownloadManager(
     private val registry: ModelRegistry
 ) {
 
-    val statuses: StateFlow<Map<String, ModelStatus>> get() = ModelDownloadProgressBus.statuses
+    private val bundledLock = Any()
 
-    fun observeStatus(modelId: String): Flow<ModelStatus?> = statuses.map { it[modelId] }
+    val statuses: StateFlow<Map<String, ModelStatus>> get() = ModelDownloadProgressBus.statuses
 
     fun isModelAvailable(modelId: String): Boolean {
         val spec = registry.byId(modelId) ?: return false
@@ -74,60 +68,58 @@ class ModelDownloadManager(
         }
     }
 
-    /** True when all required models are available (FairScan is bundled; always ready). */
-    fun isFastTierAvailable(): Boolean = registry.fastTierIds.all { isModelAvailable(it) }
-
     /**
      * Atomically extracts a bundled asset model to `filesDir/models/<destDirName>/<fileName>` if
      * missing or size-mismatched with the asset length. Uses a `.part` temp file + rename.
      */
-    fun ensureBundledModel(assetPath: String, destDirName: String, fileName: String): File? {
-        val destDir = File(File(context.filesDir, MODELS_DIR), destDirName)
-        if (!destDir.exists() && !destDir.mkdirs()) {
-            Diag.warn(TAG, "failed to create bundled model dir: ${destDir.absolutePath}")
-            return null
-        }
-        val dest = File(destDir, fileName)
-        val expectedSize = try {
-            context.assets.openFd(assetPath).use { it.length }
-        } catch (_: Throwable) {
-            -1L
-        }
-        if (dest.isFile && dest.length() > 0L && (expectedSize <= 0L || dest.length() == expectedSize)) {
-            return dest
-        }
-        val part = File(destDir, "$fileName.part")
-        return try {
-            if (part.exists()) part.delete()
-            context.assets.open(assetPath).use { input ->
-                FileOutputStream(part).use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n == -1) break
-                        output.write(buf, 0, n)
-                    }
-                    output.flush()
-                }
-            }
-            if (part.length() <= 0L || (expectedSize > 0L && part.length() != expectedSize)) {
-                Diag.warn(TAG, "bundled asset size mismatch for $assetPath: got=${part.length()} expected=$expectedSize")
-                part.delete()
+    fun ensureBundledModel(assetPath: String, destDirName: String, fileName: String): File? =
+        synchronized(bundledLock) {
+            val destDir = File(File(context.filesDir, MODELS_DIR), destDirName)
+            if (!destDir.exists() && !destDir.mkdirs()) {
+                Diag.warn(TAG, "failed to create bundled model dir: ${destDir.absolutePath}")
                 return null
             }
-            if (dest.exists()) dest.delete()
-            if (!part.renameTo(dest)) {
-                part.copyTo(dest, overwrite = true)
-                part.delete()
+            val dest = File(destDir, fileName)
+            val expectedSize = try {
+                context.assets.openFd(assetPath).use { it.length }
+            } catch (_: Throwable) {
+                -1L
             }
-            Diag.log(TAG, "extracted bundled model $assetPath -> ${dest.absolutePath} (${dest.length()} bytes)")
-            dest
-        } catch (t: Throwable) {
-            Diag.logThrowable(TAG, t)
-            runCatching { part.delete() }
-            null
+            if (dest.isFile && dest.length() > 0L && (expectedSize <= 0L || dest.length() == expectedSize)) {
+                return dest
+            }
+            val part = File(destDir, "$fileName.part")
+            return try {
+                if (part.exists()) part.delete()
+                context.assets.open(assetPath).use { input ->
+                    FileOutputStream(part).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n == -1) break
+                            output.write(buf, 0, n)
+                        }
+                        output.flush()
+                    }
+                }
+                if (part.length() <= 0L || (expectedSize > 0L && part.length() != expectedSize)) {
+                    Diag.warn(TAG, "bundled asset size mismatch for $assetPath: got=${part.length()} expected=$expectedSize")
+                    part.delete()
+                    return null
+                }
+                if (dest.exists()) dest.delete()
+                if (!part.renameTo(dest)) {
+                    part.copyTo(dest, overwrite = true)
+                    part.delete()
+                }
+                Diag.log(TAG, "extracted bundled model $assetPath -> ${dest.absolutePath} (${dest.length()} bytes)")
+                dest
+            } catch (t: Throwable) {
+                Diag.logThrowable(TAG, t)
+                runCatching { part.delete() }
+                null
+            }
         }
-    }
 
     fun enqueueDownload(modelIds: List<String> = registry.downloadableSpecs.map { it.id }) {
         if (modelIds.isEmpty()) return
@@ -143,10 +135,6 @@ class ModelDownloadManager(
             .build()
 
         WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.KEEP, request)
-    }
-
-    fun cancelDownloads() {
-        WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
     }
 
     fun modelDir(spec: ModelSpec): File =

@@ -6,12 +6,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * Session-scoped holder for the current [ScanDocument].
- *
- * NOTE (scaffold): this is intentionally in-memory. A later subtask should mirror it to
- * `SessionStore` (DataStore + files) so captured pages survive process death
- * (ARCHITECTURE.md §6). The public API here is designed to be the stable surface the
- * UI/ViewModels read and mutate.
+ * Session-scoped holder for the current [ScanDocument], mirrored to [SessionStore] so captured
+ * pages survive rotation and process death.
  */
 class ScanSessionRepository(
     private val sessionStore: SessionStore? = null
@@ -19,10 +15,6 @@ class ScanSessionRepository(
 
     private val _document = MutableStateFlow(ScanDocument())
     val document: StateFlow<ScanDocument> = _document.asStateFlow()
-
-    fun setDocument(document: ScanDocument) {
-        _document.value = document
-    }
 
     fun addPage(page: ScannedPage) {
         _document.update { doc ->

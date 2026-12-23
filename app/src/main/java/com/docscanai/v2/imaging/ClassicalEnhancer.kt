@@ -108,9 +108,9 @@ class ClassicalEnhancer : Enhancer {
         val small = Mat()
         val bgSmall = Mat()
         val bg = Mat()
-        val bg3 = Mat()
-        val srcF = Mat()
         val bgF = Mat()
+        val chF = Mat()
+        val channels = ArrayList<Mat>()
         val out = Mat()
         return try {
             val w = bgr.cols()
@@ -120,24 +120,32 @@ class ClassicalEnhancer : Enhancer {
             val sw = max(16, (w * scale).toInt())
             val sh = max(16, (h * scale).toInt())
             Imgproc.resize(gray, small, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            gray.release()
             val k = oddKernel(max(15, min(sw, sh) / 6))
             Imgproc.GaussianBlur(small, bgSmall, Size(k.toDouble(), k.toDouble()), 0.0)
+            small.release()
             Imgproc.resize(bgSmall, bg, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
-            Core.merge(listOf(bg, bg, bg), bg3)
-            bg3.convertTo(bgF, CvType.CV_32FC3)
-            gray.release(); small.release(); bgSmall.release(); bg.release(); bg3.release()
-            bgr.convertTo(srcF, CvType.CV_32FC3)
-            Core.add(bgF, Scalar(8.0, 8.0, 8.0), bgF)
-            Core.divide(srcF, bgF, srcF, 255.0)
-            srcF.convertTo(out, CvType.CV_8UC3)
+            bgSmall.release()
+            // Keep illumination field single-channel CV_32FC1 to cut peak native heap by ~2/3.
+            bg.convertTo(bgF, CvType.CV_32FC1)
+            bg.release()
+            Core.add(bgF, Scalar(8.0), bgF)
+            Core.split(bgr, channels)
+            for (ch in channels) {
+                ch.convertTo(chF, CvType.CV_32FC1)
+                Core.divide(chF, bgF, chF, 255.0)
+                chF.convertTo(ch, CvType.CV_8UC1)
+            }
+            Core.merge(channels, out)
             out
         } catch (t: Throwable) {
             Log.w(TAG, "illumination removal failed", t)
             out.release()
             null
         } finally {
+            channels.forEach { runCatching { it.release() } }
             gray.release(); small.release(); bgSmall.release(); bg.release()
-            bg3.release(); srcF.release(); bgF.release()
+            bgF.release(); chF.release()
         }
     }
 
@@ -267,14 +275,15 @@ class ClassicalEnhancer : Enhancer {
             Core.compare(f, thresh, bin, Core.CMP_GT)
             Imgproc.cvtColor(bin, out, Imgproc.COLOR_GRAY2BGR)
             Imgproc.GaussianBlur(out, soft, Size(0.0, 0.0), BW_SOFTEN_SIGMA)
-            soft.copyTo(out)
-            out
+            out.release()
+            soft
         } catch (t: Throwable) {
             Log.w(TAG, "binarization failed", t)
+            soft.release()
             out.release()
             null
         } finally {
-            gray.release(); soft.release(); f.release(); mean.release(); sq.release()
+            gray.release(); f.release(); mean.release(); sq.release()
             sqMean.release(); mean2.release(); variance.release(); std.release()
             thresh.release(); bin.release()
         }
@@ -286,6 +295,8 @@ class ClassicalEnhancer : Enhancer {
     }
 
     private fun percentileBounds(hist: Mat, total: Int): Pair<Int, Int> {
+        val bins = FloatArray(256)
+        hist.get(0, 0, bins)
         val lowTarget = total * LOW_PERCENTILE
         val highTarget = total * HIGH_PERCENTILE
         var cumulative = 0.0
@@ -293,7 +304,7 @@ class ClassicalEnhancer : Enhancer {
         var hi = 255
         var loSet = false
         for (i in 0..255) {
-            cumulative += hist.get(i, 0)[0]
+            cumulative += bins[i].toDouble()
             if (!loSet && cumulative >= lowTarget) {
                 lo = i
                 loSet = true

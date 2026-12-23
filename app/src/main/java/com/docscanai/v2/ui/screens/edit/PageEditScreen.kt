@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -94,28 +95,34 @@ fun PageEditScreen(
     var cropError by remember { mutableStateOf<String?>(null) }
 
     val rawPath = page?.rawFile ?: page?.imageFile
-    var rawSize by remember(rawPath) { mutableStateOf(1000 to 1000) }
+    var rawSize by remember(rawPath) { mutableStateOf<Pair<Int, Int>?>(null) }
     LaunchedEffect(rawPath) {
-        if (rawPath != null) {
-            val size = withContext(Dispatchers.IO) {
+        rawSize = if (rawPath != null) {
+            withContext(Dispatchers.IO) {
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(rawPath, opts)
                 if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
             }
-            if (size != null) rawSize = size
+        } else {
+            null
         }
     }
 
     var draftCorners by remember(pageId, page?.corners, rawSize) {
-        val (rw, rh) = rawSize
-        val initial = page?.corners ?: Quad(
-            topLeft = Point(rw * 0.05f, rh * 0.05f),
-            topRight = Point(rw * 0.95f, rh * 0.05f),
-            bottomRight = Point(rw * 0.95f, rh * 0.95f),
-            bottomLeft = Point(rw * 0.05f, rh * 0.95f)
-        )
+        val size = rawSize
+        val initial = if (size != null) {
+            val (rw, rh) = size
+            page?.corners ?: Quad(
+                topLeft = Point(rw * 0.05f, rh * 0.05f),
+                topRight = Point(rw * 0.95f, rh * 0.05f),
+                bottomRight = Point(rw * 0.95f, rh * 0.95f),
+                bottomLeft = Point(rw * 0.05f, rh * 0.95f)
+            )
+        } else {
+            null
+        }
         mutableStateOf(
-            listOf(initial.topLeft, initial.topRight, initial.bottomRight, initial.bottomLeft)
+            initial?.let { listOf(it.topLeft, it.topRight, it.bottomRight, it.bottomLeft) } ?: emptyList()
         )
     }
 
@@ -148,18 +155,25 @@ fun PageEditScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Card(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                val loadedSize = rawSize
                 if (adjustCorners && rawPath != null) {
-                    CornerCropEditor(
-                        rawPath = rawPath,
-                        rawWidth = rawSize.first,
-                        rawHeight = rawSize.second,
-                        corners = draftCorners,
-                        onCornerMoved = { idx, newPt ->
-                            cropError = null
-                            draftCorners = draftCorners.toMutableList().also { it[idx] = newPt }
-                        },
-                        modifier = Modifier.fillMaxSize().padding(8.dp)
-                    )
+                    if (loadedSize == null || draftCorners.size != 4) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    } else {
+                        CornerCropEditor(
+                            rawPath = rawPath,
+                            rawWidth = loadedSize.first,
+                            rawHeight = loadedSize.second,
+                            corners = draftCorners,
+                            onCornerMoved = { idx, newPt ->
+                                cropError = null
+                                draftCorners = draftCorners.toMutableList().also { it[idx] = newPt }
+                            },
+                            modifier = Modifier.fillMaxSize().padding(8.dp)
+                        )
+                    }
                 } else {
                     Box(modifier = Modifier.fillMaxSize().padding(8.dp), contentAlignment = Alignment.Center) {
                         val previewPath = if (showProcessed) page.imageFile else (page.rawFile ?: page.imageFile)
@@ -207,12 +221,14 @@ fun PageEditScreen(
             }
 
             if (adjustCorners) {
+                val loadedSize = rawSize
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
-                        enabled = !busy,
+                        enabled = !busy && loadedSize != null,
                         onClick = {
-                            val rw = rawSize.first.toFloat()
-                            val rh = rawSize.second.toFloat()
+                            val size = loadedSize ?: return@OutlinedButton
+                            val rw = size.first.toFloat()
+                            val rh = size.second.toFloat()
                             cropError = null
                             draftCorners = listOf(
                                 Point(0f, 0f),
@@ -230,9 +246,13 @@ fun PageEditScreen(
                             busy = true
                             cropError = null
                             scope.launch {
-                                viewModel.reEnhance(pageId, redetect = true)
-                                adjustCorners = false
-                                showProcessed = true
+                                val updated = viewModel.reEnhance(pageId, redetect = true)
+                                if (updated != null) {
+                                    adjustCorners = false
+                                    showProcessed = true
+                                } else {
+                                    cropError = "Auto-detect failed."
+                                }
                                 busy = false
                             }
                         },
@@ -240,7 +260,7 @@ fun PageEditScreen(
                     ) { Text("Auto") }
 
                     Button(
-                        enabled = !busy,
+                        enabled = !busy && draftCorners.size == 4,
                         onClick = {
                             val ordered = FairScanMaskQuadExtractor.orderQuadCw(
                                 Array(4) { i ->
@@ -263,9 +283,13 @@ fun PageEditScreen(
                             busy = true
                             cropError = null
                             scope.launch {
-                                viewModel.reCropWithCorners(pageId, q)
-                                adjustCorners = false
-                                showProcessed = true
+                                val updated = viewModel.reCropWithCorners(pageId, q)
+                                if (updated != null) {
+                                    adjustCorners = false
+                                    showProcessed = true
+                                } else {
+                                    cropError = "Re-crop failed."
+                                }
                                 busy = false
                             }
                         },
@@ -306,12 +330,16 @@ fun PageEditScreen(
                                 onClick = {
                                     busy = true
                                     scope.launch {
-                                        viewModel.setPageEnhancementMode(pageId, mode)
-                                        showProcessed = true
+                                        val updated = viewModel.setPageEnhancementMode(pageId, mode)
+                                        if (updated != null) {
+                                            showProcessed = true
+                                        } else {
+                                            cropError = "Mode change failed."
+                                        }
                                         busy = false
                                     }
                                 },
-                                label = { Text(enhancementLabel(mode)) }
+                                label = { Text(mode.label) }
                             )
                         }
                     }
@@ -448,11 +476,4 @@ private fun CornerCropEditor(
             }
         }
     }
-}
-
-private fun enhancementLabel(mode: EnhancementMode): String = when (mode) {
-    EnhancementMode.UNCUT -> "Uncut"
-    EnhancementMode.ORIGINAL -> "Original"
-    EnhancementMode.ENHANCED -> "Enhanced"
-    EnhancementMode.BW -> "B&W"
 }

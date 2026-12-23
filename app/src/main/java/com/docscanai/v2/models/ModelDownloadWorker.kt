@@ -1,8 +1,10 @@
 package com.docscanai.v2.models
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.docscanai.v2.core.di.ServiceLocator
 import com.docscanai.v2.core.util.Diag
 import com.docscanai.v2.core.util.Hashing
 import java.io.File
@@ -30,7 +32,7 @@ class ModelDownloadWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        val registry = ModelRegistry()
+        val registry = ServiceLocator.modelRegistry
         val ids = inputData.getStringArray(KEY_MODEL_IDS)?.toList()
             ?: registry.models.map { it.id }
 
@@ -57,8 +59,9 @@ class ModelDownloadWorker(
         if (!modelDir.exists()) modelDir.mkdirs()
         val files = spec.allFiles()
 
-        // Fast path: every file already present, exact size, verified hash.
-        val allCached = files.all { f ->
+        // Fast path: trust meta.json when file sizes and recorded SHA-256 match spec to avoid
+        // re-hashing 31.8 MB on every run; fall back to full SHA-256 verification otherwise.
+        val allCached = isVerifiedByMeta(modelDir, spec, files) || files.all { f ->
             val dest = File(modelDir, f.name)
             dest.exists() && dest.length() > 0L && ModelFileVerifier.verify(dest, f) == null
         }
@@ -114,16 +117,22 @@ class ModelDownloadWorker(
                     )
                 )
 
+                var lastEmitAtMs = 0L
                 withContext(Dispatchers.IO) {
-                    OkHttpModelDownloader.download(f.url, partial, resumeFrom) { downloaded, _ ->
-                        publish(
-                            ModelStatus(
-                                modelId = spec.id,
-                                state = ModelState.DOWNLOADING,
-                                bytesDownloaded = doneBytes + downloaded,
-                                totalBytes = spec.approxSizeBytes
+                    OkHttpModelDownloader.download(f.url, partial, resumeFrom) { downloaded, total ->
+                        val now = SystemClock.elapsedRealtime()
+                        val done = total > 0L && downloaded >= total
+                        if (done || now - lastEmitAtMs >= PROGRESS_EMIT_INTERVAL_MS) {
+                            lastEmitAtMs = now
+                            publish(
+                                ModelStatus(
+                                    modelId = spec.id,
+                                    state = ModelState.DOWNLOADING,
+                                    bytesDownloaded = doneBytes + downloaded,
+                                    totalBytes = spec.approxSizeBytes
+                                )
                             )
-                        )
+                        }
                     }
                 }
 
@@ -196,6 +205,29 @@ class ModelDownloadWorker(
             Outcome.RETRY
         }
     }
+
+    private fun isVerifiedByMeta(dir: File, spec: ModelSpec, files: List<ModelFile>): Boolean =
+        runCatching {
+            val metaFile = File(dir, "meta.json")
+            if (!metaFile.isFile) return false
+            val json = JSONObject(metaFile.readText())
+            if (json.optString("id") != spec.id) return false
+            val arr = json.optJSONArray("files") ?: return false
+            if (arr.length() != files.size) return false
+            val metaByName = HashMap<String, JSONObject>(arr.length())
+            for (i in 0 until arr.length()) {
+                val entry = arr.getJSONObject(i)
+                metaByName[entry.optString("name")] = entry
+            }
+            files.all { f ->
+                val entry = metaByName[f.name] ?: return@all false
+                val dest = File(dir, f.name)
+                dest.isFile && dest.length() > 0L &&
+                    (f.bytes <= 0L || dest.length() == f.bytes) &&
+                    entry.optLong("bytes", -1L) == dest.length() &&
+                    entry.optString("sha256").equals(f.sha256.trim(), ignoreCase = true)
+            }
+        }.getOrDefault(false)
 
     private fun isConfigured(f: ModelFile): Boolean =
         f.url.isNotBlank() &&
@@ -287,6 +319,7 @@ class ModelDownloadWorker(
     companion object {
         const val KEY_MODEL_IDS = "model_ids"
         private const val MAX_ATTEMPTS = 3
+        private const val PROGRESS_EMIT_INTERVAL_MS = 100L
     }
 }
 
@@ -323,6 +356,9 @@ internal object OkHttpModelDownloader {
         }
 
         client.newCall(requestBuilder.build()).execute().use { response ->
+            if (response.code == 416 && resumeFrom > 0L && target.exists()) {
+                return target.length()
+            }
             if (!response.isSuccessful) throw IOException("HTTP ${response.code} for $url")
             val body = response.body ?: throw IOException("Empty response body for $url")
 
