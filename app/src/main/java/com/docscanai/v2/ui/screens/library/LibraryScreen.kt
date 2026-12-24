@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.ContentUris
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.compose.foundation.clickable
@@ -257,9 +258,9 @@ private fun queryExportedPdfs(context: Context): List<ExportedPdf> {
             "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?)"
         args = arrayOf(
             AndroidPdfExporter.MIME_TYPE_PDF,
-            "Documents/${AndroidPdfExporter.SUBFOLDER}%",
-            "Downloads/${AndroidPdfExporter.SUBFOLDER}%",
-            "DCIM/${AndroidPdfExporter.SUBFOLDER}%"
+            "${Environment.DIRECTORY_DOCUMENTS}/${AndroidPdfExporter.SUBFOLDER}%",
+            "${Environment.DIRECTORY_DOWNLOADS}/${AndroidPdfExporter.SUBFOLDER}%",
+            "${Environment.DIRECTORY_DCIM}/${AndroidPdfExporter.SUBFOLDER}%"
         )
     } else {
         selection = "${MediaStore.MediaColumns.MIME_TYPE}=? AND ${MediaStore.MediaColumns.DATA} LIKE ?"

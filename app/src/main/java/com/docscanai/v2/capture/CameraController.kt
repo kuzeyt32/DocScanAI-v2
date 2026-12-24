@@ -38,11 +38,6 @@ class CameraController(
 
     var analyzer: ImageAnalysis.Analyzer? = null
 
-    private val analysisExecutor: ExecutorService =
-        Executors.newSingleThreadExecutor { r -> Thread(r, "docscan-analysis") }
-    private val captureExecutor: ExecutorService =
-        Executors.newSingleThreadExecutor { r -> Thread(r, "docscan-capture") }
-
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
@@ -55,6 +50,7 @@ class CameraController(
         val myGen = ++bindGeneration
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
+            var pendingAnalysis: ImageAnalysis? = null
             try {
                 if (released || myGen != bindGeneration ||
                     !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
@@ -93,8 +89,8 @@ class CameraController(
                             .build()
                     )
                     .build()
+                pendingAnalysis = analysis
                 analyzer?.let { analysis.setAnalyzer(analysisExecutor, it) }
-                imageAnalysis = analysis
 
                 val capture = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
@@ -105,7 +101,6 @@ class CameraController(
                             .build()
                     )
                     .build()
-                imageCapture = capture
 
                 cameraProvider.unbindAll()
                 camera = cameraProvider.bindToLifecycle(
@@ -115,8 +110,11 @@ class CameraController(
                     analysis,
                     capture
                 )
+                imageAnalysis = analysis
+                imageCapture = capture
                 onReady()
             } catch (t: Throwable) {
+                runCatching { pendingAnalysis?.clearAnalyzer() }
                 Log.e(TAG, "Failed to bind camera use cases", t)
             }
         }, ContextCompat.getMainExecutor(context))
@@ -138,32 +136,37 @@ class CameraController(
 
     fun capture(onResult: (Bitmap?) -> Unit) {
         val capture = imageCapture
-        if (capture == null) {
-            Diag.warn("Camera", "capture() called before use cases bound")
+        if (released || capture == null) {
+            Diag.warn("Camera", "capture() called before use cases bound or after release")
             safeResult(onResult, null)
             return
         }
         val start = System.currentTimeMillis()
         Diag.stageEnter("Camera.capture")
-        capture.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
-            override fun onCaptureSuccess(image: ImageProxy) {
-                val bitmap = try {
-                    BitmapUtils.imageProxyToBitmap(image)
-                } catch (t: Throwable) {
-                    Diag.logThrowable("Camera.capture", t)
-                    null
-                } finally {
-                    runCatching { image.close() }
+        try {
+            capture.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    val bitmap = try {
+                        BitmapUtils.imageProxyToBitmap(image)
+                    } catch (t: Throwable) {
+                        Diag.logThrowable("Camera.capture", t)
+                        null
+                    } finally {
+                        runCatching { image.close() }
+                    }
+                    Diag.stageExit("Camera.capture", System.currentTimeMillis() - start, Diag.describe(bitmap))
+                    safeResult(onResult, bitmap)
                 }
-                Diag.stageExit("Camera.capture", System.currentTimeMillis() - start, Diag.describe(bitmap))
-                safeResult(onResult, bitmap)
-            }
 
-            override fun onError(exception: ImageCaptureException) {
-                Diag.error("Camera.capture", "ImageCapture error: ${exception.message}", exception)
-                safeResult(onResult, null)
-            }
-        })
+                override fun onError(exception: ImageCaptureException) {
+                    Diag.error("Camera.capture", "ImageCapture error: ${exception.message}", exception)
+                    safeResult(onResult, null)
+                }
+            })
+        } catch (t: Throwable) {
+            Diag.logThrowable("Camera.capture", t)
+            safeResult(onResult, null)
+        }
     }
 
     private fun safeResult(onResult: (Bitmap?) -> Unit, bitmap: Bitmap?) {
@@ -177,11 +180,13 @@ class CameraController(
     fun release() {
         released = true
         unbind()
-        analysisExecutor.shutdown()
-        captureExecutor.shutdown()
     }
 
     companion object {
         private const val TAG = "CameraController"
+        private val analysisExecutor: ExecutorService =
+            Executors.newSingleThreadExecutor { r -> Thread(r, "docscan-analysis") }
+        private val captureExecutor: ExecutorService =
+            Executors.newSingleThreadExecutor { r -> Thread(r, "docscan-capture") }
     }
 }

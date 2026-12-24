@@ -41,7 +41,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,7 +94,7 @@ fun ModelDownloadScreen(
     }
     val allReady = relevantSpecs.isNotEmpty() && relevantSpecs.all { available[it.id] == true }
 
-    var navigated by rememberSaveable { mutableStateOf(false) }
+    var navigated by remember { mutableStateOf(false) }
 
     LaunchedEffect(allReady) {
         if (allReady && !navigated) {
@@ -106,7 +105,7 @@ fun ModelDownloadScreen(
     }
 
     fun startDownload() {
-        manager.enqueueDownload(relevantSpecs.map { it.id })
+        manager.enqueueDownload(relevantSpecs.map { it.id }, replace = anyFailed)
     }
 
     fun skip() {
@@ -176,7 +175,7 @@ fun ModelDownloadScreen(
                     spec = spec,
                     status = statuses[spec.id],
                     available = available[spec.id] == true,
-                    onRetry = { manager.enqueueDownload(listOf(spec.id)) }
+                    onRetry = { manager.enqueueDownload(listOf(spec.id), replace = true) }
                 )
             }
 

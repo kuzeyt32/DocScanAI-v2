@@ -60,12 +60,16 @@ class AutoCaptureStability(
                 val polyB = b.points.map { doubleArrayOf(it.x.toDouble(), it.y.toDouble()) }
                 val areaA = areaOf(polyA)
                 val areaB = areaOf(polyB)
-                if (areaA <= 1e-9 || areaB <= 1e-9) {
+                if (!areaA.isFinite() || areaA <= 1e-9 || !areaB.isFinite() || areaB <= 1e-9) {
                     0.0
                 } else {
                     val intersection = areaOf(clipToConvex(polyA, polyB))
                     val union = areaA + areaB - intersection
-                    if (union <= 1e-9) 0.0 else (intersection / union).coerceIn(0.0, 1.0)
+                    if (!intersection.isFinite() || !union.isFinite() || union <= 1e-9) {
+                        0.0
+                    } else {
+                        (intersection / union).coerceIn(0.0, 1.0)
+                    }
                 }
             } catch (_: Throwable) {
                 0.0

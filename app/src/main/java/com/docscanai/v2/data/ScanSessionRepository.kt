@@ -1,5 +1,7 @@
 package com.docscanai.v2.data
 
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,6 +17,7 @@ class ScanSessionRepository(
 
     private val _document = MutableStateFlow(ScanDocument())
     val document: StateFlow<ScanDocument> = _document.asStateFlow()
+    private val restored = AtomicBoolean(false)
 
     fun addPage(page: ScannedPage) {
         _document.update { doc ->
@@ -37,7 +40,15 @@ class ScanSessionRepository(
     fun reorderPages(orderedIds: List<String>) {
         _document.update { doc ->
             val byId = doc.pages.associateBy { it.id }
-            doc.copy(pages = orderedIds.mapNotNull { byId[it] }.reindex())
+            val seen = HashSet<String>(orderedIds.size)
+            val reordered = ArrayList<ScannedPage>(doc.pages.size)
+            for (id in orderedIds) {
+                if (seen.add(id)) byId[id]?.let { reordered.add(it) }
+            }
+            for (page in doc.pages) {
+                if (seen.add(page.id)) reordered.add(page)
+            }
+            doc.copy(pages = reordered.reindex())
         }
     }
 
@@ -46,16 +57,20 @@ class ScanSessionRepository(
     }
 
     fun clear() {
-        _document.value = ScanDocument()
+        _document.update { ScanDocument(enhancementMode = it.enhancementMode) }
     }
 
     /**
      * Restores the last persisted [ScanDocument] from [SessionStore] (process-death recovery).
-     * A no-op when no store is configured or nothing has been persisted yet.
+     * Runs at most once per process so warm Activity relaunches never overwrite live state.
      */
     suspend fun restore() {
+        if (!restored.compareAndSet(false, true)) return
         val store = sessionStore ?: return
-        store.load()?.let { _document.value = it }
+        store.load()?.let { loaded ->
+            val existingPages = loaded.pages.filter { File(it.imageFile).isFile }.reindex()
+            _document.value = loaded.copy(pages = existingPages)
+        }
     }
 
     /** Persists the current [ScanDocument] metadata via [SessionStore]. */

@@ -99,7 +99,10 @@ class QuadKalmanFilter(
      */
     @Synchronized
     fun update(measured: Quad?, timestampMs: Long, confidence: Float = 1f): Quad? {
-        if (measured == null) {
+        val validMeasured = measured?.takeUnless { q ->
+            q.points.any { !it.x.isFinite() || !it.y.isFinite() }
+        }
+        if (validMeasured == null) {
             lostFrames++
             if (lostFrames >= lostFrameTolerance) {
                 reset()
@@ -113,23 +116,23 @@ class QuadKalmanFilter(
         }
 
         lostFrames = 0
-        val pts = measured.points
+        val pts = validMeasured.points
         val active = corners
         if (active == null) {
             corners = Array(4) { i -> CornerFilter(pts[i].x, pts[i].y) }
             lastTimestampMs = timestampMs
-            return measured
+            return validMeasured
         }
 
         val dt = computeDtSeconds(timestampMs)
         active.forEach { it.predict(dt, velocityDecay, processNoisePos, processNoiseVel) }
         val predicted = quadOf(active)
-        val iou = AutoCaptureStability.iouOf(predicted, measured)
+        val iou = AutoCaptureStability.iouOf(predicted, validMeasured)
         if (iou < resetIouThreshold) {
             // Page changed or rotated sharply: snap immediately instead of smearing.
             corners = Array(4) { i -> CornerFilter(pts[i].x, pts[i].y) }
             lastTimestampMs = timestampMs
-            return measured
+            return validMeasured
         }
 
         val confScale = 1f / confidence.coerceIn(0.3f, 1.0f)

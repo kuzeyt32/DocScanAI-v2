@@ -62,9 +62,10 @@ class ModelDownloadManager(
     fun isModelAvailable(modelId: String): Boolean {
         val spec = registry.byId(modelId) ?: return false
         val dir = modelDir(spec)
+        if (!File(dir, "meta.json").isFile) return false
         return spec.allFiles().all { f ->
             val file = File(dir, f.name)
-            file.exists() && file.length() > 0L
+            file.isFile && file.length() > 0L && (f.bytes <= 0L || file.length() == f.bytes)
         }
     }
 
@@ -121,7 +122,10 @@ class ModelDownloadManager(
             }
         }
 
-    fun enqueueDownload(modelIds: List<String> = registry.downloadableSpecs.map { it.id }) {
+    fun enqueueDownload(
+        modelIds: List<String> = registry.downloadableSpecs.map { it.id },
+        replace: Boolean = false
+    ) {
         if (modelIds.isEmpty()) return
         val request = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
             .setInputData(workDataOf(ModelDownloadWorker.KEY_MODEL_IDS to modelIds.toTypedArray()))
@@ -134,7 +138,8 @@ class ModelDownloadManager(
             .addTag(WORK_TAG)
             .build()
 
-        WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.KEEP, request)
+        val policy = if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+        WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, policy, request)
     }
 
     fun modelDir(spec: ModelSpec): File =

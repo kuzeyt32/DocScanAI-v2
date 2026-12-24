@@ -47,7 +47,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -56,8 +55,10 @@ import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
@@ -177,11 +178,37 @@ fun PageEditScreen(
                 } else {
                     Box(modifier = Modifier.fillMaxSize().padding(8.dp), contentAlignment = Alignment.Center) {
                         val previewPath = if (showProcessed) page.imageFile else (page.rawFile ?: page.imageFile)
+                        val rot = ((page.rotationDegrees % 360) + 360) % 360
                         AsyncImage(
                             model = File(previewPath),
                             contentDescription = "Page preview",
                             contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize().rotate(page.rotationDegrees.toFloat())
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .layout { measurable, constraints ->
+                                    val swap = rot == 90 || rot == 270
+                                    val childConstraints = if (swap) {
+                                        Constraints(
+                                            minWidth = 0,
+                                            maxWidth = constraints.maxHeight,
+                                            minHeight = 0,
+                                            maxHeight = constraints.maxWidth
+                                        )
+                                    } else {
+                                        constraints
+                                    }
+                                    val placeable = measurable.measure(childConstraints)
+                                    val layoutW = if (swap) placeable.height else placeable.width
+                                    val layoutH = if (swap) placeable.width else placeable.height
+                                    layout(layoutW, layoutH) {
+                                        placeable.placeWithLayer(
+                                            x = (layoutW - placeable.width) / 2,
+                                            y = (layoutH - placeable.height) / 2
+                                        ) {
+                                            rotationZ = rot.toFloat()
+                                        }
+                                    }
+                                }
                         )
                     }
                 }
@@ -204,16 +231,19 @@ fun PageEditScreen(
             ) {
                 FilterChip(
                     selected = !adjustCorners && showProcessed,
+                    enabled = !busy,
                     onClick = { adjustCorners = false; showProcessed = true; cropError = null },
                     label = { Text("After") }
                 )
                 FilterChip(
                     selected = !adjustCorners && !showProcessed,
+                    enabled = !busy,
                     onClick = { adjustCorners = false; showProcessed = false; cropError = null },
                     label = { Text("Before") }
                 )
                 FilterChip(
                     selected = adjustCorners,
+                    enabled = !busy,
                     onClick = { adjustCorners = !adjustCorners; cropError = null },
                     leadingIcon = { Icon(Icons.Filled.Crop, contentDescription = null) },
                     label = { Text("Crop") }
@@ -246,14 +276,17 @@ fun PageEditScreen(
                             busy = true
                             cropError = null
                             scope.launch {
-                                val updated = viewModel.reEnhance(pageId, redetect = true)
-                                if (updated != null) {
-                                    adjustCorners = false
-                                    showProcessed = true
-                                } else {
-                                    cropError = "Auto-detect failed."
+                                try {
+                                    val updated = viewModel.reEnhance(pageId, redetect = true)
+                                    if (updated != null) {
+                                        adjustCorners = false
+                                        showProcessed = true
+                                    } else {
+                                        cropError = "Auto-detect failed."
+                                    }
+                                } finally {
+                                    busy = false
                                 }
-                                busy = false
                             }
                         },
                         modifier = Modifier.weight(1f)
@@ -283,14 +316,17 @@ fun PageEditScreen(
                             busy = true
                             cropError = null
                             scope.launch {
-                                val updated = viewModel.reCropWithCorners(pageId, q)
-                                if (updated != null) {
-                                    adjustCorners = false
-                                    showProcessed = true
-                                } else {
-                                    cropError = "Re-crop failed."
+                                try {
+                                    val updated = viewModel.reCropWithCorners(pageId, q)
+                                    if (updated != null) {
+                                        adjustCorners = false
+                                        showProcessed = true
+                                    } else {
+                                        cropError = "Re-crop failed."
+                                    }
+                                } finally {
+                                    busy = false
                                 }
-                                busy = false
                             }
                         },
                         modifier = Modifier.weight(1f)
@@ -300,6 +336,7 @@ fun PageEditScreen(
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
+                        enabled = !busy,
                         onClick = { viewModel.rotatePage(pageId, -90) },
                         modifier = Modifier.weight(1f)
                     ) {
@@ -308,6 +345,7 @@ fun PageEditScreen(
                         Text("Rotate left")
                     }
                     OutlinedButton(
+                        enabled = !busy,
                         onClick = { viewModel.rotatePage(pageId, 90) },
                         modifier = Modifier.weight(1f)
                     ) {
@@ -329,14 +367,18 @@ fun PageEditScreen(
                                 enabled = !busy,
                                 onClick = {
                                     busy = true
+                                    cropError = null
                                     scope.launch {
-                                        val updated = viewModel.setPageEnhancementMode(pageId, mode)
-                                        if (updated != null) {
-                                            showProcessed = true
-                                        } else {
-                                            cropError = "Mode change failed."
+                                        try {
+                                            val updated = viewModel.setPageEnhancementMode(pageId, mode)
+                                            if (updated != null) {
+                                                showProcessed = true
+                                            } else {
+                                                cropError = "Mode change failed."
+                                            }
+                                        } finally {
+                                            busy = false
                                         }
-                                        busy = false
                                     }
                                 },
                                 label = { Text(mode.label) }
@@ -347,6 +389,7 @@ fun PageEditScreen(
                 }
 
                 OutlinedButton(
+                    enabled = !busy,
                     onClick = { confirmDelete = true },
                     modifier = Modifier.fillMaxWidth()
                 ) {

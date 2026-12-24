@@ -11,7 +11,11 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -37,12 +41,17 @@ class ModelDownloadWorker(
             ?: registry.models.map { it.id }
 
         var retryRequested = false
+        val willRetry = runAttemptCount < MAX_ATTEMPTS
         for (id in ids) {
             val spec = registry.byId(id) ?: continue
-            if (downloadModel(spec) == Outcome.RETRY) retryRequested = true
+            if (downloadModel(spec, willRetry) == Outcome.RETRY) retryRequested = true
         }
 
-        return if (retryRequested && runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.success()
+        return when {
+            retryRequested && willRetry -> Result.retry()
+            retryRequested -> Result.failure()
+            else -> Result.success()
+        }
     }
 
     /**
@@ -54,7 +63,7 @@ class ModelDownloadWorker(
      * only then renamed to its final name. On ANY mismatch the whole model directory is deleted
      * and a typed [ModelFailure] is reported — a partial file can never be picked up by ORT.
      */
-    private suspend fun downloadModel(spec: ModelSpec): Outcome {
+    private suspend fun downloadModel(spec: ModelSpec, willRetry: Boolean): Outcome {
         val modelDir = File(File(applicationContext.filesDir, ModelDownloadManager.MODELS_DIR), spec.id)
         if (!modelDir.exists()) modelDir.mkdirs()
         val files = spec.allFiles()
@@ -118,21 +127,19 @@ class ModelDownloadWorker(
                 )
 
                 var lastEmitAtMs = 0L
-                withContext(Dispatchers.IO) {
-                    OkHttpModelDownloader.download(f.url, partial, resumeFrom) { downloaded, total ->
-                        val now = SystemClock.elapsedRealtime()
-                        val done = total > 0L && downloaded >= total
-                        if (done || now - lastEmitAtMs >= PROGRESS_EMIT_INTERVAL_MS) {
-                            lastEmitAtMs = now
-                            publish(
-                                ModelStatus(
-                                    modelId = spec.id,
-                                    state = ModelState.DOWNLOADING,
-                                    bytesDownloaded = doneBytes + downloaded,
-                                    totalBytes = spec.approxSizeBytes
-                                )
+                OkHttpModelDownloader.download(f.url, partial, resumeFrom) { downloaded, total ->
+                    val now = SystemClock.elapsedRealtime()
+                    val done = total > 0L && downloaded >= total
+                    if (done || now - lastEmitAtMs >= PROGRESS_EMIT_INTERVAL_MS) {
+                        lastEmitAtMs = now
+                        publish(
+                            ModelStatus(
+                                modelId = spec.id,
+                                state = ModelState.DOWNLOADING,
+                                bytesDownloaded = doneBytes + downloaded,
+                                totalBytes = spec.approxSizeBytes
                             )
-                        }
+                        )
                     }
                 }
 
@@ -179,11 +186,13 @@ class ModelDownloadWorker(
             )
             publish(ModelStatus(spec.id, ModelState.READY, total, total))
             Outcome.SUCCESS
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (io: IOException) {
             publish(
                 ModelStatus(
                     modelId = spec.id,
-                    state = ModelState.DOWNLOADING,
+                    state = if (willRetry) ModelState.DOWNLOADING else ModelState.FAILED,
                     bytesDownloaded = doneBytes,
                     totalBytes = spec.approxSizeBytes,
                     error = io.message,
@@ -309,7 +318,14 @@ class ModelDownloadWorker(
             }
             put("files", arr)
         }
-        File(dir, "meta.json").writeText(json.toString(2))
+        val metaFile = File(dir, "meta.json")
+        val metaPart = File(dir, "meta.json.part")
+        metaPart.writeText(json.toString(2))
+        if (metaFile.exists()) metaFile.delete()
+        if (!metaPart.renameTo(metaFile)) {
+            metaPart.copyTo(metaFile, overwrite = true)
+            metaPart.delete()
+        }
     }
 
     private fun publish(status: ModelStatus) = ModelDownloadProgressBus.update(status)
@@ -344,46 +360,55 @@ internal object OkHttpModelDownloader {
      *
      * @return total bytes written into [target].
      */
-    fun download(
+    suspend fun download(
         url: String,
         target: File,
         resumeFrom: Long,
         onProgress: (Long, Long) -> Unit
-    ): Long {
+    ): Long = withContext(Dispatchers.IO) {
         val requestBuilder = Request.Builder().url(url).get()
         if (resumeFrom > 0L && target.exists()) {
             requestBuilder.header("Range", "bytes=$resumeFrom-")
         }
 
-        client.newCall(requestBuilder.build()).execute().use { response ->
-            if (response.code == 416 && resumeFrom > 0L && target.exists()) {
-                return target.length()
-            }
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code} for $url")
-            val body = response.body ?: throw IOException("Empty response body for $url")
-
-            val serverSupportsResume = response.code == 206
-            val startOffset = if (serverSupportsResume) resumeFrom else 0L
-            if (!serverSupportsResume && target.exists()) target.delete()
-
-            val contentLength = body.contentLength()
-            val total = if (contentLength >= 0L) startOffset + contentLength else -1L
-
-            var written = startOffset
-            FileOutputStream(target, serverSupportsResume).use { output ->
-                body.byteStream().use { input ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        output.write(buffer, 0, read)
-                        written += read
-                        onProgress(written, total)
-                    }
-                    output.flush()
+        val call = client.newCall(requestBuilder.build())
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { call.cancel() }
+        }
+        try {
+            call.execute().use { response ->
+                if (response.code == 416 && resumeFrom > 0L && target.exists()) {
+                    return@withContext target.length()
                 }
+                if (!response.isSuccessful) throw IOException("HTTP ${response.code} for $url")
+                val body = response.body ?: throw IOException("Empty response body for $url")
+
+                val serverSupportsResume = response.code == 206
+                val startOffset = if (serverSupportsResume) resumeFrom else 0L
+                if (!serverSupportsResume && target.exists()) target.delete()
+
+                val contentLength = body.contentLength()
+                val total = if (contentLength >= 0L) startOffset + contentLength else -1L
+
+                var written = startOffset
+                FileOutputStream(target, serverSupportsResume).use { output ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            written += read
+                            onProgress(written, total)
+                        }
+                        output.flush()
+                    }
+                }
+                written
             }
-            return written
+        } finally {
+            cancelHandle.dispose()
         }
     }
 }

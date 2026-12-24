@@ -74,4 +74,21 @@ class QuadKalmanFilterTest {
         assertNull("5th miss should clear quad", kf.update(null, timestampMs = 200L))
         assertNull(kf.currentQuad)
     }
+
+    @Test
+    fun nonFiniteQuad_isTreatedAsMissWithoutPoisoningState() {
+        val kf = QuadKalmanFilter(lostFrameTolerance = 5)
+        val q = rectQuad(0.2f, 0.2f, 0.8f, 0.8f)
+        kf.update(q, timestampMs = 0L)
+
+        val nanQuad = Quad(
+            topLeft = Point(Float.NaN, 0.2f),
+            topRight = Point(0.8f, 0.2f),
+            bottomRight = Point(0.8f, 0.8f),
+            bottomLeft = Point(0.2f, 0.8f)
+        )
+        val out = kf.update(nanQuad, timestampMs = 40L)
+        assertNotNull(out)
+        assertTrue(out!!.points.all { it.x.isFinite() && it.y.isFinite() })
+    }
 }

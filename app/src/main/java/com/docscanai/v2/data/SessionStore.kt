@@ -2,8 +2,10 @@ package com.docscanai.v2.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.util.UUID
@@ -12,7 +14,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 // Single session DataStore for the whole process (one per file name).
-private val Context.sessionDataStore: DataStore<Preferences> by preferencesDataStore(name = "docscan_session")
+private val Context.sessionDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "docscan_session",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 /**
  * Lightweight persistence for the active [ScanDocument] so captured pages survive rotation and

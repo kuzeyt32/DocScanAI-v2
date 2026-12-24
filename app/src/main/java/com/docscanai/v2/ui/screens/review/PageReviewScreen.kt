@@ -23,9 +23,11 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -76,6 +78,7 @@ fun PageReviewScreen(
 ) {
     val document by viewModel.document.collectAsStateWithLifecycle()
     var pendingDeleteId by remember { mutableStateOf<String?>(null) }
+    var confirmDeleteAll by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -84,6 +87,24 @@ fun PageReviewScreen(
                 navigationIcon = {
                     IconButton(onClick = onAddMore) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to camera")
+                    }
+                },
+                actions = {
+                    if (document.pages.isNotEmpty()) {
+                        TextButton(
+                            onClick = { confirmDeleteAll = true },
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            )
+                        ) {
+                            Icon(
+                                Icons.Filled.DeleteSweep,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Delete all")
+                        }
                     }
                 }
             )
@@ -187,6 +208,34 @@ fun PageReviewScreen(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteId = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (confirmDeleteAll && document.pages.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteAll = false },
+            title = { Text("Delete all pages?") },
+            text = {
+                Text(
+                    if (document.pageCount == 1) "Remove the captured page from the current scan?"
+                    else "Remove all ${document.pageCount} pages from the current scan?"
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    ),
+                    onClick = {
+                        confirmDeleteAll = false
+                        pendingDeleteId = null
+                        viewModel.clear()
+                    }
+                ) { Text("Delete all") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteAll = false }) { Text("Cancel") }
             }
         )
     }

@@ -2,15 +2,22 @@ package com.docscanai.v2.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import java.io.IOException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 
-private val Context.docScanV2DataStore: DataStore<Preferences> by preferencesDataStore(name = "docscan_v2_settings")
+private val Context.docScanV2DataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "docscan_v2_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 /** DataStore-backed settings for DocScan AI v2. */
 class SettingsRepository(private val context: Context) {
@@ -22,17 +29,21 @@ class SettingsRepository(private val context: Context) {
         val NEURAL_PROCESSING_ENABLED = booleanPreferencesKey("neural_processing_enabled")
     }
 
+    private val prefsFlow: Flow<Preferences> = context.docScanV2DataStore.data.catch { e ->
+        if (e is IOException) emit(emptyPreferences()) else throw e
+    }
+
     val firstLaunchCompleted: Flow<Boolean> =
-        context.docScanV2DataStore.data.map { it[Keys.FIRST_LAUNCH_COMPLETED] ?: false }
+        prefsFlow.map { it[Keys.FIRST_LAUNCH_COMPLETED] ?: false }
 
     val enhancementMode: Flow<EnhancementMode> =
-        context.docScanV2DataStore.data.map { EnhancementMode.fromId(it[Keys.ENHANCEMENT_MODE]) }
+        prefsFlow.map { EnhancementMode.fromId(it[Keys.ENHANCEMENT_MODE]) }
 
     val autoCaptureEnabled: Flow<Boolean> =
-        context.docScanV2DataStore.data.map { it[Keys.AUTO_CAPTURE_ENABLED] ?: true }
+        prefsFlow.map { it[Keys.AUTO_CAPTURE_ENABLED] ?: true }
 
     val neuralProcessingEnabled: Flow<Boolean> =
-        context.docScanV2DataStore.data.map { it[Keys.NEURAL_PROCESSING_ENABLED] ?: true }
+        prefsFlow.map { it[Keys.NEURAL_PROCESSING_ENABLED] ?: true }
 
     suspend fun setFirstLaunchCompleted(completed: Boolean) {
         context.docScanV2DataStore.edit { it[Keys.FIRST_LAUNCH_COMPLETED] = completed }

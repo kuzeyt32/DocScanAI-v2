@@ -52,6 +52,8 @@ class CaptureStateMachine(
     private var lastCaptureAtMs = 0L
     private var thumbnailJob: Job? = null
     private var currentSignature: ByteArray? = null
+    private var pendingCaptureQuad: Quad? = null
+    private var pendingCaptureSignature: ByteArray? = null
     private var lastCaptureQuad: Quad? = null
     private var lastCaptureSignature: ByteArray? = null
     private var lastSignature: ByteArray? = null
@@ -68,6 +70,8 @@ class CaptureStateMachine(
         thumbnailJob?.cancel()
         thumbnailJob = null
         stability.reset()
+        pendingCaptureQuad = null
+        pendingCaptureSignature = null
         _indicator.value = CaptureIndicator.NONE
         _state.value = CaptureState.IDLE
     }
@@ -81,6 +85,8 @@ class CaptureStateMachine(
         lastFrameTsMs = 0L
         lastSignature = null
         currentSignature = null
+        pendingCaptureQuad = null
+        pendingCaptureSignature = null
         lastCaptureQuad = null
         lastCaptureSignature = null
         lastCaptureAtMs = 0L
@@ -95,6 +101,11 @@ class CaptureStateMachine(
         frameSignature: ByteArray? = null,
         frameTimestampMs: Long? = null
     ) {
+        if (_state.value != CaptureState.DETECTING && _state.value != CaptureState.LOCKED) {
+            currentSignature = frameSignature
+            lastSignature = frameSignature
+            return
+        }
         currentSignature = frameSignature
         if (frameTimestampMs != null) lastFrameTsMs = frameTimestampMs
         val motion = signatureMotionMad(lastSignature, frameSignature)
@@ -140,7 +151,12 @@ class CaptureStateMachine(
 
     @Synchronized
     fun onStillCaptured() {
-        if (_state.value == CaptureState.IDLE) return
+        if (_state.value != CaptureState.CAPTURING) return
+        lastCaptureAtMs = SystemClock.elapsedRealtime()
+        lastCaptureQuad = pendingCaptureQuad
+        lastCaptureSignature = pendingCaptureSignature
+        pendingCaptureQuad = null
+        pendingCaptureSignature = null
         stability.reset()
         _indicator.value = CaptureIndicator.NONE
         _state.value = CaptureState.PROCESSING
@@ -148,7 +164,9 @@ class CaptureStateMachine(
 
     @Synchronized
     fun onCaptureFailed() {
-        if (_state.value == CaptureState.IDLE) return
+        if (_state.value != CaptureState.CAPTURING && _state.value != CaptureState.PROCESSING) return
+        pendingCaptureQuad = null
+        pendingCaptureSignature = null
         stability.reset()
         _indicator.value = CaptureIndicator.NONE
         _state.value = CaptureState.DETECTING
@@ -156,7 +174,7 @@ class CaptureStateMachine(
 
     @Synchronized
     fun onProcessingComplete() {
-        if (_state.value == CaptureState.IDLE) return
+        if (_state.value != CaptureState.PROCESSING) return
         _state.value = CaptureState.THUMBNAIL_1S
         thumbnailJob?.cancel()
         thumbnailJob = scope.launch {
@@ -197,9 +215,8 @@ class CaptureStateMachine(
     }
 
     private fun triggerCapture(reason: String) {
-        lastCaptureAtMs = SystemClock.elapsedRealtime()
-        lastCaptureQuad = stability.lastQuad
-        lastCaptureSignature = currentSignature
+        pendingCaptureQuad = stability.lastQuad
+        pendingCaptureSignature = currentSignature
         stability.reset()
         holdStartMs = 0L
         lastFrameTsMs = 0L

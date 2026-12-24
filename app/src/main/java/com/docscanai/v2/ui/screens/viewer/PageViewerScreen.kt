@@ -44,6 +44,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -190,10 +191,15 @@ fun PageViewerContent(
         // True while the current page is zoomed in. Disables the pager so panning works unimpeded.
         var zoomed by remember { mutableStateOf(false) }
 
-        // Reset pager-gating zoom flag when switching pages or toggling original/processed.
-        LaunchedEffect(pagerState.currentPage, showRaw) { zoomed = false }
-
         val currentPage = pages.getOrNull(pagerState.currentPage)
+        // Reset pager-gating zoom flag when switching pages, toggling original/processed, or editing.
+        LaunchedEffect(
+            pagerState.currentPage,
+            showRaw,
+            currentPage?.id,
+            currentPage?.imageFile,
+            currentPage?.rotationDegrees
+        ) { zoomed = false }
         val rawAvailable by produceState(initialValue = false, key1 = currentPage?.rawFile) {
             value = withContext(Dispatchers.IO) {
                 currentPage?.rawFile?.let { File(it).exists() } == true
@@ -313,18 +319,28 @@ private fun PageViewerPage(
 
         // --- Tier 1: preview (unchanged contract, never waits on detail) --------------------
         LaunchedEffect(imagePath, rotationDegrees, targetLongEdge) {
+            if (detailState.value != null) return@LaunchedEffect
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    PageImageDecoder.decode(
+                    val bmp = PageImageDecoder.decode(
                         file = imagePath?.let { File(it) },
                         rotationDegrees = rotationDegrees,
                         viewLongEdgePx = targetLongEdge
                     )
+                    if (!isActive) {
+                        bmp?.let { if (!it.isRecycled) it.recycle() }
+                        null
+                    } else {
+                        bmp
+                    }
                 }
             }
             val ok = result.getOrNull()
             if (!isActive) {
                 ok?.let { if (!it.isRecycled) it.recycle() }
+                return@LaunchedEffect
+            }
+            if (detailState.value != null) {
                 return@LaunchedEffect
             }
             if (ok != null) {
@@ -354,16 +370,21 @@ private fun PageViewerPage(
             val heapBefore = Debug.getNativeHeapAllocatedSize()
             val startedAt = SystemClock.elapsedRealtime()
             val decoded = withContext(Dispatchers.IO) {
-                PageImageDecoder.decodeForDetail(
+                val bmp = PageImageDecoder.decodeForDetail(
                     file = File(path),
                     rotationDegrees = rotationDegrees,
                     targetLongEdgePx = detailTargetLongEdge,
                     maxPixels = budget.maxPixels
                 )
+                if (!isActive) {
+                    bmp?.let { if (!it.isRecycled) it.recycle() }
+                    null
+                } else {
+                    bmp
+                }
             }
             // Page changed / left composition / failure: discard without touching the preview.
             if (!isActive) {
-                decoded?.let { if (!it.isRecycled) it.recycle() }
                 return@LaunchedEffect
             }
             if (decoded == null) {
@@ -384,26 +405,23 @@ private fun PageViewerPage(
 
         val detail = detailState.value
 
-        // Release the preview only AFTER the detail frame has been composed and drawn, so a bitmap
-        // that is still being drawn is never recycled.
+        // Release the preview reference only AFTER the detail frame has been composed and drawn.
+        // Drop the reference instead of calling synchronous recycle() so RenderThread never hits
+        // a recycled bitmap; NativeAllocationRegistry (API 26+) frees native memory safely.
         LaunchedEffect(detail) {
             if (detail == null) return@LaunchedEffect
             withFrameNanos { }
             withFrameNanos { }
-            val stale = previewState.value
             previewState.value = null
-            if (stale != null && !stale.isRecycled) stale.recycle()
         }
 
-        // Both slots are recycled when the page/rotation leaves composition or is replaced.
+        // Clear bitmap references when the page/rotation leaves composition or is replaced.
         DisposableEffect(imagePath, rotationDegrees) {
             val previewSlot = previewState
             val detailSlot = detailState
             onDispose {
-                runCatching {
-                    previewSlot.value?.let { if (!it.isRecycled) it.recycle() }
-                    detailSlot.value?.let { if (!it.isRecycled) it.recycle() }
-                }
+                previewSlot.value = null
+                detailSlot.value = null
             }
         }
 
@@ -457,9 +475,12 @@ private fun ZoomableImageView(
 
     // Size of the image when fitted into the container (ContentScale.Fit), and its centre.
     val fit = min(containerW / imgW, containerH / imgH)
-    val displayW = imgW * fit
-    val displayH = imgH * fit
-    val containerCenter = Offset(containerW / 2f, containerH / 2f)
+    val latestDisplayW by rememberUpdatedState(imgW * fit)
+    val latestDisplayH by rememberUpdatedState(imgH * fit)
+    val latestContainerW by rememberUpdatedState(containerW)
+    val latestContainerH by rememberUpdatedState(containerH)
+    val latestContainerCenter by rememberUpdatedState(Offset(containerW / 2f, containerH / 2f))
+    val latestOnZoomChanged by rememberUpdatedState(onZoomChanged)
 
     // Keyed on page + imagePath + rotation so preview->detail swaps preserve zoom while
     // page changes or Processed/Original toggles reset zoom and scaleState cleanly together.
@@ -468,7 +489,7 @@ private fun ZoomableImageView(
 
     /** Clamps a translation so the (scaled) image always overlaps the viewport. */
     fun clampOffset(candidate: Offset, atScale: Float): Offset =
-        viewerClampOffset(candidate, atScale, displayW, displayH, containerW, containerH)
+        viewerClampOffset(candidate, atScale, latestDisplayW, latestDisplayH, latestContainerW, latestContainerH)
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Image(
@@ -483,9 +504,9 @@ private fun ZoomableImageView(
                     translationX = offset.x
                     translationY = offset.y
                 }
-                // Zoom + pan. Consumes the gesture ONLY when it zooms or when already zoomed, so a
-                // horizontal swipe at fit scale is left to the pager.
-                .pointerInput(bitmap) {
+                // Zoom + pan. Keyed on resetKey so preview->detail swaps never abort active pinches
+                // and orientation changes always use fresh layout bounds via rememberUpdatedState.
+                .pointerInput(resetKey) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
                         do {
@@ -500,30 +521,30 @@ private fun ZoomableImageView(
                                 val k = newScale / scale
                                 // Keep the point under the centroid fixed, then apply the pan.
                                 val proposed =
-                                    (centroid - containerCenter) * (1f - k) + offset * k + panChange
+                                    (centroid - latestContainerCenter) * (1f - k) + offset * k + panChange
                                 offset = clampOffset(proposed, newScale)
                                 scale = newScale
                                 scaleState.floatValue = newScale
-                                onZoomChanged(newScale > MIN_SCALE + ZOOM_EPSILON)
+                                latestOnZoomChanged(newScale > MIN_SCALE + ZOOM_EPSILON)
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             }
                         } while (event.changes.any { it.pressed })
                     }
                 }
                 // Double-tap toggles fit ↔ zoomed-in.
-                .pointerInput(bitmap) {
+                .pointerInput(resetKey) {
                     detectTapGestures(
                         onDoubleTap = {
                             if (scale > MIN_SCALE + ZOOM_EPSILON) {
                                 scale = MIN_SCALE
                                 offset = Offset.Zero
                                 scaleState.floatValue = MIN_SCALE
-                                onZoomChanged(false)
+                                latestOnZoomChanged(false)
                             } else {
                                 scale = DOUBLE_TAP_SCALE
                                 offset = clampOffset(offset, scale)
                                 scaleState.floatValue = DOUBLE_TAP_SCALE
-                                onZoomChanged(true)
+                                latestOnZoomChanged(true)
                             }
                         }
                     )

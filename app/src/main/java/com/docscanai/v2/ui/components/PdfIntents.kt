@@ -1,5 +1,6 @@
 package com.docscanai.v2.ui.components
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -37,10 +38,12 @@ object PdfIntents {
         val send = Intent(Intent.ACTION_SEND).apply {
             type = MIME_TYPE_PDF
             putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri("", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(send, title).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         runCatching { context.startActivity(chooser) }
             .onFailure {

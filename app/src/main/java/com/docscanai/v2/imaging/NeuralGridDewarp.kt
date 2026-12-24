@@ -25,34 +25,21 @@ class NeuralGridDewarp(
 ) {
 
     @Volatile private var closed = false
-    @Volatile private var gridModel: OnnxModel? = null
     private val lock = Any()
 
-    /** Closes the cached ORT session if held (idempotent). */
+    /** Marks this dewarp processor closed without closing ServiceLocator's shared [OnnxModel]. */
     fun release() {
         synchronized(lock) {
-            runCatching { gridModel?.close() }
-            gridModel = null
             closed = true
         }
     }
 
-    /** Lazy grid model resolution; `null` is NOT latched so runtime downloads/toggles take effect. */
+    /** Delegates model lookup to [gridModelProvider] so runtime AI toggles and downloads apply immediately. */
     private fun resolveGrid(): OnnxModel? {
-        gridModel?.let { return it }
         if (closed) return null
-        synchronized(lock) {
-            gridModel?.let { return it }
-            if (closed) return null
-            val loaded = try {
-                gridModelProvider?.invoke()
-            } catch (t: Throwable) {
-                Diag.logThrowable(TAG, t)
-                null
-            }
-            if (loaded != null) gridModel = loaded
-            return loaded
-        }
+        return runCatching { gridModelProvider?.invoke() }
+            .onFailure { Diag.logThrowable(TAG, it) }
+            .getOrNull()
     }
 
     /**

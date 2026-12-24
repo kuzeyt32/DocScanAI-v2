@@ -81,4 +81,30 @@ class AutoCaptureStabilityTest {
         assertEquals(0, stability.stableCount)
         assertFalse(stability.update(q).fire)
     }
+
+    @Test
+    fun nonFiniteQuad_returnsZeroIouAndResetsStability() {
+        val nanQuad = Quad(
+            topLeft = Point(Float.NaN, 100f),
+            topRight = Point(400f, 100f),
+            bottomRight = Point(400f, 600f),
+            bottomLeft = Point(100f, 600f)
+        )
+        val infQuad = Quad(
+            topLeft = Point(Float.POSITIVE_INFINITY, 100f),
+            topRight = Point(400f, 100f),
+            bottomRight = Point(400f, 600f),
+            bottomLeft = Point(100f, 600f)
+        )
+        assertEquals(0.0, AutoCaptureStability.iouOf(q, nanQuad), 0.0)
+        assertEquals(0.0, AutoCaptureStability.iouOf(q, infQuad), 0.0)
+
+        val stability = AutoCaptureStability(requiredFrames = 3, minIou = 0.85)
+        assertFalse(stability.update(q).fire)
+        assertFalse(stability.update(q).fire)
+        val afterNan = stability.update(nanQuad)
+        assertEquals(0.0, afterNan.iou, 0.0)
+        assertEquals(1, afterNan.stableCount)
+        assertFalse(afterNan.fire)
+    }
 }

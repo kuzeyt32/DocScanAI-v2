@@ -1,6 +1,7 @@
 package com.docscanai.v2.ui.navigation
 
 import androidx.compose.runtime.Composable
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -21,6 +22,12 @@ import com.docscanai.v2.ui.session.ScanSessionViewModel
 fun AppNavHost(startDestination: String = Routes.SPLASH) {
     val navController = rememberNavController()
     val sessionViewModel: ScanSessionViewModel = viewModel(factory = ScanSessionViewModel.Factory)
+
+    fun safePopBackStack() {
+        if (navController.currentBackStackEntry?.lifecycle?.currentState == Lifecycle.State.RESUMED) {
+            navController.popBackStack()
+        }
+    }
 
     NavHost(navController = navController, startDestination = startDestination) {
         composable(Routes.SPLASH) {
@@ -44,7 +51,7 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
             ModelDownloadScreen(
                 onContinue = {
                     navController.navigate(Routes.CAMERA) {
-                        popUpTo(Routes.SPLASH) { inclusive = true }
+                        popUpTo(Routes.MODEL_DOWNLOAD) { inclusive = true }
                         launchSingleTop = true
                     }
                 }
@@ -80,7 +87,7 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
             PageViewerScreen(
                 viewModel = sessionViewModel,
                 startPageId = backStackEntry.arguments?.getString(Routes.ARG_PAGE_ID).orEmpty(),
-                onClose = { navController.popBackStack() },
+                onClose = { safePopBackStack() },
                 onEditPage = { pageId -> navController.navigate(Routes.editPage(pageId)) }
             )
         }
@@ -92,14 +99,14 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
             PageEditScreen(
                 pageId = backStackEntry.arguments?.getString(Routes.ARG_PAGE_ID).orEmpty(),
                 viewModel = sessionViewModel,
-                onDone = { navController.popBackStack() }
+                onDone = { safePopBackStack() }
             )
         }
 
         composable(Routes.EXPORT) {
             ExportPdfScreen(
                 viewModel = sessionViewModel,
-                onBack = { navController.popBackStack() },
+                onBack = { safePopBackStack() },
                 onNewScan = {
                     sessionViewModel.clear()
                     navController.navigate(Routes.CAMERA) {
@@ -112,7 +119,7 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
         }
 
         composable(Routes.LIBRARY) {
-            LibraryScreen(onBack = { navController.popBackStack() })
+            LibraryScreen(onBack = { safePopBackStack() })
         }
     }
 }

@@ -12,6 +12,7 @@ import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import kotlin.math.max
 
 /**
@@ -72,8 +73,10 @@ object BitmapUtils {
      */
     fun createThumbnail(source: Bitmap, maxLongEdge: Int = 320): Bitmap {
         val maxDim = max(source.width, source.height)
+        val safeConfig = source.config?.takeIf { it != Bitmap.Config.HARDWARE } ?: Bitmap.Config.ARGB_8888
         if (maxDim <= maxLongEdge || maxDim == 0) {
-            return source.copy(source.config ?: Bitmap.Config.ARGB_8888, false)
+            return source.copy(safeConfig, false)
+                ?: Bitmap.createScaledBitmap(source, source.width.coerceAtLeast(1), source.height.coerceAtLeast(1), true)
         }
         val scale = maxLongEdge.toFloat() / maxDim.toFloat()
         val w = (source.width * scale).toInt().coerceAtLeast(1)
@@ -110,6 +113,7 @@ object BitmapUtils {
 
     /** Decodes a local image file bounded to ~[maxLongEdge] with EXIF orientation applied. */
     fun decodeBoundedFile(path: String, maxLongEdge: Int = 4096): Bitmap? {
+        var bmp: Bitmap? = null
         return try {
             val file = File(path)
             if (!file.isFile || file.length() == 0L) return null
@@ -122,10 +126,12 @@ object BitmapUtils {
                 while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxLongEdge) sample *= 2
                 inSampleSize = sample
             }
-            val decoded = BitmapFactory.decodeFile(path, options) ?: return null
+            bmp = BitmapFactory.decodeFile(path, options) ?: return null
+            bmp = downscaleToLongEdge(bmp, maxLongEdge)
             val deg = exifDegrees(runCatching { ExifInterface(path) }.getOrNull())
-            if (deg == 0) decoded else rotate(decoded, deg)
+            if (deg == 0) bmp else rotate(bmp, deg)
         } catch (t: Throwable) {
+            bmp?.let { runCatching { if (!it.isRecycled) it.recycle() } }
             Diag.logThrowable("BitmapUtils", t)
             null
         }
@@ -133,6 +139,7 @@ object BitmapUtils {
 
     /** Decodes a gallery-picked [uri] bounded to ~[maxLongEdge] with EXIF orientation applied. */
     fun decodeImportedBitmap(context: Context, uri: Uri, maxLongEdge: Int = 3000): Bitmap? {
+        var bmp: Bitmap? = null
         return try {
             val resolver = context.contentResolver
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -144,13 +151,15 @@ object BitmapUtils {
                 while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxLongEdge) sample *= 2
                 inSampleSize = sample
             }
-            val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
+            bmp = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
+            bmp = downscaleToLongEdge(bmp, maxLongEdge)
             val exif = runCatching {
                 resolver.openInputStream(uri)?.use { ExifInterface(it) }
             }.getOrNull()
             val deg = exifDegrees(exif)
-            if (deg == 0) decoded else rotate(decoded, deg)
+            if (deg == 0) bmp else rotate(bmp, deg)
         } catch (t: Throwable) {
+            bmp?.let { runCatching { if (!it.isRecycled) it.recycle() } }
             Diag.logThrowable("Import", t)
             null
         }
@@ -186,18 +195,34 @@ object BitmapUtils {
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
-        if (pixelStride <= 0) return null
-        val rowPadding = rowStride - pixelStride * proxy.width
-        val paddedWidth = proxy.width + rowPadding / pixelStride
-        if (paddedWidth <= 0 || proxy.height <= 0) return null
+        val width = proxy.width
+        val height = proxy.height
+        val rowBytes = width * 4
+        if (pixelStride != 4 || width <= 0 || height <= 0 || rowStride < rowBytes) return null
         buffer.rewind()
-        val requiredBytes = paddedWidth.toLong() * proxy.height.toLong() * 4L
-        if (buffer.remaining().toLong() < requiredBytes) return null
-        val bitmap = Bitmap.createBitmap(paddedWidth, proxy.height, Bitmap.Config.ARGB_8888)
-        bitmap.copyPixelsFromBuffer(buffer)
-        if (paddedWidth == proxy.width) return bitmap
-        val cropped = Bitmap.createBitmap(bitmap, 0, 0, proxy.width, proxy.height)
-        bitmap.recycle()
-        return cropped
+        val minRequired = (height - 1).toLong() * rowStride.toLong() + rowBytes.toLong()
+        if (buffer.remaining().toLong() < minRequired) return null
+
+        val rowPadding = rowStride - rowBytes
+        val paddedWidth = width + rowPadding / 4
+        val fullPaddedBytes = paddedWidth.toLong() * height.toLong() * 4L
+        if (rowPadding == 0 || (rowPadding % 4 == 0 && buffer.remaining().toLong() >= fullPaddedBytes)) {
+            val bitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+            bitmap.copyPixelsFromBuffer(buffer)
+            if (paddedWidth == width) return bitmap
+            val cropped = Bitmap.createBitmap(bitmap, 0, 0, width, height)
+            bitmap.recycle()
+            return cropped
+        }
+
+        // Row-by-row copy handles Gralloc buffers with omitted trailing row padding or odd rowPadding.
+        val tight = ByteArray(rowBytes * height)
+        for (y in 0 until height) {
+            buffer.position(y * rowStride)
+            buffer.get(tight, y * rowBytes, rowBytes)
+        }
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(tight))
+        return bitmap
     }
 }

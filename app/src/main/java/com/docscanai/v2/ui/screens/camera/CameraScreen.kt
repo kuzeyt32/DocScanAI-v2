@@ -113,6 +113,7 @@ fun CameraScreen(
     onOpenLibrary: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var permissionGranted by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -122,6 +123,18 @@ fun CameraScreen(
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted -> permissionGranted = granted }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                permissionGranted =
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(Unit) {
         if (!permissionGranted) permissionLauncher.launch(Manifest.permission.CAMERA)
@@ -230,6 +243,7 @@ private fun CameraContent(
                     controller.bind(lifecycleOwner) { stateMachine.onCameraBound() }
                 }
                 Lifecycle.Event.ON_STOP -> {
+                    torchOn = false
                     imuMonitor.stop()
                     controller.unbind()
                     stateMachine.onCameraReleased()
@@ -303,51 +317,56 @@ private fun CameraContent(
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 184.dp, start = 16.dp, end = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxWidth()
+                .navigationBarsPadding(),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            processingError?.let { msg ->
-                Surface(
-                    color = Color(0xFF7A1F1F).copy(alpha = 0.92f),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.clickable { viewModel.clearProcessingError() }
-                ) {
-                    Text(
-                        text = msg,
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        style = MaterialTheme.typography.bodySmall
-                    )
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                processingError?.let { msg ->
+                    Surface(
+                        color = Color(0xFF7A1F1F).copy(alpha = 0.92f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.clickable { viewModel.clearProcessingError() }
+                    ) {
+                        Text(
+                            text = msg,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
+                CaptureHint(indicator = indicator)
             }
-            CaptureHint(indicator = indicator)
-        }
 
-        CameraControls(
-            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
-            autoCaptureEnabled = autoCapture,
-            onToggleAutoCapture = { enabled ->
-                scope.launch { ServiceLocator.settingsRepository.setAutoCaptureEnabled(enabled) }
-            },
-            enhancementMode = document.enhancementMode,
-            onCycleEnhancement = { viewModel.setEnhancementMode(nextMode(document.enhancementMode)) },
-            torchOn = torchOn,
-            onToggleTorch = {
-                torchOn = !torchOn
-                controller.setTorchEnabled(torchOn)
-            },
-            shutterEnabled = captureState == CaptureState.DETECTING || captureState == CaptureState.LOCKED,
-            onShutter = { stateMachine.requestManualCapture() },
-            pages = document.pages,
-            onOpenReview = onOpenReview,
-            importEnabled = !importBusy && !isProcessing,
-            onImport = {
-                runCatching {
-                    importLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            CameraControls(
+                autoCaptureEnabled = autoCapture,
+                onToggleAutoCapture = { enabled ->
+                    scope.launch { ServiceLocator.settingsRepository.setAutoCaptureEnabled(enabled) }
+                },
+                enhancementMode = document.enhancementMode,
+                onCycleEnhancement = { viewModel.setEnhancementMode(nextMode(document.enhancementMode)) },
+                torchOn = torchOn,
+                onToggleTorch = {
+                    torchOn = !torchOn
+                    controller.setTorchEnabled(torchOn)
+                },
+                shutterEnabled = captureState == CaptureState.DETECTING || captureState == CaptureState.LOCKED,
+                onShutter = { stateMachine.requestManualCapture() },
+                pages = document.pages,
+                onOpenReview = onOpenReview,
+                importEnabled = !importBusy && !isProcessing,
+                onImport = {
+                    runCatching {
+                        importLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }
                 }
-            }
-        )
+            )
+        }
 
         AnimatedVisibility(
             visible = captureState == CaptureState.THUMBNAIL_1S && lastThumbPath != null,
@@ -591,21 +610,27 @@ private fun ShutterButton(enabled: Boolean, onClick: () -> Unit) {
 
 @Composable
 private fun CameraPermissionDenied(onRequest: () -> Unit, onOpenSettings: () -> Unit) {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)
-    ) {
-        Icon(Icons.Filled.CameraAlt, contentDescription = null, modifier = Modifier.size(48.dp))
-        Text("Camera permission required", style = MaterialTheme.typography.titleLarge)
-        Text(
-            "DocScan AI v2 needs the camera to scan documents.",
-            style = MaterialTheme.typography.bodyMedium,
-            textAlign = TextAlign.Center
-        )
-        Spacer(Modifier.height(4.dp))
-        Button(onClick = onRequest) { Text("Grant camera access") }
-        OutlinedButton(onClick = onOpenSettings) { Text("Open app settings") }
+    Surface(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)
+        ) {
+            Icon(Icons.Filled.CameraAlt, contentDescription = null, modifier = Modifier.size(48.dp))
+            Text("Camera permission required", style = MaterialTheme.typography.titleLarge)
+            Text(
+                "DocScan AI v2 needs the camera to scan documents.",
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(4.dp))
+            Button(onClick = onRequest) { Text("Grant camera access") }
+            OutlinedButton(onClick = onOpenSettings) { Text("Open app settings") }
+        }
     }
 }
 

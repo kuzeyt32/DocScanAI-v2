@@ -13,11 +13,13 @@ import com.docscanai.v2.detection.PageDetector
 import com.docscanai.v2.imaging.DewarpProcessor
 import com.docscanai.v2.imaging.Enhancer
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -173,6 +175,9 @@ class ScanPipeline(
                 false
             }
             val pageSaved = runCatching { BitmapUtils.saveJpeg(enhanced, pageFile, PAGE_JPEG_QUALITY) }.getOrDefault(false)
+            if (!saveRaw && !pageSaved) {
+                throw IOException("Failed to save reprocessed page")
+            }
             val thumbPath: String? = try {
                 val thumb = BitmapUtils.createThumbnail(enhanced, THUMB_LONG_EDGE)
                 try {
@@ -196,10 +201,13 @@ class ScanPipeline(
                 order = 0,
                 enhancement = enhancement
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Diag.logThrowable("Pipeline", t)
             report(PipelineStage.FAILED, onStage)
-            if (saveRaw) runCatching { BitmapUtils.saveJpeg(source, rawFile, PAGE_JPEG_QUALITY) }
+            if (!saveRaw) throw t
+            runCatching { BitmapUtils.saveJpeg(source, rawFile, PAGE_JPEG_QUALITY) }
             ScannedPage(
                 id = pageId,
                 imageFile = rawFile.absolutePath,

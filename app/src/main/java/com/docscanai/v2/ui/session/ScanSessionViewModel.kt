@@ -16,12 +16,11 @@ import com.docscanai.v2.data.ScanSessionRepository
 import com.docscanai.v2.data.ScannedPage
 import com.docscanai.v2.data.SettingsRepository
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -29,7 +28,6 @@ import kotlinx.coroutines.withContext
  * Shared session ViewModel for Camera / Review / Viewer / Edit / Export.
  * Supports manual 4-corner drag re-crop via [reCropWithCorners].
  */
-@OptIn(FlowPreview::class)
 class ScanSessionViewModel(
     private val repository: ScanSessionRepository,
     private val settingsRepository: SettingsRepository,
@@ -54,15 +52,16 @@ class ScanSessionViewModel(
             withContext(Dispatchers.IO) {
                 runCatching { pipeline.pruneOrphanSessions(repository.document.value.sessionId) }
             }
-            repository.document.debounce(PERSIST_DEBOUNCE_MS).collect { repository.persist() }
-        }
-        viewModelScope.launch {
             settingsRepository.enhancementMode.collect { mode ->
                 if (mode != repository.document.value.enhancementMode) {
                     repository.setEnhancementMode(mode)
                 }
             }
         }
+    }
+
+    private fun persistNow() {
+        viewModelScope.launch { repository.persist() }
     }
 
     /** Processes a captured still using full-still FairScan detection (or optional manual quad). */
@@ -80,9 +79,20 @@ class ScanSessionViewModel(
                 manualQuadOverride = manualQuadOverride,
                 enhancement = settings
             )
+            if (repository.document.value.sessionId != session.sessionId) {
+                withContext(Dispatchers.IO) {
+                    listOfNotNull(page.imageFile, page.rawFile, page.thumbnailFile).forEach {
+                        runCatching { File(it).delete() }
+                    }
+                }
+                return null
+            }
             repository.addPage(page)
+            repository.persist()
             Diag.log("ViewModel", "processCapture done page=${page.id.take(8)} in ${System.currentTimeMillis() - start}ms")
             page
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Diag.logThrowable("ViewModel", t)
             _processingError.value = "Processing failed — page kept as raw. [${t.message ?: t.javaClass.simpleName}]"
@@ -156,6 +166,23 @@ class ScanSessionViewModel(
                 enhancement = page.enhancement.copy(mode = targetMode),
                 saveRaw = false
             )
+            val outFile = File(reprocessed.imageFile)
+            if (!outFile.isFile || outFile.length() == 0L) {
+                withContext(Dispatchers.IO) {
+                    reprocessed.thumbnailFile?.let { runCatching { File(it).delete() } }
+                }
+                _processingError.value = "$errorPrefix [Output file missing]"
+                return null
+            }
+            val currentDoc = repository.document.value
+            if (currentDoc.sessionId != session.sessionId || currentDoc.pages.none { it.id == pageId }) {
+                withContext(Dispatchers.IO) {
+                    listOfNotNull(reprocessed.imageFile, reprocessed.thumbnailFile).forEach {
+                        runCatching { File(it).delete() }
+                    }
+                }
+                return null
+            }
             val oldImageFile = page.imageFile
             val oldThumbFile = page.thumbnailFile
             repository.updatePage(pageId) { current ->
@@ -166,6 +193,7 @@ class ScanSessionViewModel(
                     corners = if (updateCornersFromResult) reprocessed.corners else (quadOverride ?: current.corners)
                 )
             }
+            repository.persist()
             withContext(Dispatchers.IO) {
                 if (oldImageFile != page.rawFile && oldImageFile != reprocessed.imageFile) {
                     runCatching { File(oldImageFile).delete() }
@@ -175,6 +203,8 @@ class ScanSessionViewModel(
                 }
             }
             repository.document.value.pages.firstOrNull { it.id == pageId }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Diag.logThrowable("ViewModel", t)
             _processingError.value = "$errorPrefix [${t.message ?: t.javaClass.simpleName}]"
@@ -187,38 +217,49 @@ class ScanSessionViewModel(
     fun removePage(pageId: String) {
         val page = repository.document.value.pages.firstOrNull { it.id == pageId }
         repository.removePage(pageId)
-        if (page != null) {
-            viewModelScope.launch(Dispatchers.IO) {
-                listOfNotNull(page.imageFile, page.rawFile, page.thumbnailFile).forEach {
-                    runCatching { File(it).delete() }
+        viewModelScope.launch {
+            repository.persist()
+            if (page != null) {
+                withContext(Dispatchers.IO) {
+                    listOfNotNull(page.imageFile, page.rawFile, page.thumbnailFile).forEach {
+                        runCatching { File(it).delete() }
+                    }
                 }
             }
         }
     }
 
-    fun reorderPages(orderedIds: List<String>) = repository.reorderPages(orderedIds)
+    fun reorderPages(orderedIds: List<String>) {
+        repository.reorderPages(orderedIds)
+        persistNow()
+    }
 
     fun setEnhancementMode(mode: EnhancementMode) {
         repository.setEnhancementMode(mode)
-        viewModelScope.launch { settingsRepository.setEnhancementMode(mode) }
+        viewModelScope.launch {
+            repository.persist()
+            settingsRepository.setEnhancementMode(mode)
+        }
     }
 
-    fun rotatePage(pageId: String, deltaDegrees: Int) = repository.updatePage(pageId) { page ->
-        page.copy(rotationDegrees = ((page.rotationDegrees + deltaDegrees) % 360 + 360) % 360)
+    fun rotatePage(pageId: String, deltaDegrees: Int) {
+        repository.updatePage(pageId) { page ->
+            page.copy(rotationDegrees = ((page.rotationDegrees + deltaDegrees) % 360 + 360) % 360)
+        }
+        persistNow()
     }
 
     fun clear() {
-        val sessionId = repository.document.value.sessionId
+        val oldSessionId = repository.document.value.sessionId
+        repository.clear()
+        _processingError.value = null
         viewModelScope.launch {
-            repository.clear()
             repository.persist()
-            withContext(Dispatchers.IO) { pipeline.deleteSession(sessionId) }
+            withContext(Dispatchers.IO) { pipeline.deleteSession(oldSessionId) }
         }
     }
 
     companion object {
-        private const val PERSIST_DEBOUNCE_MS = 400L
-
         val Factory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =

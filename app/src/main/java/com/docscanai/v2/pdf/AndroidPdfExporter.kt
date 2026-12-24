@@ -25,9 +25,11 @@ import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -94,13 +96,15 @@ class AndroidPdfExporter(
         }
         val fileName = resolveFileName(options)
         return withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     publishViaMediaStore(pages, options, fileName)
                 } else {
                     publishLegacy(pages, options, fileName)
                 }
-            }.getOrElse { t ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
                 Log.e(TAG, "PDF export failed unexpectedly", t)
                 PdfExportResult.Failure(
                     "Export failed: ${t.message ?: t.javaClass.simpleName}",
@@ -118,12 +122,18 @@ class AndroidPdfExporter(
      * Streams a multi-page JPEG-in-PDF (`DCTDecode`) for [pages] into [output]. Blocking; callers
      * dispatch to IO. Every decoded bitmap is recycled immediately after JPEG compression.
      */
-    private fun renderToStream(pages: List<ScannedPage>, options: PdfExportOptions, output: OutputStream) {
+    private fun renderToStream(
+        pages: List<ScannedPage>,
+        options: PdfExportOptions,
+        output: OutputStream,
+        onCheckActive: () -> Unit = {}
+    ) {
         require(pages.isNotEmpty()) { "Cannot write a PDF with no pages" }
         val maxLongEdge = PdfCompressionProfile.maxLongEdgePx(options.quality)
         val jpegQ = PdfCompressionProfile.jpegQuality(options.quality)
 
         PdfJpegWriter.writePdf(output, pages.size) { index ->
+            onCheckActive()
             val page = pages[index]
             val enc = encodePageJpeg(page, maxLongEdge, jpegQ)
             if (enc == null) {
@@ -270,18 +280,20 @@ class AndroidPdfExporter(
     // ---------------------------------------------------------------------------------------------
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun publishViaMediaStore(
+    private suspend fun publishViaMediaStore(
         pages: List<ScannedPage>,
         options: PdfExportOptions,
         fileName: String
     ): PdfExportResult {
         val resolver = appContext.contentResolver
+        val ctx = coroutineContext
         for (directory in MEDIASTORE_DIRECTORIES) {
+            ctx.ensureActive()
             val relativePath = "$directory/$SUBFOLDER"
             val uri = insertPendingRow(resolver, directory, relativePath, fileName) ?: continue
             try {
                 resolver.openOutputStream(uri)?.use { out ->
-                    renderToStream(pages, options, out)
+                    renderToStream(pages, options, out) { ctx.ensureActive() }
                 } ?: throw IOException("Could not open output stream for $uri")
 
                 clearPending(resolver, uri)
@@ -294,6 +306,9 @@ class AndroidPdfExporter(
                     pageCount = pages.size,
                     isAppPrivate = false
                 )
+            } catch (ce: CancellationException) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw ce
             } catch (t: Throwable) {
                 // Clean up the half-written pending row and try the next target (fallback chain).
                 Log.w(TAG, "MediaStore publish to $relativePath failed; trying next target", t)
@@ -342,20 +357,26 @@ class AndroidPdfExporter(
     // Publishing — API 26–28 (legacy File + MediaScanner)
     // ---------------------------------------------------------------------------------------------
 
-    private fun publishLegacy(
+    private suspend fun publishLegacy(
         pages: List<ScannedPage>,
         options: PdfExportOptions,
         fileName: String
     ): PdfExportResult {
+        val ctx = coroutineContext
         val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
         val targetDir = File(publicDir, SUBFOLDER)
         val created = runCatching { targetDir.exists() || targetDir.mkdirs() }.getOrDefault(false)
         if (created) {
             val file = File(targetDir, fileName)
-            val written = runCatching {
-                FileOutputStream(file).use { out -> renderToStream(pages, options, out) }
+            val written = try {
+                FileOutputStream(file).use { out ->
+                    renderToStream(pages, options, out) { ctx.ensureActive() }
+                }
                 true
-            }.getOrElse { t ->
+            } catch (ce: CancellationException) {
+                runCatching { if (file.exists()) file.delete() }
+                throw ce
+            } catch (t: Throwable) {
                 Log.w(TAG, "Legacy Documents write failed", t)
                 runCatching { if (file.exists()) file.delete() }
                 false
@@ -386,11 +407,13 @@ class AndroidPdfExporter(
     // Publishing — last-resort app-specific external directory (any API)
     // ---------------------------------------------------------------------------------------------
 
-    private fun publishToAppDir(
+    private suspend fun publishToAppDir(
         pages: List<ScannedPage>,
         options: PdfExportOptions,
         fileName: String
     ): PdfExportResult {
+        val ctx = coroutineContext
+        var targetFile: File? = null
         return try {
             val base = appContext.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS)
                 ?: appContext.filesDir
@@ -399,7 +422,10 @@ class AndroidPdfExporter(
                 throw IOException("Could not create ${dir.absolutePath}")
             }
             val file = File(dir, fileName)
-            FileOutputStream(file).use { out -> renderToStream(pages, options, out) }
+            targetFile = file
+            FileOutputStream(file).use { out ->
+                renderToStream(pages, options, out) { ctx.ensureActive() }
+            }
             val uri = fileProviderUri(file)
                 ?: throw IOException("Could not obtain a content Uri for ${file.absolutePath}")
             Log.i(TAG, "Published PDF to app-specific dir ${file.absolutePath}")
@@ -410,7 +436,11 @@ class AndroidPdfExporter(
                 pageCount = pages.size,
                 isAppPrivate = true
             )
+        } catch (ce: CancellationException) {
+            targetFile?.let { f -> runCatching { if (f.exists()) f.delete() } }
+            throw ce
         } catch (t: Throwable) {
+            targetFile?.let { f -> runCatching { if (f.exists()) f.delete() } }
             Log.e(TAG, "App-specific publish failed", t)
             PdfExportResult.Failure("Could not save the PDF: ${t.message ?: t.javaClass.simpleName}", t)
         }
@@ -433,20 +463,15 @@ class AndroidPdfExporter(
     }.getOrDefault(0L)
 
     /** Builds a safe `*.pdf` file name, defaulting to `Scan_yyyyMMdd_HHmmss.pdf`. */
-    private fun resolveFileName(options: PdfExportOptions): String {
+    internal fun resolveFileName(options: PdfExportOptions): String {
         val stamp = SimpleDateFormat(FILE_NAME_PATTERN, Locale.US).format(Date())
-        val provided = options.fileName?.trim().orEmpty()
-        val base = provided.ifEmpty { "Scan_$stamp" }
-        val sanitized = base
-            .replace(Regex("""[\\/:*?"<>|]"""), "_")
-            .trim()
-            .trimEnd('.')
-        val withExt = if (sanitized.lowercase(Locale.US).endsWith(".pdf")) {
-            sanitized
-        } else {
-            "$sanitized.pdf"
-        }
-        return withExt.ifBlank { "Scan_$stamp.pdf" }
+        val raw = options.fileName?.trim().orEmpty()
+        val stripped = raw
+            .replace(Regex("""(?i)\.pdf$"""), "")
+            .replace(Regex("""[\\/:*?"<>|\u0000-\u001F]"""), "_")
+            .trim('.', ' ')
+        val stem = stripped.ifBlank { "Scan_$stamp" }
+        return "$stem.pdf"
     }
 
     companion object {
