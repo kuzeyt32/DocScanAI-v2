@@ -18,6 +18,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfInt
@@ -39,7 +40,9 @@ import org.opencv.imgproc.Imgproc
 object FairScanMaskQuadExtractor {
 
     private val CAPTURE_THRESHOLDS = doubleArrayOf(0.50, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95)
+    private val LIVE_THRESHOLDS = doubleArrayOf(0.50, 0.70, 0.80, 0.85, 0.90)
     private const val MIN_AREA_RATIO = 0.02
+    private const val BOUNDS_MARGIN_FRAC = 0.03
 
     data class ExtractedQuad(
         val quad: Quad,
@@ -60,7 +63,8 @@ object FairScanMaskQuadExtractor {
         mw: Int,
         mh: Int,
         origW: Int,
-        origH: Int
+        origH: Int,
+        fastLive: Boolean = false
     ): ExtractedQuad? {
         if (mw < 4 || mh < 4 || origW < 4 || origH < 4) return null
         val count = mw * mh
@@ -94,7 +98,8 @@ object FairScanMaskQuadExtractor {
             var bestQuadMask: Array<Vec2>? = null
             var bestScore = 0.0
 
-            for (thr in CAPTURE_THRESHOLDS) {
+            val thresholds = if (fastLive) LIVE_THRESHOLDS else CAPTURE_THRESHOLDS
+            for (thr in thresholds) {
                 Imgproc.threshold(probSmooth, binU8, thr * 255.0, 255.0, Imgproc.THRESH_BINARY)
                 Imgproc.morphologyEx(binU8, closed, Imgproc.MORPH_CLOSE, kClose)
                 val contour = biggestContour(closed) ?: continue
@@ -121,8 +126,8 @@ object FairScanMaskQuadExtractor {
                 convexHullApproxQuad(contour)?.let { candidates.add(it) }
 
                 for (qMask in candidates) {
-                    if (!allInsideBounds(qMask, mw.toDouble(), mh.toDouble())) continue
-                    val ordered = orderQuadCw(qMask)
+                    val clamped = clampNearBounds(qMask, mw, mh, BOUNDS_MARGIN_FRAC) ?: continue
+                    val ordered = orderQuadCw(clamped)
                     if (!isConvexQuad(ordered)) continue
                     val score = softIouAgainstProbMap(ordered, probs, totalProb, mw, mh, MIN_AREA_RATIO)
                     if (score > bestScore) {
@@ -139,8 +144,7 @@ object FairScanMaskQuadExtractor {
                 }
             }
 
-            val finalMask = bestQuadMask ?: return null
-            if (!allInsideBounds(finalMask, mw.toDouble(), mh.toDouble())) return null
+            val finalMask = bestQuadMask?.let { clampNearBounds(it, mw, mh, BOUNDS_MARGIN_FRAC) } ?: return null
 
             val origPts = orderQuadCw(Array(4) { idx ->
                 Vec2(finalMask[idx].x * scaleX, finalMask[idx].y * scaleY)
@@ -167,22 +171,28 @@ object FairScanMaskQuadExtractor {
         }
     }
 
+    /**
+     * Extracts the largest external contour directly from the binary mask with a 1-pixel zero
+     * border so frame-touching pages stay cleanly closed (no Canny reflection break).
+     */
     private fun biggestContour(srcU8: Mat): Array<Vec2>? {
         val bw = Mat()
-        val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
+        val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
         val closed = Mat()
         val opened = Mat()
         val blurred = Mat()
-        val edges = Mat()
+        val smoothedBw = Mat()
+        val padded = Mat()
         val hierarchy = Mat()
         val contours = ArrayList<MatOfPoint>()
         return try {
             Imgproc.threshold(srcU8, bw, 128.0, 255.0, Imgproc.THRESH_BINARY)
             Imgproc.morphologyEx(bw, closed, Imgproc.MORPH_CLOSE, k)
             Imgproc.morphologyEx(closed, opened, Imgproc.MORPH_OPEN, k)
-            Imgproc.GaussianBlur(opened, blurred, Size(5.0, 5.0), 0.0)
-            Imgproc.Canny(blurred, edges, 75.0, 200.0)
-            Imgproc.findContours(edges, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_NONE)
+            Imgproc.GaussianBlur(opened, blurred, Size(3.0, 3.0), 0.0)
+            Imgproc.threshold(blurred, smoothedBw, 128.0, 255.0, Imgproc.THRESH_BINARY)
+            Core.copyMakeBorder(smoothedBw, padded, 1, 1, 1, 1, Core.BORDER_CONSTANT, Scalar(0.0))
+            Imgproc.findContours(padded, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_NONE)
             if (contours.isEmpty()) return null
             var best: MatOfPoint? = null
             var bestArea = -1.0
@@ -194,14 +204,15 @@ object FairScanMaskQuadExtractor {
                 }
             }
             val pts = best?.toArray() ?: return null
-            if (pts.isEmpty()) null else Array(pts.size) { i -> Vec2(pts[i].x, pts[i].y) }
+            if (pts.isEmpty()) null else Array(pts.size) { i -> Vec2(pts[i].x - 1.0, pts[i].y - 1.0) }
         } finally {
             bw.release()
             k.release()
             closed.release()
             opened.release()
             blurred.release()
-            edges.release()
+            smoothedBw.release()
+            padded.release()
             hierarchy.release()
             for (c in contours) c.release()
         }
@@ -344,8 +355,66 @@ object FairScanMaskQuadExtractor {
         return inMean to outMean
     }
 
-    private fun allInsideBounds(pts: Array<Vec2>, maxW: Double, maxH: Double): Boolean =
-        pts.all { it.x.isFinite() && it.y.isFinite() && it.x >= 0.0 && it.x <= maxW && it.y >= 0.0 && it.y <= maxH }
+    /**
+     * Rejects quads with non-finite points or corners far outside `[0..mw, 0..mh]`, and clamps
+     * minor extrapolated overhangs (up to [marginFrac]) cleanly onto the mask frame.
+     */
+    private fun clampNearBounds(pts: Array<Vec2>, mw: Int, mh: Int, marginFrac: Double): Array<Vec2>? {
+        val marginX = marginFrac * mw
+        val marginY = marginFrac * mh
+        val maxX = (mw - 1).toDouble().coerceAtLeast(0.0)
+        val maxY = (mh - 1).toDouble().coerceAtLeast(0.0)
+        return Array(pts.size) { i ->
+            val p = pts[i]
+            if (!p.x.isFinite() || !p.y.isFinite()) return null
+            if (p.x < -marginX || p.x > mw + marginX || p.y < -marginY || p.y > mh + marginY) return null
+            Vec2(p.x.coerceIn(0.0, maxX), p.y.coerceIn(0.0, maxY))
+        }
+    }
+
+    /**
+     * One bounded Newton step along the FP32 probability gradient to shift integer mask contour
+     * points onto the continuous `probs(x, y) == targetProb` isocontour.
+     */
+    internal fun refineContourSubpixel(
+        contour: Array<Vec2>,
+        probs: FloatArray,
+        mw: Int,
+        mh: Int,
+        targetProb: Double
+    ): Array<Vec2> {
+        if (mw < 3 || mh < 3 || probs.size < mw * mh) return contour
+        return Array(contour.size) { i ->
+            val p = contour[i]
+            val ix = p.x.roundToInt()
+            val iy = p.y.roundToInt()
+            if (ix <= 0 || ix >= mw - 1 || iy <= 0 || iy >= mh - 1) {
+                p
+            } else {
+                val c = probs[iy * mw + ix]
+                val l = probs[iy * mw + (ix - 1)]
+                val r = probs[iy * mw + (ix + 1)]
+                val u = probs[(iy - 1) * mw + ix]
+                val d = probs[(iy + 1) * mw + ix]
+                if (!c.isFinite() || !l.isFinite() || !r.isFinite() || !u.isFinite() || !d.isFinite()) {
+                    p
+                } else {
+                    val gx = (r - l) * 0.5
+                    val gy = (d - u) * 0.5
+                    val g2 = gx * gx + gy * gy
+                    if (g2 > 1e-4) {
+                        val step = ((targetProb - c) / g2).coerceIn(-0.75, 0.75)
+                        Vec2(
+                            (p.x + step * gx).coerceIn(0.0, (mw - 1).toDouble()),
+                            (p.y + step * gy).coerceIn(0.0, (mh - 1).toDouble())
+                        )
+                    } else {
+                        p
+                    }
+                }
+            }
+        }
+    }
 
     // --- Pure Kotlin Geometry Helpers (JVM Unit-Testable) ------------------------------------
 

@@ -21,6 +21,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,6 +69,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -96,6 +98,7 @@ import com.docscanai.v2.ui.session.ScanSessionViewModel
 import java.io.File
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -197,6 +200,21 @@ private fun CameraContent(
     var lastThumbPath by remember { mutableStateOf<String?>(null) }
     var torchOn by remember { mutableStateOf(false) }
     var importBusy by remember { mutableStateOf(false) }
+    var focusPoint by remember { mutableStateOf<Offset?>(null) }
+
+    LaunchedEffect(focusPoint) {
+        if (focusPoint != null) {
+            delay(900L)
+            focusPoint = null
+        }
+    }
+    LaunchedEffect(captureState, importBusy) {
+        val shouldPause = captureState == CaptureState.CAPTURING ||
+            captureState == CaptureState.PROCESSING ||
+            importBusy
+        analyzer.paused = shouldPause
+        if (shouldPause) analyzer.resetTracking()
+    }
 
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(MAX_IMPORT_ITEMS)
@@ -290,15 +308,37 @@ private fun CameraContent(
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+        AndroidView(
+            factory = { previewView },
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectTapGestures { offset ->
+                        focusPoint = offset
+                        controller.focusAt(offset.x, offset.y)
+                    }
+                }
+        )
 
+        val showOverlay = (captureState == CaptureState.DETECTING || captureState == CaptureState.LOCKED) && !importBusy
         CaptureOverlay(
-            quad = frame.quad,
+            quad = if (showOverlay) frame.quad else null,
             frameAspectRatio = frame.frameAspectRatio,
             previewAspect = PreviewFrameMapping.PREVIEW_ASPECT,
             active = captureState == CaptureState.LOCKED,
             modifier = Modifier.fillMaxSize()
         )
+
+        focusPoint?.let { pt ->
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.85f),
+                    radius = 36.dp.toPx(),
+                    center = pt,
+                    style = Stroke(width = 2.dp.toPx())
+                )
+            }
+        }
 
         TopControls(
             pageCount = document.pageCount,
@@ -355,7 +395,9 @@ private fun CameraContent(
                     torchOn = !torchOn
                     controller.setTorchEnabled(torchOn)
                 },
-                shutterEnabled = captureState == CaptureState.DETECTING || captureState == CaptureState.LOCKED,
+                shutterEnabled = captureState == CaptureState.DETECTING ||
+                    captureState == CaptureState.LOCKED ||
+                    captureState == CaptureState.THUMBNAIL_1S,
                 onShutter = { stateMachine.requestManualCapture() },
                 pages = document.pages,
                 onOpenReview = onOpenReview,
@@ -389,14 +431,20 @@ private fun CameraContent(
             }
         }
 
-        if ((isProcessing && captureState == CaptureState.PROCESSING) || importBusy) {
+        val statusText = when {
+            importBusy -> "Importing…"
+            captureState == CaptureState.CAPTURING -> "Capturing…"
+            isProcessing && captureState == CaptureState.PROCESSING -> "Processing…"
+            else -> null
+        }
+        if (statusText != null) {
             Surface(
                 color = Color.Black.copy(alpha = 0.55f),
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier.align(Alignment.Center)
             ) {
                 Text(
-                    text = if (importBusy) "Importing…" else "Processing…",
+                    text = statusText,
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     style = MaterialTheme.typography.labelLarge

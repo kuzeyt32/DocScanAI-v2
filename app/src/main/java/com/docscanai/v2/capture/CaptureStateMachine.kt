@@ -28,10 +28,10 @@ enum class CaptureIndicator { NONE, DOCUMENT_DETECTED, HOLD_STEADY }
  */
 class CaptureStateMachine(
     private val scope: CoroutineScope,
-    private val stableFramesRequired: Int = AutoCaptureStability.DEFAULT_REQUIRED_FRAMES,
+    private val stableFramesRequired: Int = DEFAULT_STABLE_FRAMES,
     private val autoCaptureCooldownMs: Long = DEFAULT_POST_CAPTURE_COOLDOWN_MS,
     private val thumbnailDurationMs: Long = DEFAULT_THUMBNAIL_MS,
-    minQuadIou: Double = AutoCaptureStability.DEFAULT_MIN_IOU,
+    minQuadIou: Double = DEFAULT_MIN_QUAD_IOU,
     private val minHoldMs: Long = DEFAULT_MIN_HOLD_MS
 ) {
 
@@ -143,7 +143,12 @@ class CaptureStateMachine(
     @Synchronized
     fun requestManualCapture() {
         val current = _state.value
-        if (current == CaptureState.DETECTING || current == CaptureState.LOCKED) {
+        if (current == CaptureState.DETECTING ||
+            current == CaptureState.LOCKED ||
+            current == CaptureState.THUMBNAIL_1S
+        ) {
+            thumbnailJob?.cancel()
+            thumbnailJob = null
             Diag.log("AutoCapture", "manual shutter -> capture")
             triggerCapture("manual")
         }
@@ -237,9 +242,11 @@ class CaptureStateMachine(
 
     private companion object {
         const val DUP_IOU = 0.95
-        const val DUP_MAD = 0.02
-        const val MOTION_MAD = 0.035
-        const val DEFAULT_MIN_HOLD_MS = 350L
+        const val DUP_MAD = 0.012
+        const val MOTION_MAD = 0.032
+        const val DEFAULT_STABLE_FRAMES = 4
+        const val DEFAULT_MIN_QUAD_IOU = 0.88
+        const val DEFAULT_MIN_HOLD_MS = 600L
         const val DEFAULT_THUMBNAIL_MS = 1200L
         const val DEFAULT_POST_CAPTURE_COOLDOWN_MS = 2500L
     }

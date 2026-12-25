@@ -20,11 +20,14 @@ import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 
 /**
- * Deterministic classical [Enhancer] ported cleanly from DocScan AI v1 (no dead M3 shadow path):
- *  - `ORIGINAL`: unmodified copy.
- *  - `ENHANCED`: Gaussian flat-field illumination divide -> clamped gray-world WB `[0.85, 1.18]`
- *    -> `0.5/99.5%` auto-levels -> LAB CLAHE (clip 2.0, 8x8) -> optional contrast/gamma -> unsharp.
- *  - `BW`: flat-field + WB + auto-levels -> Sauvola local binarization -> 0.4 px anti-alias.
+ * Clean deterministic document [Enhancer] focused on crisp `ENHANCED` and legible `B&W`:
+ * - `ORIGINAL` / `UNCUT`: unmodified `ARGB_8888` copy.
+ * - `ENHANCED`: per-channel morphological illumination + color-temperature normalization
+ *   (removes uneven shadows AND warm tungsten / cool shadow casts without `[0.85, 1.18]` clamp
+ *   limits, while a `p90` floor protects embedded photos/dark blocks) -> luminance-only LAB
+ *   `p02..p92` crisp-white LUT -> optional contrast/gamma -> gentle L*-only unsharp mask.
+ * - `BW`: normalized illumination -> Sauvola local binarization (no 3x3 median blur so Turkish
+ *   diacritics stay intact) -> subtle 0.35 px anti-alias.
  */
 class ClassicalEnhancer : Enhancer {
 
@@ -48,14 +51,8 @@ class ClassicalEnhancer : Enhancer {
             var img = initial
             try {
                 if (settings.shadowRemove) {
-                    val removed = classicalIllumination(img)
-                    if (removed != null && removed !== img) {
-                        img.release()
-                        img = removed
-                    }
+                    normalizeIllumination(img)
                 }
-                grayWorld(img)
-                autoLevels(img)
 
                 if (settings.mode == EnhancementMode.BW) {
                     val bw = binarize(img)
@@ -64,15 +61,7 @@ class ClassicalEnhancer : Enhancer {
                         img = bw
                     }
                 } else {
-                    applyClahe(img)
-                    if (settings.contrast != 1f) {
-                        img.convertTo(
-                            img, -1, settings.contrast.toDouble(),
-                            128.0 * (1.0 - settings.contrast.toDouble())
-                        )
-                    }
-                    if (settings.gamma != 1f) applyGamma(img, settings.gamma)
-                    unsharpMask(img)
+                    polishEnhanced(img, settings)
                 }
 
                 val outRgba = Mat()
@@ -84,7 +73,8 @@ class ClassicalEnhancer : Enhancer {
                     outRgba.release()
                 }
                 Diag.stageExit(
-                    "Enhance", System.currentTimeMillis() - start,
+                    "Enhance",
+                    System.currentTimeMillis() - start,
                     "mode=${settings.mode.id} ${Diag.describe(out)}"
                 )
                 return out
@@ -103,148 +93,139 @@ class ClassicalEnhancer : Enhancer {
 
     override fun release() = Unit
 
-    private fun classicalIllumination(bgr: Mat): Mat? {
-        val gray = Mat()
-        val small = Mat()
-        val bgSmall = Mat()
-        val bg = Mat()
+    /**
+     * Per-channel morphological closing + Gaussian background estimation at <=512 px, with a
+     * `p90 * 0.38` floor so dark headers and embedded photos are not washed out into gray mud.
+     * Dividing each BGR channel by its own illumination estimate removes both cast shadows and
+     * spatially varying color temperature in one pass.
+     */
+    private fun normalizeIllumination(bgr: Mat) {
+        val w = bgr.cols()
+        val h = bgr.rows()
+        if (w < 16 || h < 16) return
+
+        val smallBgr = Mat()
+        val smallChannels = ArrayList<Mat>()
+        val fullChannels = ArrayList<Mat>()
+        val closedS = Mat()
+        val bgS = Mat()
+        val bgFull = Mat()
         val bgF = Mat()
         val chF = Mat()
-        val channels = ArrayList<Mat>()
-        val out = Mat()
-        return try {
-            val w = bgr.cols()
-            val h = bgr.rows()
-            Imgproc.cvtColor(bgr, gray, Imgproc.COLOR_BGR2GRAY)
-            val scale = 512.0 / max(w, h).coerceAtLeast(1)
-            val sw = max(16, (w * scale).toInt())
-            val sh = max(16, (h * scale).toInt())
-            Imgproc.resize(gray, small, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-            gray.release()
-            val k = oddKernel(max(15, min(sw, sh) / 6))
-            Imgproc.GaussianBlur(small, bgSmall, Size(k.toDouble(), k.toDouble()), 0.0)
-            small.release()
-            Imgproc.resize(bgSmall, bg, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
-            bgSmall.release()
-            // Keep illumination field single-channel CV_32FC1 to cut peak native heap by ~2/3.
-            bg.convertTo(bgF, CvType.CV_32FC1)
-            bg.release()
-            Core.add(bgF, Scalar(8.0), bgF)
-            Core.split(bgr, channels)
-            for (ch in channels) {
+        val scale = ILLUM_WORK_EDGE / max(w, h).toDouble()
+        val sw = max(16, (w * scale).roundToInt())
+        val sh = max(16, (h * scale).roundToInt())
+        val kClose = oddKernel((min(sw, sh) / 20).coerceIn(13, 31))
+        val kBlur = oddKernel((min(sw, sh) / 14).coerceIn(11, 25))
+        val kernel = Imgproc.getStructuringElement(
+            Imgproc.MORPH_ELLIPSE,
+            Size(kClose.toDouble(), kClose.toDouble())
+        )
+        try {
+            Imgproc.resize(bgr, smallBgr, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            Core.split(smallBgr, smallChannels)
+            smallBgr.release()
+            Core.split(bgr, fullChannels)
+            if (smallChannels.size != 3 || fullChannels.size != 3) return
+
+            for (c in 0 until 3) {
+                val chS = smallChannels[c]
+                Imgproc.morphologyEx(chS, closedS, Imgproc.MORPH_CLOSE, kernel)
+                Imgproc.GaussianBlur(closedS, bgS, Size(kBlur.toDouble(), kBlur.toDouble()), 0.0)
+                val p90 = percentileOfGray(bgS, 0.90)
+                val floor = max(35.0, p90 * 0.38)
+                Core.max(bgS, Scalar(floor), bgS)
+
+                Imgproc.resize(bgS, bgFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+                bgFull.convertTo(bgF, CvType.CV_32FC1)
+                Core.add(bgF, Scalar(4.0), bgF)
+
+                val ch = fullChannels[c]
                 ch.convertTo(chF, CvType.CV_32FC1)
-                Core.divide(chF, bgF, chF, 255.0)
+                Core.divide(chF, bgF, chF, ILLUM_TARGET_WHITE)
                 chF.convertTo(ch, CvType.CV_8UC1)
             }
-            Core.merge(channels, out)
-            out
+            Core.merge(fullChannels, bgr)
         } catch (t: Throwable) {
-            Log.w(TAG, "illumination removal failed", t)
-            out.release()
-            null
+            Log.w(TAG, "illumination normalization failed", t)
         } finally {
-            channels.forEach { runCatching { it.release() } }
-            gray.release(); small.release(); bgSmall.release(); bg.release()
-            bgF.release(); chF.release()
+            smallChannels.forEach { runCatching { it.release() } }
+            fullChannels.forEach { runCatching { it.release() } }
+            kernel.release()
+            smallBgr.release()
+            closedS.release()
+            bgS.release()
+            bgFull.release()
+            bgF.release()
+            chF.release()
         }
     }
 
-    private fun grayWorld(bgr: Mat) {
-        val m = Core.mean(bgr)
-        val b = m.`val`[0]
-        val g = m.`val`[1]
-        val r = m.`val`[2]
-        if (b <= 1e-3 || g <= 1e-3 || r <= 1e-3) return
-        val target = (b + g + r) / 3.0
-        val gains = doubleArrayOf(
-            (target / b).coerceIn(0.85, 1.18),
-            (target / g).coerceIn(0.85, 1.18),
-            (target / r).coerceIn(0.85, 1.18)
-        )
-        val mv = ArrayList<Mat>()
-        Core.split(bgr, mv)
-        try {
-            for (i in mv.indices) mv[i].convertTo(mv[i], -1, gains[i], 0.0)
-            Core.merge(mv, bgr)
-        } finally {
-            mv.forEach { runCatching { it.release() } }
-        }
-    }
-
-    private fun autoLevels(bgr: Mat) {
-        val total = bgr.rows() * bgr.cols()
-        if (total <= 0) return
-        val mv = ArrayList<Mat>()
-        Core.split(bgr, mv)
-        try {
-            for (ch in mv) {
-                val hist = Mat()
-                val channels = MatOfInt(0)
-                val histSize = MatOfInt(256)
-                val ranges = MatOfFloat(0f, 256f)
-                val mask = Mat()
-                try {
-                    Imgproc.calcHist(listOf(ch), channels, mask, hist, histSize, ranges)
-                    val (lo, hi) = percentileBounds(hist, total)
-                    if (hi > lo) {
-                        val alpha = 255.0 / (hi - lo).toDouble()
-                        ch.convertTo(ch, -1, alpha, -lo * alpha)
-                    }
-                } finally {
-                    hist.release(); channels.release(); histSize.release(); ranges.release(); mask.release()
-                }
-            }
-            Core.merge(mv, bgr)
-        } finally {
-            mv.forEach { runCatching { it.release() } }
-        }
-    }
-
-    private fun applyClahe(bgr: Mat) {
+    /**
+     * Luminance-only (`L*`) crisp-white paper snap, optional contrast/gamma, and gentle unsharp
+     * sharpening — preserving original ink/highlighter chroma without CLAHE background mottling.
+     */
+    private fun polishEnhanced(bgr: Mat, settings: PageEnhanceSettings) {
         val lab = Mat()
-        val mv = ArrayList<Mat>()
-        try {
-            Imgproc.cvtColor(bgr, lab, Imgproc.COLOR_BGR2Lab)
-            Core.split(lab, mv)
-            if (mv.isNotEmpty()) {
-                val clahe = Imgproc.createCLAHE(CLAHE_CLIP, Size(8.0, 8.0))
-                clahe.apply(mv[0], mv[0])
-            }
-            Core.merge(mv, lab)
-            Imgproc.cvtColor(lab, bgr, Imgproc.COLOR_Lab2BGR)
-        } finally {
-            mv.forEach { runCatching { it.release() } }
-            lab.release()
-        }
-    }
-
-    private fun applyGamma(bgr: Mat, gamma: Float) {
-        val inv = 1.0 / gamma.toDouble().coerceAtLeast(1e-3)
-        val data = ByteArray(256) { i ->
-            (255.0 * (i / 255.0).pow(inv)).roundToInt().coerceIn(0, 255).toByte()
-        }
+        val channels = ArrayList<Mat>()
         val lut = Mat(1, 256, CvType.CV_8UC1)
-        try {
-            lut.put(0, 0, data)
-            Core.LUT(bgr, lut, bgr)
-        } finally {
-            lut.release()
-        }
-    }
-
-    private fun unsharpMask(bgr: Mat) {
         val blur = Mat()
         try {
-            Imgproc.GaussianBlur(bgr, blur, Size(0.0, 0.0), 1.2)
-            Core.addWeighted(bgr, 1.0 + SHARPEN_AMOUNT, blur, -SHARPEN_AMOUNT, 0.0, bgr)
+            Imgproc.cvtColor(bgr, lab, Imgproc.COLOR_BGR2Lab)
+            Core.split(lab, channels)
+            if (channels.isEmpty()) return
+            val lCh = channels[0]
+
+            val p02 = percentileOfGray(lCh, 0.02)
+            val p92 = percentileOfGray(lCh, 0.92)
+            val lo = p02.coerceAtMost(45.0)
+            val hi = (p92 - 4.0).coerceIn(210.0, 244.0)
+            if (hi > lo + 20.0) {
+                val span = hi - lo
+                val data = ByteArray(256) { i ->
+                    val mapped = when {
+                        i <= lo -> 0.0
+                        i >= hi -> 255.0
+                        else -> 255.0 * ((i - lo) / span).pow(ENHANCED_GAMMA_CURVE)
+                    }
+                    mapped.roundToInt().coerceIn(0, 255).toByte()
+                }
+                lut.put(0, 0, data)
+                Core.LUT(lCh, lut, lCh)
+            }
+
+            if (settings.contrast != 1f) {
+                val c = settings.contrast.toDouble()
+                lCh.convertTo(lCh, -1, c, 128.0 * (1.0 - c))
+            }
+            if (settings.gamma != 1f) {
+                val inv = 1.0 / settings.gamma.toDouble().coerceAtLeast(1e-3)
+                val gammaData = ByteArray(256) { i ->
+                    (255.0 * (i / 255.0).pow(inv)).roundToInt().coerceIn(0, 255).toByte()
+                }
+                lut.put(0, 0, gammaData)
+                Core.LUT(lCh, lut, lCh)
+            }
+
+            // Gentle luminance-only unsharp mask keeps text crisp without boosting chroma noise.
+            Imgproc.GaussianBlur(lCh, blur, Size(0.0, 0.0), SHARPEN_SIGMA)
+            Core.addWeighted(lCh, 1.0 + SHARPEN_AMOUNT, blur, -SHARPEN_AMOUNT, 0.0, lCh)
+
+            Core.merge(channels, lab)
+            Imgproc.cvtColor(lab, bgr, Imgproc.COLOR_Lab2BGR)
+        } catch (t: Throwable) {
+            Log.w(TAG, "enhanced polish failed", t)
         } finally {
+            channels.forEach { runCatching { it.release() } }
+            lab.release()
+            lut.release()
             blur.release()
         }
     }
 
+    /** Sauvola local binarization without pre-median blur so fine strokes and diacritics survive. */
     private fun binarize(bgr: Mat): Mat? {
         val gray = Mat()
-        val soft = Mat()
         val f = Mat()
         val mean = Mat()
         val sq = Mat()
@@ -255,9 +236,9 @@ class ClassicalEnhancer : Enhancer {
         val thresh = Mat()
         val bin = Mat()
         val out = Mat()
+        val soft = Mat()
         return try {
             Imgproc.cvtColor(bgr, gray, Imgproc.COLOR_BGR2GRAY)
-            Imgproc.medianBlur(gray, gray, 3)
             val k = oddKernel((min(gray.cols(), gray.rows()) / 40).coerceIn(15, 101))
             gray.convertTo(f, CvType.CV_32F)
             Imgproc.boxFilter(f, mean, CvType.CV_32F, Size(k.toDouble(), k.toDouble()))
@@ -268,8 +249,7 @@ class ClassicalEnhancer : Enhancer {
             Imgproc.threshold(variance, variance, 0.0, 0.0, Imgproc.THRESH_TOZERO)
             Core.sqrt(variance, std)
 
-            Core.multiply(std, Scalar(1.0 / SAUVOLA_R), std)
-            Core.multiply(std, Scalar(SAUVOLA_K), std)
+            Core.multiply(std, Scalar(SAUVOLA_K / SAUVOLA_R), std)
             Core.add(std, Scalar(1.0 - SAUVOLA_K), std)
             Core.multiply(mean, std, thresh)
             Core.compare(f, thresh, bin, Core.CMP_GT)
@@ -283,9 +263,44 @@ class ClassicalEnhancer : Enhancer {
             out.release()
             null
         } finally {
-            gray.release(); f.release(); mean.release(); sq.release()
-            sqMean.release(); mean2.release(); variance.release(); std.release()
-            thresh.release(); bin.release()
+            gray.release()
+            f.release()
+            mean.release()
+            sq.release()
+            sqMean.release()
+            mean2.release()
+            variance.release()
+            std.release()
+            thresh.release()
+            bin.release()
+        }
+    }
+
+    private fun percentileOfGray(gray: Mat, fraction: Double): Double {
+        val total = gray.rows() * gray.cols()
+        if (total <= 0) return 0.0
+        val hist = Mat()
+        val channels = MatOfInt(0)
+        val histSize = MatOfInt(256)
+        val ranges = MatOfFloat(0f, 256f)
+        val mask = Mat()
+        return try {
+            Imgproc.calcHist(listOf(gray), channels, mask, hist, histSize, ranges)
+            val bins = FloatArray(256)
+            hist.get(0, 0, bins)
+            val target = total * fraction.coerceIn(0.0, 1.0)
+            var cumulative = 0.0
+            for (i in 0..255) {
+                cumulative += bins[i].toDouble()
+                if (cumulative >= target) return i.toDouble()
+            }
+            255.0
+        } finally {
+            hist.release()
+            channels.release()
+            histSize.release()
+            ranges.release()
+            mask.release()
         }
     }
 
@@ -294,37 +309,15 @@ class ClassicalEnhancer : Enhancer {
         return if (v % 2 == 0) v + 1 else v
     }
 
-    private fun percentileBounds(hist: Mat, total: Int): Pair<Int, Int> {
-        val bins = FloatArray(256)
-        hist.get(0, 0, bins)
-        val lowTarget = total * LOW_PERCENTILE
-        val highTarget = total * HIGH_PERCENTILE
-        var cumulative = 0.0
-        var lo = 0
-        var hi = 255
-        var loSet = false
-        for (i in 0..255) {
-            cumulative += bins[i].toDouble()
-            if (!loSet && cumulative >= lowTarget) {
-                lo = i
-                loSet = true
-            }
-            if (cumulative >= highTarget) {
-                hi = i
-                break
-            }
-        }
-        return if (hi <= lo) 0 to 255 else lo to hi
-    }
-
     companion object {
         private const val TAG = "ClassicalEnhancer"
-        private const val CLAHE_CLIP = 2.0
-        private const val SHARPEN_AMOUNT = 0.5
-        private const val SAUVOLA_K = 0.2
+        private const val ILLUM_WORK_EDGE = 512.0
+        private const val ILLUM_TARGET_WHITE = 248.0
+        private const val ENHANCED_GAMMA_CURVE = 1.08
+        private const val SHARPEN_SIGMA = 1.0
+        private const val SHARPEN_AMOUNT = 0.35
+        private const val SAUVOLA_K = 0.16
         private const val SAUVOLA_R = 128.0
-        private const val LOW_PERCENTILE = 0.005
-        private const val HIGH_PERCENTILE = 0.995
-        private const val BW_SOFTEN_SIGMA = 0.4
+        private const val BW_SOFTEN_SIGMA = 0.35
     }
 }

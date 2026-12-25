@@ -57,15 +57,19 @@ internal object RgbTensorPrep {
                 Diag.warn(TAG, "unexpected input Mat channels=${rgba.channels()} empty=${rgba.empty()}")
                 return null
             }
-            // Direct 256x256 INTER_LINEAR resize FIRST (no letterboxing), then drop full-res rgba
-            // before converting the tiny 256x256 Mat to RGB (avoids ~36 MB alloc on stills).
+            // Use anti-aliased INTER_AREA when downscaling high-res stills to 256x256 (no letterboxing).
+            val interp = if (rgba.cols() > INPUT_SIZE || rgba.rows() > INPUT_SIZE) {
+                Imgproc.INTER_AREA
+            } else {
+                Imgproc.INTER_LINEAR
+            }
             Imgproc.resize(
                 rgba,
                 resizedRgba,
                 Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()),
                 0.0,
                 0.0,
-                Imgproc.INTER_LINEAR
+                interp
             )
             rgba.release()
             // Mandatory RGBA -> RGB conversion (silent OpenCV bug guard from v1).

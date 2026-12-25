@@ -7,6 +7,7 @@ import android.util.Size
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -24,6 +25,7 @@ import com.docscanai.v2.core.util.BitmapUtils
 import com.docscanai.v2.core.util.Diag
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * CameraX wrapper with **3-stream 4:3 parity**:
@@ -132,6 +134,21 @@ class CameraController(
     fun setTorchEnabled(enabled: Boolean) {
         runCatching { camera?.cameraControl?.enableTorch(enabled) }
             .onFailure { Log.w(TAG, "Torch toggle failed", it) }
+    }
+
+    /** Triggers AF + AE metering at `(x, y)` in [previewView] pixel coordinates. */
+    fun focusAt(x: Float, y: Float) {
+        runCatching {
+            val ctrl = camera?.cameraControl ?: return@runCatching
+            val point = previewView.meteringPointFactory.createPoint(x, y)
+            val action = FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            )
+                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                .build()
+            ctrl.startFocusAndMetering(action)
+        }.onFailure { Log.w(TAG, "focusAt failed", it) }
     }
 
     fun capture(onResult: (Bitmap?) -> Unit) {

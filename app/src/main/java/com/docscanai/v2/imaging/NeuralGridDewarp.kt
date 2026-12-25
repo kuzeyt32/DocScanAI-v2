@@ -8,17 +8,17 @@ import kotlin.math.max
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
-import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 
 /**
- * Optional neural dewarp stage running the 45×31 `UVDoc_grid` model (`[1,2,Gh,Gw]`).
- *
- * Composes the predicted sampling grid with the 4-corner homography (`H⁻¹`) and performs a single
- * `Imgproc.remap` straight from the original full-resolution still so text stays crisp.
- *
- * The banned image→image UVDoc fallback (638 MB native heap, 0.754× sharpness) was removed.
+ * Clean single-remap `UVDoc 45x31` grid dewarp stage:
+ * - Handles landscape pages / two-page spreads by rotating 90° CW into UVDoc's native portrait
+ *   input orientation and rotating the predicted grid 90° CCW back afterwards.
+ * - Filters the predicted grid in normalized page coordinates via [WarpPolicy.refineGrid] so
+ *   flat pages and linear tilt from slightly crooked crops return `null` (crisp homography only).
+ * - Composes the refined normalized grid with `H^-1` and performs ONE `INTER_CUBIC` `remap`
+ *   straight from the original full-resolution still.
  */
 class NeuralGridDewarp(
     private val gridModelProvider: (() -> OnnxModel?)? = null
@@ -34,7 +34,7 @@ class NeuralGridDewarp(
         }
     }
 
-    /** Delegates model lookup to [gridModelProvider] so runtime AI toggles and downloads apply immediately. */
+    /** Delegates lookup to [gridModelProvider] so runtime AI toggles and downloads take effect. */
     private fun resolveGrid(): OnnxModel? {
         if (closed) return null
         return runCatching { gridModelProvider?.invoke() }
@@ -43,14 +43,11 @@ class NeuralGridDewarp(
     }
 
     /**
-     * Runs the 45×31 grid model on the perspective-corrected page rendered at the model's fixed
-     * input size, composes the grid with [sourceToPage] (`H⁻¹`), applies [WarpPolicy.applyAdaptive],
-     * and performs one `Imgproc.remap` directly from [original].
-     *
-     * @param original full-resolution original still (`CV_8UC4`).
-     * @param sourceToPage 3×3 homography original→page pixels (`getPerspectiveTransform(src,rect)`).
-     * @param pageW/pageH delivered page size at the original image scale.
-     * @return flattened page (`CV_8UC4`), or `null` for any failure so caller keeps homography.
+     * @param original full-resolution still (`CV_8UC4`).
+     * @param sourceToPage 3x3 homography mapping original -> rectified page pixels.
+     * @param pageW delivered page width at original scale.
+     * @param pageH delivered page height at original scale.
+     * @return flattened page (`CV_8UC4`), or `null` when flat or on any fallback condition.
      */
     fun dewarpGrid(
         original: Mat,
@@ -59,7 +56,7 @@ class NeuralGridDewarp(
         pageH: Int
     ): Mat? {
         if (original.empty() || sourceToPage.empty()) return null
-        if (pageW < 2 || pageH < 2) return null
+        if (pageW < 3 || pageH < 3) return null
         val m = resolveGrid() ?: return null
         val start = System.currentTimeMillis()
         Diag.stageEnter(
@@ -105,24 +102,42 @@ class NeuralGridDewarp(
         }
         val gh = outShape[2].toInt()
         val gw = outShape[3].toInt()
-        if (gh < 2 || gw < 2) return null
+        if (gh < 3 || gw < 3) return null
+
+        val pagePixels = pageW.toLong() * pageH.toLong()
+        if (pagePixels <= 0L || pagePixels > MAX_PAGE_PIXELS) {
+            Diag.warn("Dewarp", "page ${pageW}x$pageH exceeds map budget; fallback")
+            return null
+        }
+        val outLong = max(pageW, pageH)
+        val srcLong = max(original.cols(), original.rows())
+        if (outLong > srcLong) {
+            Diag.warn("Dewarp", "output $outLong > source $srcLong; refusing invented pixels")
+            return null
+        }
+
+        // Rotate landscape pages / spreads 90 deg CW so UVDoc sees its native portrait geometry.
+        val isLandscape = pageW > pageH * LANDSCAPE_RATIO_THRESHOLD
+        val renderW = if (isLandscape) inH else inW
+        val renderH = if (isLandscape) inW else inH
 
         val scaleM = Mat(3, 3, CvType.CV_64F)
         val emptyMat = Mat()
         val modelM = Mat()
-        val pageSmall = Mat()
-        val smallX = Mat()
-        val smallY = Mat()
-        val normX = Mat()
-        val normY = Mat()
+        val rendered = Mat()
+        val modelInput = Mat()
+        val smallU = Mat()
+        val smallV = Mat()
+        val upU = Mat()
+        val upV = Mat()
         val hInv = Mat()
+        val mapXMat = Mat()
+        val mapYMat = Mat()
         val dst = Mat()
         var ok = false
         return try {
-            // 1) Render the perspective-corrected page at the model's fixed input size directly
-            //    from the original still: M' = S · H, S = diag(inW/pageW, inH/pageH, 1).
-            val sx = inW.toDouble() / pageW.toDouble()
-            val sy = inH.toDouble() / pageH.toDouble()
+            val sx = renderW.toDouble() / pageW.toDouble()
+            val sy = renderH.toDouble() / pageH.toDouble()
             scaleM.put(
                 0, 0,
                 *doubleArrayOf(
@@ -133,19 +148,26 @@ class NeuralGridDewarp(
             )
             Core.gemm(scaleM, sourceToPage, 1.0, emptyMat, 0.0, modelM)
             Imgproc.warpPerspective(
-                original, pageSmall, modelM,
-                Size(inW.toDouble(), inH.toDouble()),
+                original, rendered, modelM,
+                Size(renderW.toDouble(), renderH.toDouble()),
                 Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE
             )
-            if (!pageSmall.isContinuous) {
-                Diag.warn("Dewarp", "grid page render not continuous; fallback")
+
+            val inputMat = if (isLandscape) {
+                Core.rotate(rendered, modelInput, Core.ROTATE_90_CLOCKWISE)
+                modelInput
+            } else {
+                rendered
+            }
+            if (!inputMat.isContinuous || inputMat.cols() != inW || inputMat.rows() != inH) {
+                Diag.warn("Dewarp", "grid input mat invalid; fallback")
                 return null
             }
 
-            // 2) RGB [0,1] NCHW, exact 3·H·W elements.
+            // RGB [0, 1] NCHW tensor.
             val plane = inW * inH
             val bytes = ByteArray(plane * 4)
-            pageSmall.get(0, 0, bytes)
+            inputMat.get(0, 0, bytes)
             val buffer = FloatBuffer.allocate(3 * plane)
             for (i in 0 until plane) {
                 val b = i * 4
@@ -167,47 +189,70 @@ class NeuralGridDewarp(
                 return null
             }
 
-            // 3) Split NCHW [1,2,Gh,Gw]: channel 0 = x, channel 1 = y, both in [-1,1].
+            // Convert [-1, 1] -> [0, 1] normalized coordinates.
             val count = gh * gw
-            val gx = FloatArray(count)
-            val gy = FloatArray(count)
-            var minX = Float.MAX_VALUE
-            var maxX = -Float.MAX_VALUE
-            var minY = Float.MAX_VALUE
-            var maxY = -Float.MAX_VALUE
+            val uPort = FloatArray(count)
+            val vPort = FloatArray(count)
+            var minU = Float.MAX_VALUE
+            var maxU = -Float.MAX_VALUE
+            var minV = Float.MAX_VALUE
+            var maxV = -Float.MAX_VALUE
             for (k in 0 until count) {
                 val x = out[k]
                 val y = out[count + k]
-                if (!x.isFinite() || !y.isFinite()) {
-                    Diag.warn("Dewarp", "grid contains non-finite values; fallback")
+                if (!x.isFinite() || !y.isFinite() || abs(x) > 4f || abs(y) > 4f) {
+                    Diag.warn("Dewarp", "grid out of range/non-finite (x=$x y=$y); fallback")
                     return null
                 }
-                if (abs(x) > 4f || abs(y) > 4f) {
-                    Diag.warn("Dewarp", "grid out of range (x=$x y=$y); fallback")
-                    return null
-                }
-                gx[k] = x
-                gy[k] = y
-                if (x < minX) minX = x
-                if (x > maxX) maxX = x
-                if (y < minY) minY = y
-                if (y > maxY) maxY = y
+                val u = (x + 1f) * 0.5f
+                val v = (y + 1f) * 0.5f
+                uPort[k] = u
+                vPort[k] = v
+                if (u < minU) minU = u
+                if (u > maxU) maxU = u
+                if (v < minV) minV = v
+                if (v > maxV) maxV = v
             }
-            val spanX = maxX - minX
-            val spanY = maxY - minY
-            if (spanX < MIN_GRID_SPAN || spanY < MIN_GRID_SPAN) {
-                Diag.warn("Dewarp", "degenerate grid spanX=$spanX spanY=$spanY; fallback")
+            if ((maxU - minU) < MIN_GRID_SPAN || (maxV - minV) < MIN_GRID_SPAN) {
+                Diag.warn("Dewarp", "degenerate grid span; fallback")
                 return null
             }
 
-            smallX.create(gh, gw, CvType.CV_32FC1)
-            smallY.create(gh, gw, CvType.CV_32FC1)
-            smallX.put(0, 0, gx)
-            smallY.put(0, 0, gy)
+            // Rotate predicted grid 90 deg CCW back to landscape if input was rotated CW.
+            val gridCols: Int
+            val gridRows: Int
+            val uGrid: FloatArray
+            val vGrid: FloatArray
+            if (isLandscape) {
+                gridRows = gw
+                gridCols = gh
+                uGrid = FloatArray(count)
+                vGrid = FloatArray(count)
+                for (r in 0 until gridRows) {
+                    for (c in 0 until gridCols) {
+                        val srcIdx = c * gw + (gw - 1 - r)
+                        val dstIdx = r * gridCols + c
+                        uGrid[dstIdx] = vPort[srcIdx]
+                        vGrid[dstIdx] = 1f - uPort[srcIdx]
+                    }
+                }
+            } else {
+                gridRows = gh
+                gridCols = gw
+                uGrid = uPort
+                vGrid = vPort
+            }
 
-            val pagePixels = pageW.toLong() * pageH.toLong()
-            if (pagePixels <= 0L || pagePixels > MAX_PAGE_PIXELS) {
-                Diag.warn("Dewarp", "page ${pageW}x$pageH exceeds map budget; fallback")
+            val refined = WarpPolicy.refineGrid(uGrid, vGrid, gridCols, gridRows)
+            val st = refined.stats
+            Diag.log(
+                "Warp",
+                "grid land=$isLandscape mean=${fmt4(st.mean)} p90=${fmt4(st.p90)} " +
+                    "max=${fmt4(st.max)} curv=${fmt4(st.curvature)} oob=${fmt2(st.oobFraction)} " +
+                    "strength=${fmt2(refined.strength)} clamped=${refined.clampedNodes}"
+            )
+            if (refined.strength <= 0.0) {
+                Diag.log("Warp", "flat or linear tilt -> pure homography")
                 return null
             }
 
@@ -223,75 +268,55 @@ class NeuralGridDewarp(
                 return null
             }
 
-            // 4) Upsample 45×31 → delivered page size, then [-1,1] → [0,1] → page pixels.
-            val curvature = WarpPolicy.curvature(gx, gy, gw, gh, hInvArr, pageW, pageH)
-            val mapX = FloatArray(pagePixels.toInt())
-            val mapY = FloatArray(pagePixels.toInt())
-            Imgproc.resize(smallX, normX, Size(pageW.toDouble(), pageH.toDouble()), 0.0, 0.0, GRID_EDGE_INTERP)
-            Imgproc.resize(smallY, normY, Size(pageW.toDouble(), pageH.toDouble()), 0.0, 0.0, GRID_EDGE_INTERP)
-            Core.add(normX, Scalar(1.0), normX)
-            Core.multiply(normX, Scalar(0.5), normX)
-            Core.add(normY, Scalar(1.0), normY)
-            Core.multiply(normY, Scalar(0.5), normY)
-            normX.get(0, 0, mapX)
-            normY.get(0, 0, mapY)
+            // Upsample refined normalized [0, 1] grid to page size and compose with H^-1.
+            smallU.create(gridRows, gridCols, CvType.CV_32FC1)
+            smallV.create(gridRows, gridCols, CvType.CV_32FC1)
+            smallU.put(0, 0, refined.u)
+            smallV.put(0, 0, refined.v)
+            Imgproc.resize(smallU, upU, Size(pageW.toDouble(), pageH.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
+            Imgproc.resize(smallV, upV, Size(pageW.toDouble(), pageH.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
 
+            val nPix = pagePixels.toInt()
+            val uArr = FloatArray(nPix)
+            val vArr = FloatArray(nPix)
+            upU.get(0, 0, uArr)
+            upV.get(0, 0, vArr)
+
+            val origX = FloatArray(nPix)
+            val origY = FloatArray(nPix)
             val xMax = (pageW - 1).toDouble()
             val yMax = (pageH - 1).toDouble()
-            for (i in mapX.indices) {
-                val px = mapX[i].toDouble() * xMax
-                val py = mapY[i].toDouble() * yMax
-                if (!px.isFinite() || !py.isFinite()) {
-                    Diag.warn("Dewarp", "grid sample coordinate non-finite; fallback")
+            for (i in 0 until nPix) {
+                val px = uArr[i].toDouble().coerceIn(0.0, 1.0) * xMax
+                val py = vArr[i].toDouble().coerceIn(0.0, 1.0) * yMax
+                val w = hInvArr[6] * px + hInvArr[7] * py + hInvArr[8]
+                if (!w.isFinite() || abs(w) < 1e-9) {
+                    Diag.warn("Dewarp", "singular H^-1 sample; fallback")
                     return null
                 }
-                mapX[i] = px.toFloat()
-                mapY[i] = py.toFloat()
+                val ox = (hInvArr[0] * px + hInvArr[1] * py + hInvArr[2]) / w
+                val oy = (hInvArr[3] * px + hInvArr[4] * py + hInvArr[5]) / w
+                if (!ox.isFinite() || !oy.isFinite()) {
+                    Diag.warn("Dewarp", "non-finite composed sample; fallback")
+                    return null
+                }
+                origX[i] = ox.toFloat()
+                origY[i] = oy.toFloat()
             }
 
-            val applied = WarpPolicy.applyAdaptive(mapX, mapY, pageW, pageH, hInvArr, curvature)
-            val st = applied.stats
-            Diag.log(
-                "Warp",
-                "residual rms=${fmt4(st.rms)} mean=${fmt4(st.mean)} " +
-                    "max=${fmt4(st.max)} p95=${fmt4(st.p95)} curv=${fmt4(st.curvature)} " +
-                    "strength=${fmt2(applied.strength)}" +
-                    if (applied.strength <= 0.0) " (flat)" else ""
-            )
-            if (applied.clampedVectors > 0) {
-                Diag.log(
-                    "Warp",
-                    "clamp vectors=${applied.clampedVectors} limit=${fmt4(WarpPolicy.RESIDUAL_MAX_CLAMP)}"
-                )
-            }
-
-            // 5) Output geometry sanity: never invent pixels and reject folded sampling maps.
-            val outLong = max(pageW, pageH)
-            val srcLong = max(original.cols(), original.rows())
-            val minJac = WarpPolicy.minJacobian(mapX, mapY, pageW, pageH)
-            Diag.log(
-                "Warp",
-                "out=${pageW}x${pageH} upsampled=${outLong > srcLong} minJacobian=${fmt4(minJac)}"
-            )
-            if (outLong > srcLong) {
-                Diag.warn("Dewarp", "output $outLong > source $srcLong; refusing invented pixels")
-                return null
-            }
+            val minJac = WarpPolicy.minJacobian(origX, origY, pageW, pageH)
+            Diag.log("Warp", "uv=grid out=${pageW}x$pageH minJacobian=${fmt4(minJac)}")
             if (!minJac.isFinite() || minJac <= 0.0) {
                 Diag.warn("Dewarp", "composed map folds (minJacobian=$minJac); fallback")
                 return null
             }
 
-            normX.put(0, 0, mapX)
-            normY.put(0, 0, mapY)
+            mapXMat.create(pageH, pageW, CvType.CV_32FC1)
+            mapYMat.create(pageH, pageW, CvType.CV_32FC1)
+            mapXMat.put(0, 0, origX)
+            mapYMat.put(0, 0, origY)
 
-            // 6) Single remap straight from the original still.
-            Diag.log(
-                "Dewarp",
-                "uv=grid model=m2_dewarp_grid out=[1,2,$gh,$gw] " +
-                    "map=${pageW}x${pageH} from=${original.cols()}x${original.rows()}"
-            )
-            Imgproc.remap(original, dst, normX, normY, GRID_REMAP_INTERP, Core.BORDER_REPLICATE)
+            Imgproc.remap(original, dst, mapXMat, mapYMat, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
             ok = true
             dst
         } catch (t: Throwable) {
@@ -301,12 +326,15 @@ class NeuralGridDewarp(
             scaleM.release()
             emptyMat.release()
             modelM.release()
-            pageSmall.release()
-            smallX.release()
-            smallY.release()
-            normX.release()
-            normY.release()
+            rendered.release()
+            modelInput.release()
+            smallU.release()
+            smallV.release()
+            upU.release()
+            upV.release()
             hInv.release()
+            mapXMat.release()
+            mapYMat.release()
             if (!ok) dst.release()
         }
     }
@@ -323,8 +351,7 @@ class NeuralGridDewarp(
     companion object {
         private const val TAG = "NeuralDewarp"
         private const val MAX_PAGE_PIXELS = 2601L * 2601L
-        private const val MIN_GRID_SPAN = 0.20f
-        private val GRID_EDGE_INTERP = Imgproc.INTER_CUBIC
-        private val GRID_REMAP_INTERP = Imgproc.INTER_CUBIC
+        private const val MIN_GRID_SPAN = 0.10f
+        private const val LANDSCAPE_RATIO_THRESHOLD = 1.15
     }
 }

@@ -64,9 +64,12 @@ class FrameAnalyzer(
     private val workingLongEdge: Int = 512
 ) : ImageAnalysis.Analyzer {
 
-    private val kalman = QuadKalmanFilter()
+    private val kalman = QuadKalmanFilter(lostFrameTolerance = 4)
     private val stateLock = Any()
     private val busy = AtomicBoolean(false)
+
+    @Volatile
+    var paused: Boolean = false
 
     private var lastSignature: ByteArray? = null
     private var lastMotionLogAtMs = 0L
@@ -79,7 +82,7 @@ class FrameAnalyzer(
     val snapshot: StateFlow<FrameSnapshot> = _snapshot.asStateFlow()
 
     override fun analyze(image: ImageProxy) {
-        if (!busy.compareAndSet(false, true)) {
+        if (paused || !busy.compareAndSet(false, true)) {
             image.close()
             return
         }
@@ -128,10 +131,12 @@ class FrameAnalyzer(
                                 )
                             )
                         }
-                        val filtered = updateTrackingIfCurrent(gen, null, timestampMs, 0f) ?: return@launch
+                        synchronized(stateLock) {
+                            if (trackingGeneration == gen) kalman.reset()
+                        }
                         if (isCurrentGeneration(gen)) {
                             publish(
-                                quad = filtered.quad,
+                                quad = null,
                                 gatePass = false,
                                 gateScore = 0.0,
                                 autoCaptureEligible = false,
@@ -144,7 +149,7 @@ class FrameAnalyzer(
                     }
 
                     val detection = try {
-                        pageDetector.detectWithResult(working)
+                        pageDetector.detectWithResult(working, fastLive = true)
                     } catch (_: Throwable) {
                         null
                     }
@@ -232,7 +237,7 @@ class FrameAnalyzer(
                             quad = filtered.quad,
                             gatePass = accepted != null,
                             gateScore = gateScore,
-                            autoCaptureEligible = autoEligible && accepted != null,
+                            autoCaptureEligible = autoEligible && accepted != null && imuMotionMonitor.isStill,
                             signature = signature,
                             timestampMs = timestampMs,
                             aspectRatio = aspectRatio
@@ -337,8 +342,8 @@ class FrameAnalyzer(
     }
 
     private companion object {
-        const val SIG_EDGE = 16
-        const val MOTION_SKIP_MAD = 0.055
+        const val SIG_EDGE = 24
+        const val MOTION_SKIP_MAD = 0.045
         const val MOTION_LOG_INTERVAL_MS = 1000L
         const val DOC_GATE_CACHE_MS = 300L
         const val DOC_GATE_REUSE_MAD = 0.035

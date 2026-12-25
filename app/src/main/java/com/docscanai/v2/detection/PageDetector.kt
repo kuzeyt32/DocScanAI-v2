@@ -35,7 +35,7 @@ interface PageDetector {
     suspend fun detect(bitmap: Bitmap): Quad? = detectWithResult(bitmap)?.quad
 
     /** Returns full detection metadata for [bitmap], or `null` if none found. */
-    suspend fun detectWithResult(bitmap: Bitmap): DetectionResult?
+    suspend fun detectWithResult(bitmap: Bitmap, fastLive: Boolean = false): DetectionResult?
 
     /** Clears transient detector state (called on user reset). */
     fun reset() {}

@@ -6,10 +6,11 @@ import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
 import com.docscanai.v2.ml.OnnxModel
 import kotlin.math.abs
-import kotlin.math.acos
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.Mat
@@ -19,19 +20,17 @@ import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 
 /**
- * Perspective + UVDoc 45x31 single-remap dewarp processor (clean port of proven v1 path).
- *
- * Stage order:
- *  1. Compute homography from `[TL, TR, BR, BL]` to physical-edge-sized page rectangle.
- *  2. If page is not already flat/rectangular and `UVDoc_grid` is available, run single-sample
- *     `Imgproc.remap` combining `H^-1` and the adaptive clamped UVDoc 45x31 grid.
- *  3. Otherwise apply classical curvature fallback (no-op when uncertain) on perspective warp.
- *
- * Image-to-image UVDoc fallback is deliberately omitted (v1 graveyard: 638 MB heap, 0.754x blur).
+ * Clean DocScan AI v2 geometric rectification & dewarp processor:
+ *  1. Computes perspective aspect ratio using Zhang-He focal-length recovery (with safe camera
+ *     prior and bounds) so oblique desk shots are never vertically squashed.
+ *  2. Always attempts single-remap `UVDoc 45x31` when available; [WarpPolicy.refineGrid] returns
+ *     `strength = 0` cleanly for flat or purely tilted pages (zero false bends on crooked crops),
+ *     while overhead curved books are no longer skipped by a crude outer-quad gate.
+ *  3. Falls back to crisp single-pass `INTER_CUBIC` `warpPerspective` (destructive
+ *     `ClassicalCurvatureCorrector` removed).
  */
 class PerspectiveDewarpProcessor(
     dewarpGridModelProvider: (() -> OnnxModel?)? = null,
-    private val curvature: ClassicalCurvatureCorrector = ClassicalCurvatureCorrector(),
     private val maxLongEdge: Int = MAX_LONG_EDGE
 ) : DewarpProcessor {
 
@@ -50,7 +49,6 @@ class PerspectiveDewarpProcessor(
 
         val rgba = Mat()
         var geometry: PerspectiveGeometry? = null
-        var perspective: Mat? = null
         var stage: Mat? = null
         try {
             Utils.bitmapToMat(source, rgba)
@@ -62,44 +60,20 @@ class PerspectiveDewarpProcessor(
                 return source
             }
 
-            val rectScore = try {
-                alreadyRectifiedScore(corners, rgba.cols(), rgba.rows())
-            } catch (t: Throwable) {
-                Diag.logThrowable("Warp", t)
-                0.0
-            }
-            val alreadyRectified = rectScore >= RECTIFIED_SKIP_THRESHOLD
-            Diag.log("Warp", "rectified-score=${fmt4(rectScore)} skipGrid=$alreadyRectified")
-
-            val gridOut = if (!alreadyRectified) {
-                neural.dewarpGrid(rgba, geometry.transform, geometry.outW, geometry.outH)
-            } else {
-                null
-            }
-
+            val gridOut = neural.dewarpGrid(rgba, geometry.transform, geometry.outW, geometry.outH)
             if (gridOut != null) {
                 stage = gridOut
-                Diag.log("Warp", "stage2 UVDoc 45x31 single-remap applied")
+                Diag.log("Warp", "UVDoc 45x31 single-remap applied")
             } else {
-                perspective = warpWithGeometry(rgba, geometry)
-                if (perspective == null) {
+                stage = warpWithGeometry(rgba, geometry)
+                if (stage == null) {
                     Diag.warn("Warp", "perspectiveWarp returned null; keeping un-warped page")
                     Diag.stageExit("Warp", System.currentTimeMillis() - start, "fallback=source")
                     return source
                 }
-                val curved = curvature.correct(perspective)
-                if (curved != null && curved !== perspective) {
-                    perspective.release()
-                    perspective = null
-                    stage = curved
-                    Diag.log("Warp", "stage3 classical curvature applied")
-                } else {
-                    stage = perspective
-                    Diag.log("Warp", "perspective homography only")
-                }
+                Diag.log("Warp", "perspective homography only")
             }
 
-            // Release full-res source Mat (~48 MB at 12 MP) before allocating output Bitmap.
             rgba.release()
             val out = Bitmap.createBitmap(stage.cols(), stage.rows(), Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(stage, out)
@@ -109,8 +83,7 @@ class PerspectiveDewarpProcessor(
             Diag.logThrowable("Warp", t)
             return source
         } finally {
-            if (stage !== perspective) stage?.release()
-            perspective?.release()
+            stage?.release()
             geometry?.transform?.release()
             rgba.release()
         }
@@ -147,27 +120,13 @@ class PerspectiveDewarpProcessor(
         }
         if (area < MIN_AREA_FRACTION * srcW.toDouble() * srcH.toDouble()) return null
 
-        val topLen = dist(tl, tr)
-        val bottomLen = dist(bl, br)
-        val leftLen = dist(tl, bl)
-        val rightLen = dist(tr, br)
-
-        var outW = ((topLen + bottomLen) / 2.0).roundToInt().coerceAtLeast(MIN_EDGE)
-        var outH = ((leftLen + rightLen) / 2.0).roundToInt().coerceAtLeast(MIN_EDGE)
-
-        val srcPageLong = max(max(topLen, bottomLen), max(leftLen, rightLen))
-        var longEdge = max(outW, outH).toDouble()
-        if (longEdge > maxLongEdge) {
-            val s = maxLongEdge.toDouble() / longEdge
-            outW = (outW * s).roundToInt().coerceAtLeast(MIN_EDGE)
-            outH = (outH * s).roundToInt().coerceAtLeast(MIN_EDGE)
-            longEdge = max(outW, outH).toDouble()
-        }
-        if (longEdge > srcPageLong) {
-            val s = srcPageLong / longEdge
-            outW = (outW * s).roundToInt().coerceAtLeast(MIN_EDGE)
-            outH = (outH * s).roundToInt().coerceAtLeast(MIN_EDGE)
-        }
+        val clampedQuad = Quad(
+            topLeft = Point(tl.x.toFloat(), tl.y.toFloat()),
+            topRight = Point(tr.x.toFloat(), tr.y.toFloat()),
+            bottomRight = Point(br.x.toFloat(), br.y.toFloat()),
+            bottomLeft = Point(bl.x.toFloat(), bl.y.toFloat())
+        )
+        val (outW, outH) = estimateRectDimensions(clampedQuad, srcW, srcH, maxLongEdge)
 
         val srcM = MatOfPoint2f(tl, tr, br, bl)
         val dstM = MatOfPoint2f(
@@ -203,60 +162,100 @@ class PerspectiveDewarpProcessor(
         }
     }
 
-    private fun alreadyRectifiedScore(quad: Quad, w: Int, h: Int): Double {
-        if (w <= 0 || h <= 0) return 0.0
-        val p = quad.points
-        if (p.size != 4 || p.any { !it.x.isFinite() || !it.y.isFinite() }) return 0.0
-
-        fun d(a: Point, b: Point): Double = hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble())
-        val top = d(p[0], p[1])
-        val right = d(p[1], p[2])
-        val bottom = d(p[2], p[3])
-        val left = d(p[3], p[0])
-        val meanV = ((top + bottom) / 2.0).coerceAtLeast(1e-6)
-        val meanH = ((left + right) / 2.0).coerceAtLeast(1e-6)
-        val ratioDev = max(abs(top - bottom) / meanV, abs(left - right) / meanH)
-
-        fun angleDeg(a: Point, b: Point, c: Point): Double {
-            val v1x = (a.x - b.x).toDouble()
-            val v1y = (a.y - b.y).toDouble()
-            val v2x = (c.x - b.x).toDouble()
-            val v2y = (c.y - b.y).toDouble()
-            val cos = ((v1x * v2x + v1y * v2y) /
-                (hypot(v1x, v1y).coerceAtLeast(1e-6) * hypot(v2x, v2y).coerceAtLeast(1e-6)))
-                .coerceIn(-1.0, 1.0)
-            return Math.toDegrees(acos(cos))
-        }
-        val angles = doubleArrayOf(
-            angleDeg(p[3], p[0], p[1]),
-            angleDeg(p[0], p[1], p[2]),
-            angleDeg(p[1], p[2], p[3]),
-            angleDeg(p[2], p[3], p[0])
-        )
-        val maxAngleDev = angles.maxOf { abs(it - 90.0) }
-
-        var area2 = 0.0
-        for (i in p.indices) {
-            val a = p[i]
-            val b = p[(i + 1) % p.size]
-            area2 += a.x.toDouble() * b.y.toDouble() - b.x.toDouble() * a.y.toDouble()
-        }
-        val areaFrac = (abs(area2) / 2.0) / (w.toDouble() * h.toDouble())
-        val angleScore = 1.0 - (maxAngleDev / ANGLE_DEV_FULL_DEG).coerceIn(0.0, 1.0)
-        val ratioScore = 1.0 - (ratioDev / RATIO_DEV_FULL).coerceIn(0.0, 1.0)
-        return (0.45 * angleScore + 0.40 * ratioScore + 0.15 * areaFrac.coerceIn(0.0, 1.0)).coerceIn(0.0, 1.0)
-    }
-
-    private fun dist(a: CvPoint, b: CvPoint): Double = hypot(a.x - b.x, a.y - b.y)
-
-    private fun fmt4(v: Double): String = String.format(java.util.Locale.US, "%.4f", v)
-
     companion object {
         private const val MAX_LONG_EDGE = 2600
         private const val MIN_EDGE = 64
         private const val MIN_AREA_FRACTION = 0.02
-        private const val RECTIFIED_SKIP_THRESHOLD = 0.90
-        private const val ANGLE_DEV_FULL_DEG = 12.0
-        private const val RATIO_DEV_FULL = 0.20
+
+        private data class Vec3(val x: Double, val y: Double, val z: Double)
+
+        private fun cross(a: Vec3, b: Vec3): Vec3 = Vec3(
+            a.y * b.z - a.z * b.y,
+            a.z * b.x - a.x * b.z,
+            a.x * b.y - a.y * b.x
+        )
+
+        private fun dot(a: Vec3, b: Vec3): Double = a.x * b.x + a.y * b.y + a.z * b.z
+
+        private fun dist(a: Point, b: Point): Double =
+            hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble())
+
+        /**
+         * Recovers the true width:height ratio of a photographed rectangle using Zhang & He (2000)
+         * focal-length estimation, falling back safely to a typical phone-camera prior (`0.82 * maxDim`)
+         * or naive max-edge ratio when the quad is nearly fronto-parallel.
+         */
+        internal fun estimateRectDimensions(
+            quad: Quad,
+            srcW: Int,
+            srcH: Int,
+            maxLongEdge: Int = MAX_LONG_EDGE
+        ): Pair<Int, Int> {
+            val topLen = dist(quad.topLeft, quad.topRight)
+            val bottomLen = dist(quad.bottomLeft, quad.bottomRight)
+            val leftLen = dist(quad.topLeft, quad.bottomLeft)
+            val rightLen = dist(quad.topRight, quad.bottomRight)
+            val maxW = max(topLen, bottomLen).coerceAtLeast(1.0)
+            val maxH = max(leftLen, rightLen).coerceAtLeast(1.0)
+            val naiveRatio = (maxW / maxH).coerceIn(0.25, 4.0)
+
+            val cx = srcW / 2.0
+            val cy = srcH / 2.0
+            val m1 = Vec3(quad.topLeft.x - cx, quad.topLeft.y - cy, 1.0)
+            val m2 = Vec3(quad.topRight.x - cx, quad.topRight.y - cy, 1.0)
+            val m3 = Vec3(quad.bottomLeft.x - cx, quad.bottomLeft.y - cy, 1.0)
+            val m4 = Vec3(quad.bottomRight.x - cx, quad.bottomRight.y - cy, 1.0)
+
+            var whRatio = naiveRatio
+            val c14 = cross(m1, m4)
+            val d2 = dot(cross(m2, m4), m3)
+            val d3 = dot(cross(m3, m4), m2)
+            if (abs(d2) > 1e-6 && abs(d3) > 1e-6) {
+                val k2 = dot(c14, m3) / d2
+                val k3 = dot(c14, m2) / d3
+                if (k2.isFinite() && k3.isFinite() && k2 in 0.25..4.0 && k3 in 0.25..4.0) {
+                    val n2x = k2 * m2.x - m1.x
+                    val n2y = k2 * m2.y - m1.y
+                    val n3x = k3 * m3.x - m1.x
+                    val n3y = k3 * m3.y - m1.y
+                    val dk2 = k2 - 1.0
+                    val dk3 = k3 - 1.0
+                    val maxDim = max(srcW, srcH).toDouble().coerceAtLeast(1.0)
+                    val fMin2 = (0.45 * maxDim) * (0.45 * maxDim)
+                    val fMax2 = (2.5 * maxDim) * (2.5 * maxDim)
+                    val priorF2 = (0.82 * maxDim) * (0.82 * maxDim)
+
+                    val f2 = if (abs(dk2) > 0.025 && abs(dk3) > 0.025) {
+                        val est = -(n2x * n3x + n2y * n3y) / (dk2 * dk3)
+                        if (est.isFinite() && est in fMin2..fMax2) est else priorF2
+                    } else {
+                        priorF2
+                    }
+
+                    val num = n2x * n2x + n2y * n2y + dk2 * dk2 * f2
+                    val den = n3x * n3x + n3y * n3y + dk3 * dk3 * f2
+                    if (num > 1e-6 && den > 1e-6) {
+                        val recovered = sqrt(num / den)
+                        if (recovered.isFinite()) {
+                            whRatio = recovered
+                                .coerceIn(0.45 * naiveRatio, 2.2 * naiveRatio)
+                                .coerceIn(0.35, 2.85)
+                        }
+                    }
+                }
+            }
+
+            val longEdge = min(maxLongEdge.toDouble(), max(maxW, maxH)).coerceAtLeast(MIN_EDGE.toDouble())
+            val outW: Int
+            val outH: Int
+            if (whRatio >= 1.0) {
+                outW = longEdge.roundToInt().coerceAtLeast(MIN_EDGE)
+                outH = (longEdge / whRatio).roundToInt().coerceAtLeast(MIN_EDGE)
+            } else {
+                outH = longEdge.roundToInt().coerceAtLeast(MIN_EDGE)
+                outW = (longEdge * whRatio).roundToInt().coerceAtLeast(MIN_EDGE)
+            }
+            return outW to outH
+        }
     }
 }

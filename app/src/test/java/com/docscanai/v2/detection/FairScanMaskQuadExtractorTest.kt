@@ -152,4 +152,22 @@ class FairScanMaskQuadExtractorTest {
         }
         return pts.toTypedArray()
     }
+
+    @Test
+    fun refineContourSubpixel_movesContourTowardTargetIsoContour() {
+        val mw = 16
+        val mh = 16
+        val probs = FloatArray(mw * mh)
+        // Smooth horizontal ramp crossing 0.70 at x = 8.4
+        for (y in 0 until mh) {
+            for (x in 0 until mw) {
+                probs[y * mw + x] = ((x - 7.0) / 2.0).toFloat().coerceIn(0f, 1f)
+            }
+        }
+        val integerPt = arrayOf(Vec2(8.0, 8.0))
+        val refined = FairScanMaskQuadExtractor.refineContourSubpixel(integerPt, probs, mw, mh, targetProb = 0.70)
+        val beforeErr = kotlin.math.abs(integerPt[0].x - 8.4)
+        val afterErr = kotlin.math.abs(refined[0].x - 8.4)
+        assertTrue("Expected refined error ($afterErr) < integer error ($beforeErr)", afterErr < beforeErr)
+    }
 }

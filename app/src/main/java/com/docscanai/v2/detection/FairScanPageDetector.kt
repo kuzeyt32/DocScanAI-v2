@@ -30,7 +30,7 @@ class FairScanPageDetector(
     private val modelProvider: () -> OnnxModel?
 ) : PageDetector {
 
-    override suspend fun detectWithResult(bitmap: Bitmap): DetectionResult? {
+    override suspend fun detectWithResult(bitmap: Bitmap, fastLive: Boolean): DetectionResult? {
         if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) {
             return null
         }
@@ -44,7 +44,7 @@ class FairScanPageDetector(
         }
 
         if (model != null) {
-            return detectWithFairScan(model, bitmap, startMs)
+            return detectWithFairScan(model, bitmap, startMs, fastLive)
         }
 
         // Classical fallback strictly for AI-OFF / missing-asset mode.
@@ -68,7 +68,12 @@ class FairScanPageDetector(
 
     override fun release() = Unit
 
-    private fun detectWithFairScan(model: OnnxModel, bitmap: Bitmap, startMs: Long): DetectionResult? {
+    private fun detectWithFairScan(
+        model: OnnxModel,
+        bitmap: Bitmap,
+        startMs: Long,
+        fastLive: Boolean
+    ): DetectionResult? {
         return try {
             val buffer = RgbTensorPrep.prepare256(
                 bitmap = bitmap,
@@ -108,7 +113,8 @@ class FairScanPageDetector(
                 mw = INPUT_SIZE,
                 mh = INPUT_SIZE,
                 origW = bitmap.width,
-                origH = bitmap.height
+                origH = bitmap.height,
+                fastLive = fastLive
             ) ?: return null
 
             val elapsed = System.currentTimeMillis() - startMs
