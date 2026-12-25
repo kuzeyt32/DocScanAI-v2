@@ -32,6 +32,7 @@ FAIRSCAN_ONNX = REPO_ROOT / "app" / "src" / "main" / "assets" / "models" / "fair
 FIELD_MANIFEST = REPO_ROOT / "data_private" / "field_regressions" / "manifest.json"
 FIELD_DIR = REPO_ROOT / "data_private" / "field_regressions"
 BOOKSPREAD_MANIFEST = Path(r"C:\Users\Kuzey\Desktop\DocScanAI\tooling\out\h32\gt_final.json")
+OWNER_CORPUS_DIR = Path(r"C:\Users\Kuzey\Desktop\DocScanAI\corpus_owner")
 OUT_DIR = REPO_ROOT / "eval_out" / "stage2_compare"
 
 IMAGENET_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
@@ -155,6 +156,12 @@ def eval_field_regressions(
     }
 
 
+def _to_pixel_quad(quad: list[list[float]], w: int, h: int, quad_space: str) -> list[list[float]]:
+    if quad_space == "frac":
+        return [[float(p[0]) * w, float(p[1]) * h] for p in quad]
+    return [[float(p[0]), float(p[1])] for p in quad]
+
+
 def eval_bookspread16(
     base_pack: tuple[ort.InferenceSession, str, str, int],
     cand_pack: tuple[ort.InferenceSession, str, str, int],
@@ -168,34 +175,156 @@ def eval_bookspread16(
 
     rows = []
     for item in items:
-        img_path = Path(item.get("path") or item.get("image") or "")
-        quad = item.get("gt_quad") or item.get("quad") or item.get("union_quad")
+        if item.get("excluded"):
+            continue
+        img_path = Path(item.get("local_path") or item.get("path") or item.get("image") or "")
+        quad = item.get("gt_target_quad") or item.get("gt_quad") or item.get("quad") or item.get("union_quad")
         if not img_path.is_file() or not quad or len(quad) != 4:
             continue
         bgr = cv2.imread(str(img_path))
         if bgr is None:
             continue
-        gt = polygon_to_mask(quad, bgr.shape[0], bgr.shape[1])
+        h, w = bgr.shape[:2]
+        qspace = str(item.get("quad_space") or "px")
+        gt_target = polygon_to_mask(_to_pixel_quad(quad, w, h, qspace), h, w)
+        facing = item.get("facing_quad_visible")
+        gt_union = (
+            np.logical_or(gt_target, polygon_to_mask(_to_pixel_quad(facing, w, h, qspace), h, w))
+            if facing and len(facing) == 4
+            else None
+        )
+
         bp, _ = predict_probs(*base_pack, bgr)
         cp, _ = predict_probs(*cand_pack, bgr)
-        biou = mask_iou(bp, gt)
-        ciou = mask_iou(cp, gt)
-        rows.append({"stem": img_path.stem, "base_iou": round(biou, 4), "cand_iou": round(ciou, 4), "delta": round(ciou - biou, 4)})
+        b_target = mask_iou(bp, gt_target)
+        c_target = mask_iou(cp, gt_target)
+        b_best = max(b_target, mask_iou(bp, gt_union)) if gt_union is not None else b_target
+        c_best = max(c_target, mask_iou(cp, gt_union)) if gt_union is not None else c_target
+        rows.append({
+            "stem": img_path.stem,
+            "base_target_iou": round(b_target, 4),
+            "cand_target_iou": round(c_target, 4),
+            "base_best_iou": round(b_best, 4),
+            "cand_best_iou": round(c_best, 4),
+            "delta_target": round(c_target - b_target, 4),
+            "delta_best": round(c_best - b_best, 4),
+        })
 
     if not rows:
         return {"skipped": True, "reason": "no readable bookspread16 images"}
-    med_b = float(np.median([r["base_iou"] for r in rows]))
-    med_c = float(np.median([r["cand_iou"] for r in rows]))
-    improved = sum(1 for r in rows if r["delta"] > 0.02)
-    regressed = sum(1 for r in rows if r["delta"] < -0.02)
-    print(f"[bookspread16] n={len(rows)} medIoU base={med_b:.4f} -> cand={med_c:.4f} (improved={improved} regressed={regressed})")
-    return {"n": len(rows), "base_med_iou": round(med_b, 4), "cand_med_iou": round(med_c, 4), "improved": improved, "regressed": regressed, "rows": rows}
+    med_bt = float(np.median([r["base_target_iou"] for r in rows]))
+    med_ct = float(np.median([r["cand_target_iou"] for r in rows]))
+    med_bb = float(np.median([r["base_best_iou"] for r in rows]))
+    med_cb = float(np.median([r["cand_best_iou"] for r in rows]))
+    improved = sum(1 for r in rows if r["delta_best"] > 0.02)
+    regressed = sum(1 for r in rows if r["delta_best"] < -0.02)
+    print(
+        f"[bookspread16] n={len(rows)} targetMedIoU base={med_bt:.4f}->cand={med_ct:.4f} | "
+        f"bestMedIoU base={med_bb:.4f}->cand={med_cb:.4f} (improved={improved} regressed={regressed})"
+    )
+    return {
+        "n": len(rows),
+        "base_med_target_iou": round(med_bt, 4),
+        "cand_med_target_iou": round(med_ct, 4),
+        "base_med_best_iou": round(med_bb, 4),
+        "cand_med_best_iou": round(med_cb, 4),
+        "improved": improved,
+        "regressed": regressed,
+        "rows": rows,
+    }
+
+
+def _binary_iou(a: np.ndarray, b: np.ndarray) -> float:
+    inter = int(np.logical_and(a, b).sum())
+    union = int(np.logical_or(a, b).sum())
+    return float(inter) / float(union) if union > 0 else 1.0
+
+
+def eval_corpus_owner(
+    base_pack: tuple[ort.InferenceSession, str, str, int],
+    cand_pack: tuple[ort.InferenceSession, str, str, int],
+    limit: int = 30,
+) -> dict[str, Any]:
+    if not OWNER_CORPUS_DIR.is_dir() or limit <= 0:
+        return {"skipped": True, "reason": "corpus_owner missing or limit<=0"}
+    all_imgs = sorted(OWNER_CORPUS_DIR.glob("*.jpg"))
+    if not all_imgs:
+        return {"skipped": True, "reason": "no jpg images in corpus_owner"}
+    if len(all_imgs) > limit:
+        idxs = np.linspace(0, len(all_imgs) - 1, limit, dtype=int)
+        chosen = [all_imgs[int(i)] for i in idxs]
+    else:
+        chosen = all_imgs
+
+    diff_dir = OUT_DIR / "owner_diffs"
+    diff_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    cached_for_diff: list[tuple[float, str, np.ndarray, np.ndarray, np.ndarray]] = []
+    common_size = 256
+
+    for img_path in chosen:
+        bgr0 = cv2.imread(str(img_path))
+        if bgr0 is None:
+            continue
+        bgr180 = cv2.rotate(bgr0, cv2.ROTATE_180)
+        bp0, _ = predict_probs(*base_pack, bgr0)
+        bp180, _ = predict_probs(*base_pack, bgr180)
+        cp0, _ = predict_probs(*cand_pack, bgr0)
+        cp180, _ = predict_probs(*cand_pack, bgr180)
+
+        b_rot_iou = _binary_iou(bp0 >= 0.5, cv2.rotate((bp180 >= 0.5).astype(np.uint8), cv2.ROTATE_180) > 0)
+        c_rot_iou = _binary_iou(cp0 >= 0.5, cv2.rotate((cp180 >= 0.5).astype(np.uint8), cv2.ROTATE_180) > 0)
+
+        b_uncert = float(((bp0 >= 0.15) & (bp0 <= 0.85)).mean())
+        c_uncert = float(((cp0 >= 0.15) & (cp0 <= 0.85)).mean())
+
+        bp_c = cv2.resize(bp0, (common_size, common_size), interpolation=cv2.INTER_LINEAR)
+        cp_c = cv2.resize(cp0, (common_size, common_size), interpolation=cv2.INTER_LINEAR)
+        agree_iou = _binary_iou(bp_c >= 0.5, cp_c >= 0.5)
+
+        rows.append({
+            "name": img_path.name,
+            "base_rot180_iou": round(b_rot_iou, 4),
+            "cand_rot180_iou": round(c_rot_iou, 4),
+            "base_uncert_band": round(b_uncert, 4),
+            "cand_uncert_band": round(c_uncert, 4),
+            "agree_iou": round(agree_iou, 4),
+        })
+        cached_for_diff.append((1.0 - agree_iou, img_path.stem, bgr0, bp0, cp0))
+
+    cached_for_diff.sort(key=lambda x: -x[0])
+    for _, stem, bgr0, bp0, cp0 in cached_for_diff[:6]:
+        left = make_heatmap_overlay(bgr0, bp0)
+        right = make_heatmap_overlay(bgr0, cp0)
+        cv2.putText(left, "FairScan 256", (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+        cv2.putText(right, f"Stage2 {cand_pack[3]}", (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+        cv2.imwrite(str(diff_dir / f"{stem}_diff.jpg"), np.hstack([left, right]))
+
+    b_rot_med = float(np.median([r["base_rot180_iou"] for r in rows]))
+    c_rot_med = float(np.median([r["cand_rot180_iou"] for r in rows]))
+    b_unc_mean = float(np.mean([r["base_uncert_band"] for r in rows]))
+    c_unc_mean = float(np.mean([r["cand_uncert_band"] for r in rows]))
+    agree_med = float(np.median([r["agree_iou"] for r in rows]))
+    print(
+        f"[corpus_owner] n={len(rows)} rot180MedIoU base={b_rot_med:.4f}->cand={c_rot_med:.4f} | "
+        f"uncertBandMean base={b_unc_mean:.4f}->cand={c_unc_mean:.4f} | agreeMedIoU={agree_med:.4f}"
+    )
+    return {
+        "n": len(rows),
+        "base_rot180_med_iou": round(b_rot_med, 4),
+        "cand_rot180_med_iou": round(c_rot_med, 4),
+        "base_uncert_mean": round(b_unc_mean, 4),
+        "cand_uncert_mean": round(c_unc_mean, 4),
+        "agree_med_iou": round(agree_med, 4),
+        "rows": rows,
+    }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True, type=Path, help="Path to exported Stage-2 ONNX model")
     parser.add_argument("--baseline", default=FAIRSCAN_ONNX, type=Path, help="Path to baseline FairScan ONNX")
+    parser.add_argument("--owner-limit", default=30, type=int, help="Number of corpus_owner photos to evaluate (0 to skip)")
     args = parser.parse_args()
 
     if not args.model.is_file():
@@ -215,6 +344,7 @@ def main() -> int:
         "candidate": str(args.model),
         "field_regressions": eval_field_regressions(base_pack, cand_pack),
         "bookspread16": eval_bookspread16(base_pack, cand_pack),
+        "corpus_owner": eval_corpus_owner(base_pack, cand_pack, limit=args.owner_limit),
     }
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
