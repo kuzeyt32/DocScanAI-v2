@@ -49,9 +49,14 @@ class FairScanPageDetector(
             null
         }
         if (stage2Model != null) {
-            detectWithSegmentationModel(stage2Model, stage2InputSize, "stage2_512", bitmap, startMs, fastLive = false)
+            val resolvedSize = stage2Model.inputShape
+                ?.getOrNull(2)
+                ?.toInt()
+                ?.takeIf { it in 64..2048 }
+                ?: stage2InputSize
+            detectWithSegmentationModel(stage2Model, resolvedSize, "stage2_$resolvedSize", bitmap, startMs, fastLive = false)
                 ?.let { return it }
-            Diag.log(TAG, "stage2_512 returned null; falling back to FairScan 256")
+            Diag.log(TAG, "stage2_$resolvedSize returned null; falling back to FairScan 256")
         }
 
         val model = try {

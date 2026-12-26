@@ -6,25 +6,22 @@ import com.docscanai.v2.core.util.Diag
 import java.io.File
 
 /**
- * Creates ONNX Runtime sessions with a **deterministic plain CPU EP** provider policy.
+ * Creates ONNX Runtime sessions with CPU EP (and optional **XNNPACK** strictly for static-shape
+ * graphs like FairScan / Stage-2 / MobileCLIP2).
  *
- * NNAPI and XNNPACK are permanently banned for this project:
- *  - XNNPACK has caused uncatchable native aborts (`SIGABRT`) on dynamic graphs.
- *  - NNAPI is deprecated on Android 15 and crashed on dynamic UVDoc.
- *
- * Every session uses the implicit ORT CPU execution provider. If the ORT native library is missing
- * or cannot load, [environment] is `null` and every call returns `null`, so callers degrade to the
- * classical pipeline. The instance is intended to be shared (see `ServiceLocator`); it is cheap to
- * create additional sessions and thread-safe.
+ * NNAPI stays permanently disabled (deprecated on Android 15). Dynamic graphs (UVDoc) MUST keep
+ * `allowXnnpack = false` because XNNPACK caused native `SIGABRT` on dynamic UVDoc in v1.
  *
  * @param intraOpThreads intra-op thread count; 2–4 is the locked sweet spot for phones.
  * @param deterministicCompute request ORT's deterministic-compute mode (numerics guarantee).
  * @param interOpThreads inter-op thread count. `0` keeps the ORT default.
+ * @param allowXnnpack enable XNNPACK EP for static-shape models only (falls back cleanly to CPU EP).
  */
 class OrtSessionFactory(
     private val intraOpThreads: Int = DEFAULT_THREADS,
     private val deterministicCompute: Boolean = false,
-    private val interOpThreads: Int = 0
+    private val interOpThreads: Int = 0,
+    private val allowXnnpack: Boolean = false
 ) {
 
     /**
@@ -48,9 +45,10 @@ class OrtSessionFactory(
 
         val session = sessionFor(env, modelFile)
         if (session != null) {
-            Diag.log(TAG, "session EP=CPU file=${modelFile.name}")
+            val ep = if (allowXnnpack) "XNNPACK+CPU" else "CPU"
+            Diag.log(TAG, "session EP=$ep file=${modelFile.name}")
         } else {
-            Diag.warn(TAG, "session creation failed for ${modelFile.name} (CPU EP)")
+            Diag.warn(TAG, "session creation failed for ${modelFile.name}")
         }
         return session
     }
@@ -91,6 +89,14 @@ class OrtSessionFactory(
                 options.setDeterministicCompute(true)
             } catch (t: Throwable) {
                 Diag.warn(TAG, "setDeterministicCompute unavailable: ${t.message}")
+            }
+        }
+        if (allowXnnpack) {
+            try {
+                options.addXnnpack(mapOf("intra_op_num_threads" to intraOpThreads.coerceAtLeast(1).toString()))
+                Diag.log(TAG, "XNNPACK enabled threads=${intraOpThreads.coerceAtLeast(1)}")
+            } catch (t: Throwable) {
+                Diag.warn(TAG, "addXnnpack unavailable, using plain CPU EP: ${t.message}")
             }
         }
         return options

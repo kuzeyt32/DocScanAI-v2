@@ -79,9 +79,14 @@ object ServiceLocator {
     val scanSessionRepository: ScanSessionRepository by lazy { ScanSessionRepository(sessionStore) }
     val pdfExporter: PdfExporter by lazy { AndroidPdfExporter(requireContext()) }
 
-    /** Deterministic plain CPU EP factory. */
+    /** Deterministic plain CPU EP factory (mandatory for dynamic-shape UVDoc). */
     val deterministicCpuFactory: OrtSessionFactory by lazy {
-        OrtSessionFactory(deterministicCompute = true)
+        OrtSessionFactory(deterministicCompute = true, allowXnnpack = false)
+    }
+
+    /** Fast XNNPACK+CPU EP factory strictly for static-shape segmentation/gate models. */
+    val staticFastCpuFactory: OrtSessionFactory by lazy {
+        OrtSessionFactory(deterministicCompute = false, allowXnnpack = true)
     }
 
     val modelRegistry: ModelRegistry by lazy { ModelRegistry() }
@@ -108,7 +113,7 @@ object ServiceLocator {
             fileName = ModelRegistry.BUNDLED_FAIRSCAN_FILE_NAME
         ) ?: return null
         return try {
-            OnnxModel.load(deterministicCpuFactory, file)?.also {
+            OnnxModel.load(staticFastCpuFactory, file)?.also {
                 Diag.log(TAG, "FairScan FP32 ONNX loaded bytes=${file.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
             }
         } catch (t: Throwable) {
@@ -130,7 +135,7 @@ object ServiceLocator {
             fileName = ModelRegistry.BUNDLED_STAGE2_FILE_NAME
         ) ?: return null
         return try {
-            OnnxModel.load(deterministicCpuFactory, file)?.also {
+            OnnxModel.load(staticFastCpuFactory, file)?.also {
                 Diag.log(TAG, "Stage-2 512 W16 ONNX loaded bytes=${file.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
             }
         } catch (t: Throwable) {
@@ -170,7 +175,7 @@ object ServiceLocator {
             fileName = ModelRegistry.BUNDLED_DOC_GATE_FILE_NAME
         ) ?: return null
         return try {
-            OnnxModel.load(deterministicCpuFactory, file)?.also {
+            OnnxModel.load(staticFastCpuFactory, file)?.also {
                 Diag.log(TAG, "MobileCLIP2-S0 W16 ONNX loaded bytes=${file.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
             }
         } catch (t: Throwable) {
