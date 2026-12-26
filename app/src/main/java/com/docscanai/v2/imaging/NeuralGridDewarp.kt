@@ -1,6 +1,7 @@
 package com.docscanai.v2.imaging
 
 import com.docscanai.v2.core.util.Diag
+import com.docscanai.v2.data.PageSagitta
 import com.docscanai.v2.ml.OnnxModel
 import java.nio.FloatBuffer
 import kotlin.math.abs
@@ -8,6 +9,7 @@ import kotlin.math.max
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 
@@ -53,7 +55,8 @@ class NeuralGridDewarp(
         original: Mat,
         sourceToPage: Mat,
         pageW: Int,
-        pageH: Int
+        pageH: Int,
+        sagitta: PageSagitta = PageSagitta.ZERO
     ): Mat? {
         if (original.empty() || sourceToPage.empty()) return null
         if (pageW < 3 || pageH < 3) return null
@@ -64,7 +67,7 @@ class NeuralGridDewarp(
             "src=${original.cols()}x${original.rows()} page=${pageW}x${pageH} model=${m.file.name}"
         )
         return try {
-            val out = runGrid(m, original, sourceToPage, pageW, pageH)
+            val out = runGrid(m, original, sourceToPage, pageW, pageH, sagitta)
             Diag.stageExit(
                 "DewarpGrid",
                 System.currentTimeMillis() - start,
@@ -82,7 +85,8 @@ class NeuralGridDewarp(
         original: Mat,
         sourceToPage: Mat,
         pageW: Int,
-        pageH: Int
+        pageH: Int,
+        sagitta: PageSagitta
     ): Mat? {
         val inShape = model.inputShape
         val outShape = model.outputShape
@@ -135,14 +139,23 @@ class NeuralGridDewarp(
         val mapYMat = Mat()
         val dst = Mat()
         var ok = false
+        val mL = sagitta.left.coerceIn(0.0, 0.18) + CONTEXT_PAD
+        val mR = sagitta.right.coerceIn(0.0, 0.18) + CONTEXT_PAD
+        val mT = sagitta.top.coerceIn(0.0, 0.18) + CONTEXT_PAD
+        val mB = sagitta.bottom.coerceIn(0.0, 0.18) + CONTEXT_PAD
+        val sxScale = 1.0 + mL + mR
+        val syScale = 1.0 + mT + mB
         return try {
-            val sx = renderW.toDouble() / pageW.toDouble()
-            val sy = renderH.toDouble() / pageH.toDouble()
+            // Mask-aware padded homography preserves outward bowed book edges for UVDoc.
+            val sx = (renderW - 1).toDouble() / (sxScale * pageW.toDouble())
+            val sy = (renderH - 1).toDouble() / (syScale * pageH.toDouble())
+            val tx = mL * (renderW - 1).toDouble() / sxScale
+            val ty = mT * (renderH - 1).toDouble() / syScale
             scaleM.put(
                 0, 0,
                 *doubleArrayOf(
-                    sx, 0.0, 0.0,
-                    0.0, sy, 0.0,
+                    sx, 0.0, tx,
+                    0.0, sy, ty,
                     0.0, 0.0, 1.0
                 )
             )
@@ -150,7 +163,7 @@ class NeuralGridDewarp(
             Imgproc.warpPerspective(
                 original, rendered, modelM,
                 Size(renderW.toDouble(), renderH.toDouble()),
-                Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE
+                Imgproc.INTER_LINEAR, Core.BORDER_CONSTANT, Scalar(0.0, 0.0, 0.0, 255.0)
             )
 
             val inputMat = if (isLandscape) {
@@ -243,7 +256,11 @@ class NeuralGridDewarp(
                 vGrid = vPort
             }
 
-            val refined = WarpPolicy.refineGrid(uGrid, vGrid, gridCols, gridRows)
+            // Map padded-canvas normalized [0, 1] coords back to nominal quad coordinates.
+            val uPage = FloatArray(count) { i -> (sxScale * uGrid[i] - mL).toFloat() }
+            val vPage = FloatArray(count) { i -> (syScale * vGrid[i] - mT).toFloat() }
+
+            val refined = WarpPolicy.refineGrid(uPage, vPage, gridCols, gridRows, sagitta)
             val st = refined.stats
             Diag.log(
                 "Warp",
@@ -256,7 +273,7 @@ class NeuralGridDewarp(
                 return null
             }
 
-            val det = Core.invert(sourceToPage, hInv)
+            val det = Core.invert(modelM, hInv)
             if (!det.isFinite() || det == 0.0) {
                 Diag.warn("Dewarp", "singular homography inversion (det=$det); fallback")
                 return null
@@ -268,30 +285,32 @@ class NeuralGridDewarp(
                 return null
             }
 
-            // Upsample refined normalized [0, 1] grid to page size and compose with H^-1.
+            // Convert refined nominal coords back to padded-canvas pixels and compose ONCE with H_model^-1.
+            val rwMax = (renderW - 1).toDouble()
+            val rhMax = (renderH - 1).toDouble()
+            val xPadSmall = FloatArray(count) { i -> (((refined.u[i] + mL) / sxScale) * rwMax).toFloat() }
+            val yPadSmall = FloatArray(count) { i -> (((refined.v[i] + mT) / syScale) * rhMax).toFloat() }
             smallU.create(gridRows, gridCols, CvType.CV_32FC1)
             smallV.create(gridRows, gridCols, CvType.CV_32FC1)
-            smallU.put(0, 0, refined.u)
-            smallV.put(0, 0, refined.v)
+            smallU.put(0, 0, xPadSmall)
+            smallV.put(0, 0, yPadSmall)
             Imgproc.resize(smallU, upU, Size(pageW.toDouble(), pageH.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
             Imgproc.resize(smallV, upV, Size(pageW.toDouble(), pageH.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
 
             val nPix = pagePixels.toInt()
-            val uArr = FloatArray(nPix)
-            val vArr = FloatArray(nPix)
-            upU.get(0, 0, uArr)
-            upV.get(0, 0, vArr)
+            val pxArr = FloatArray(nPix)
+            val pyArr = FloatArray(nPix)
+            upU.get(0, 0, pxArr)
+            upV.get(0, 0, pyArr)
 
             val origX = FloatArray(nPix)
             val origY = FloatArray(nPix)
-            val xMax = (pageW - 1).toDouble()
-            val yMax = (pageH - 1).toDouble()
             for (i in 0 until nPix) {
-                val px = uArr[i].toDouble().coerceIn(0.0, 1.0) * xMax
-                val py = vArr[i].toDouble().coerceIn(0.0, 1.0) * yMax
+                val px = pxArr[i].toDouble()
+                val py = pyArr[i].toDouble()
                 val w = hInvArr[6] * px + hInvArr[7] * py + hInvArr[8]
                 if (!w.isFinite() || abs(w) < 1e-9) {
-                    Diag.warn("Dewarp", "singular H^-1 sample; fallback")
+                    Diag.warn("Dewarp", "singular H_model^-1 sample; fallback")
                     return null
                 }
                 val ox = (hInvArr[0] * px + hInvArr[1] * py + hInvArr[2]) / w
@@ -353,5 +372,6 @@ class NeuralGridDewarp(
         private const val MAX_PAGE_PIXELS = 2601L * 2601L
         private const val MIN_GRID_SPAN = 0.10f
         private const val LANDSCAPE_RATIO_THRESHOLD = 1.15
+        private const val CONTEXT_PAD = 0.05
     }
 }

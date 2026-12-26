@@ -6,6 +6,7 @@ import com.docscanai.v2.core.util.BitmapUtils
 import com.docscanai.v2.core.util.Diag
 import com.docscanai.v2.data.EnhancementMode
 import com.docscanai.v2.data.PageEnhanceSettings
+import com.docscanai.v2.data.PageSagitta
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
 import com.docscanai.v2.data.ScannedPage
@@ -89,6 +90,7 @@ class ScanPipeline(
             val detectStart = System.currentTimeMillis()
             val detectedOk: Boolean
             val effectiveQuad: Quad
+            var effectiveSagitta: PageSagitta = PageSagitta.ZERO
 
             if (manualQuadOverride != null) {
                 detectedOk = true
@@ -116,6 +118,7 @@ class ScanPipeline(
                 val passed = detectedRaw != null && (gate == null || gate.passed)
                 detectedOk = passed
                 effectiveQuad = if (passed) detectedRaw!! else BitmapUtils.fullFrameQuad(source.width, source.height)
+                if (passed) effectiveSagitta = detection?.sagitta ?: PageSagitta.ZERO
                 runCatching {
                     onTelemetry?.invoke(
                         CaptureTelemetry(
@@ -157,7 +160,7 @@ class ScanPipeline(
                 Diag.log("Warp", if (enhancement.mode == EnhancementMode.UNCUT) "skipped (uncut mode)" else "skipped (no confident detection)")
             } else {
                 try {
-                    val out = dewarpProcessor.dewarp(current, workingQuad)
+                    val out = dewarpProcessor.dewarp(current, workingQuad, effectiveSagitta)
                     if (!out.isRecycled) adopt(out)
                 } catch (t: Throwable) {
                     Diag.logThrowable("Warp", t)

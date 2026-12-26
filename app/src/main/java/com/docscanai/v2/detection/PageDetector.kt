@@ -1,6 +1,7 @@
 package com.docscanai.v2.detection
 
 import android.graphics.Bitmap
+import com.docscanai.v2.data.PageSagitta
 import com.docscanai.v2.data.Quad
 
 /** Provenance of a returned page boundary quad. */
@@ -26,7 +27,8 @@ data class DetectionResult(
     val quad: Quad,
     val maskScore: Double = 0.0,
     val outsideMean: Double = 0.0,
-    val provenance: QuadProvenance = QuadProvenance.UNKNOWN
+    val provenance: QuadProvenance = QuadProvenance.UNKNOWN,
+    val sagitta: PageSagitta = PageSagitta.ZERO
 )
 
 /** Detects a single smart document boundary ([Quad]) in an upright bitmap. */

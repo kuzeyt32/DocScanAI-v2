@@ -164,7 +164,8 @@ class FairScanPageDetector(
                 quad = extracted.quad,
                 maskScore = extracted.maskScore,
                 outsideMean = extracted.outsideMean,
-                provenance = QuadProvenance.SEGMENTATION_MODEL
+                provenance = QuadProvenance.SEGMENTATION_MODEL,
+                sagitta = extracted.sagitta
             )
         } catch (t: Throwable) {
             Diag.logThrowable(TAG, t)

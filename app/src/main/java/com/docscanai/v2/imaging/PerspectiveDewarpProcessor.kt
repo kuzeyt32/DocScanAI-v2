@@ -2,6 +2,7 @@ package com.docscanai.v2.imaging
 
 import android.graphics.Bitmap
 import com.docscanai.v2.core.util.Diag
+import com.docscanai.v2.data.PageSagitta
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
 import com.docscanai.v2.ml.OnnxModel
@@ -42,10 +43,10 @@ class PerspectiveDewarpProcessor(
         val outH: Int
     )
 
-    override suspend fun dewarp(source: Bitmap, corners: Quad): Bitmap {
+    override suspend fun dewarp(source: Bitmap, corners: Quad, sagitta: PageSagitta): Bitmap {
         if (source.isRecycled || source.width <= 0 || source.height <= 0) return source
         val start = System.currentTimeMillis()
-        Diag.stageEnter("Warp", "${Diag.describe(source)} corners=${corners.points.size}")
+        Diag.stageEnter("Warp", "${Diag.describe(source)} corners=${corners.points.size} sag=${String.format(java.util.Locale.US, "%.3f", sagitta.max)}")
 
         val rgba = Mat()
         var geometry: PerspectiveGeometry? = null
@@ -60,7 +61,7 @@ class PerspectiveDewarpProcessor(
                 return source
             }
 
-            val gridOut = neural.dewarpGrid(rgba, geometry.transform, geometry.outW, geometry.outH)
+            val gridOut = neural.dewarpGrid(rgba, geometry.transform, geometry.outW, geometry.outH, sagitta)
             if (gridOut != null) {
                 stage = gridOut
                 Diag.log("Warp", "UVDoc 45x31 single-remap applied")

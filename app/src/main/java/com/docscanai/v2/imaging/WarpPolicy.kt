@@ -1,5 +1,6 @@
 package com.docscanai.v2.imaging
 
+import com.docscanai.v2.data.PageSagitta
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -24,11 +25,16 @@ object WarpPolicy {
     const val P90_FLAT = 0.018
     const val P90_FULL = 0.070
     const val MAX_DISP = 0.075
+    const val MAX_DISP_PADDED = 0.14
     const val MAX_OOB_FRACTION = 0.25
 
     private const val OOB_MARGIN = 0.04
+    private const val OOB_MARGIN_PADDED = 0.08
+    private const val SAGITTA_BOUND_EXTRA = 0.015
     private const val CORNER_RADIUS = 0.12
+    private const val CORNER_RADIUS_PADDED = 0.08
     private const val CORNER_MIN_WEIGHT = 0.35
+    private const val CORNER_MIN_WEIGHT_PADDED = 0.15
 
     data class ResidualStats(
         val mean: Double,
@@ -55,11 +61,25 @@ object WarpPolicy {
         uGrid: FloatArray,
         vGrid: FloatArray,
         gw: Int,
-        gh: Int
+        gh: Int,
+        sagitta: PageSagitta = PageSagitta.ZERO
     ): RefinedGrid {
         val count = gw * gh
         require(gw >= 3 && gh >= 3) { "grid must be at least 3x3" }
         require(uGrid.size >= count && vGrid.size >= count) { "grid arrays must hold at least $count nodes" }
+
+        val padded = sagitta.max > 0.0
+        val uMinBound = if (padded) -sagitta.left - SAGITTA_BOUND_EXTRA else 0.0
+        val uMaxBound = if (padded) 1.0 + sagitta.right + SAGITTA_BOUND_EXTRA else 1.0
+        val vMinBound = if (padded) -sagitta.top - SAGITTA_BOUND_EXTRA else 0.0
+        val vMaxBound = if (padded) 1.0 + sagitta.bottom + SAGITTA_BOUND_EXTRA else 1.0
+        val oobLoU = if (padded) -sagitta.left - OOB_MARGIN_PADDED else -OOB_MARGIN
+        val oobHiU = if (padded) 1.0 + sagitta.right + OOB_MARGIN_PADDED else 1.0 + OOB_MARGIN
+        val oobLoV = if (padded) -sagitta.top - OOB_MARGIN_PADDED else -OOB_MARGIN
+        val oobHiV = if (padded) 1.0 + sagitta.bottom + OOB_MARGIN_PADDED else 1.0 + OOB_MARGIN
+        val maxDisp = if (padded) MAX_DISP_PADDED else MAX_DISP
+        val cornerRadius = if (padded) CORNER_RADIUS_PADDED else CORNER_RADIUS
+        val cornerMinWeight = if (padded) CORNER_MIN_WEIGHT_PADDED else CORNER_MIN_WEIGHT
 
         val du = DoubleArray(count)
         val dv = DoubleArray(count)
@@ -78,8 +98,8 @@ object WarpPolicy {
                 val u = uGrid[k].toDouble()
                 val v = vGrid[k].toDouble()
                 if (!u.isFinite() || !v.isFinite() ||
-                    u < -OOB_MARGIN || u > 1.0 + OOB_MARGIN ||
-                    v < -OOB_MARGIN || v > 1.0 + OOB_MARGIN
+                    u < oobLoU || u > oobHiU ||
+                    v < oobLoV || v > oobHiV
                 ) {
                     oobCount++
                 }
@@ -149,8 +169,8 @@ object WarpPolicy {
                 var dy = dv[k]
                 val m = hypot(dx, dy)
                 if (m > 1e-9) {
-                    val mSoft = MAX_DISP * tanh(m / MAX_DISP)
-                    if (m > MAX_DISP) clamped++
+                    val mSoft = maxDisp * tanh(m / maxDisp)
+                    if (m > maxDisp) clamped++
                     val s = mSoft / m
                     dx *= s
                     dy *= s
@@ -160,11 +180,11 @@ object WarpPolicy {
                     min(hypot(u0, v0), hypot(1.0 - u0, v0)),
                     min(hypot(u0, 1.0 - v0), hypot(1.0 - u0, 1.0 - v0))
                 )
-                val anchor = CORNER_MIN_WEIGHT +
-                    (1.0 - CORNER_MIN_WEIGHT) * (cornerDist / CORNER_RADIUS).coerceIn(0.0, 1.0)
+                val anchor = cornerMinWeight +
+                    (1.0 - cornerMinWeight) * (cornerDist / cornerRadius).coerceIn(0.0, 1.0)
 
-                val uFinal = (u0 + strength * anchor * dx).coerceIn(0.0, 1.0)
-                val vFinal = (v0 + strength * anchor * dy).coerceIn(0.0, 1.0)
+                val uFinal = (u0 + strength * anchor * dx).coerceIn(uMinBound, uMaxBound)
+                val vFinal = (v0 + strength * anchor * dy).coerceIn(vMinBound, vMaxBound)
                 uOut[k] = uFinal.toFloat()
                 vOut[k] = vFinal.toFloat()
             }

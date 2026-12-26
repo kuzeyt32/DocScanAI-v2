@@ -1,5 +1,6 @@
 package com.docscanai.v2.imaging
 
+import com.docscanai.v2.data.PageSagitta
 import kotlin.math.sin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -79,5 +80,29 @@ class WarpPolicyTest {
         val refined = WarpPolicy.refineGrid(u, v, gw, gh)
         assertEquals(0.0, refined.strength, 0.0)
         assertTrue(refined.stats.oobFraction > WarpPolicy.MAX_OOB_FRACTION)
+    }
+
+    @Test
+    fun curvedBookGridWithSagitta_recoversBowedMarginWithinMaskBounds() {
+        val (u, v) = identityGrid()
+        val sagitta = PageSagitta(top = 0.04, bottom = 0.04)
+        for (r in 0 until gh) {
+            val v0 = r.toDouble() / (gh - 1)
+            for (c in 0 until gw) {
+                val u0 = c.toDouble() / (gw - 1)
+                val k = r * gw + c
+                // Strong top/bottom outward bow typical of an open thick book.
+                val arch = 0.06 * sin(Math.PI * u0) * (if (v0 < 0.5) -1.0 else 1.0)
+                v[k] = (v0 + arch).toFloat()
+            }
+        }
+        val refined = WarpPolicy.refineGrid(u, v, gw, gh, sagitta)
+        assertTrue("Expected positive dewarp strength, got ${refined.strength}", refined.strength > 0.2)
+        val minV = refined.v.minOrNull() ?: 0f
+        val maxV = refined.v.maxOrNull() ?: 0f
+        assertTrue("Expected top sagitta recovery < 0.0, got $minV", minV < 0f)
+        assertTrue("Expected bottom sagitta recovery > 1.0, got $maxV", maxV > 1f)
+        assertTrue("Expected top clamp >= -0.055, got $minV", minV >= -0.055f)
+        assertTrue("Expected bottom clamp <= 1.055, got $maxV", maxV <= 1.055f)
     }
 }

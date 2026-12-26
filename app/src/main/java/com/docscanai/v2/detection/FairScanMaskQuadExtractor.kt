@@ -8,6 +8,7 @@
  */
 package com.docscanai.v2.detection
 
+import com.docscanai.v2.data.PageSagitta
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
 import kotlin.math.abs
@@ -47,7 +48,8 @@ object FairScanMaskQuadExtractor {
     data class ExtractedQuad(
         val quad: Quad,
         val maskScore: Double,
-        val outsideMean: Double
+        val outsideMean: Double,
+        val sagitta: PageSagitta = PageSagitta.ZERO
     )
 
     internal data class Vec2(val x: Double, val y: Double)
@@ -96,6 +98,7 @@ object FairScanMaskQuadExtractor {
             val scaleY = origH.toDouble() / mh.toDouble()
 
             var bestQuadMask: Array<Vec2>? = null
+            var bestContourMask: Array<Vec2>? = null
             var bestScore = 0.0
 
             val thresholds = if (fastLive) LIVE_THRESHOLDS else CAPTURE_THRESHOLDS
@@ -133,6 +136,7 @@ object FairScanMaskQuadExtractor {
                     if (score > bestScore) {
                         bestScore = score
                         bestQuadMask = ordered
+                        bestContourMask = contour
                     }
                 }
             }
@@ -141,10 +145,12 @@ object FairScanMaskQuadExtractor {
                 val contour = biggestContour(probU8)
                 if (contour != null && contour.size >= 3) {
                     bestQuadMask = minAreaRectClamped(contour, mw, mh)
+                    bestContourMask = contour
                 }
             }
 
             val finalMask = bestQuadMask?.let { clampNearBounds(it, mw, mh, BOUNDS_MARGIN_FRAC) } ?: return null
+            val sagitta = bestContourMask?.let { computeSagitta(it, orderQuadCw(finalMask)) } ?: PageSagitta.ZERO
 
             val origPts = orderQuadCw(Array(4) { idx ->
                 Vec2(finalMask[idx].x * scaleX, finalMask[idx].y * scaleY)
@@ -161,7 +167,7 @@ object FairScanMaskQuadExtractor {
                 bottomRight = Point(origPts[2].x.toFloat(), origPts[2].y.toFloat()),
                 bottomLeft = Point(origPts[3].x.toFloat(), origPts[3].y.toFloat())
             )
-            return ExtractedQuad(quad = quad, maskScore = insideMean, outsideMean = outsideMean)
+            return ExtractedQuad(quad = quad, maskScore = insideMean, outsideMean = outsideMean, sagitta = sagitta)
         } finally {
             probU8.release()
             probSmooth.release()
@@ -325,6 +331,44 @@ object FairScanMaskQuadExtractor {
             hull2f.release()
             hullIdx.release()
             ptsMat.release()
+        }
+    }
+
+    private fun computeSagitta(contour: Array<Vec2>, quadCw: Array<Vec2>): PageSagitta {
+        if (contour.size < 4 || quadCw.size != 4) return PageSagitta.ZERO
+        val srcM = MatOfPoint2f(*Array(4) { i -> CvPoint(quadCw[i].x, quadCw[i].y) })
+        val dstM = MatOfPoint2f(CvPoint(0.0, 0.0), CvPoint(1.0, 0.0), CvPoint(1.0, 1.0), CvPoint(0.0, 1.0))
+        val hMat = Imgproc.getPerspectiveTransform(srcM, dstM)
+        return try {
+            val h = DoubleArray(9)
+            hMat.get(0, 0, h)
+            var minU = 0.0
+            var maxU = 1.0
+            var minV = 0.0
+            var maxV = 1.0
+            for (p in contour) {
+                val w = h[6] * p.x + h[7] * p.y + h[8]
+                if (!w.isFinite() || abs(w) < 1e-9) continue
+                val u = (h[0] * p.x + h[1] * p.y + h[2]) / w
+                val v = (h[3] * p.x + h[4] * p.y + h[5]) / w
+                if (!u.isFinite() || !v.isFinite()) continue
+                if (u < minU) minU = u
+                if (u > maxU) maxU = u
+                if (v < minV) minV = v
+                if (v > maxV) maxV = v
+            }
+            PageSagitta(
+                left = max(0.0, -minU).coerceAtMost(0.18),
+                right = max(0.0, maxU - 1.0).coerceAtMost(0.18),
+                top = max(0.0, -minV).coerceAtMost(0.18),
+                bottom = max(0.0, maxV - 1.0).coerceAtMost(0.18)
+            )
+        } catch (_: Throwable) {
+            PageSagitta.ZERO
+        } finally {
+            hMat.release()
+            srcM.release()
+            dstM.release()
         }
     }
 

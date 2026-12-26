@@ -1,6 +1,7 @@
 package com.docscanai.v2.imaging
 
 import android.graphics.Bitmap
+import com.docscanai.v2.data.PageSagitta
 import com.docscanai.v2.data.Quad
 
 /**
@@ -20,7 +21,11 @@ import com.docscanai.v2.data.Quad
 interface DewarpProcessor {
 
     /** Returns the flattened page bitmap for [source] restricted to [corners]. */
-    suspend fun dewarp(source: Bitmap, corners: Quad): Bitmap
+    suspend fun dewarp(
+        source: Bitmap,
+        corners: Quad,
+        sagitta: PageSagitta = PageSagitta.ZERO
+    ): Bitmap
 
     /** Releases native/ORT resources held by the processor. */
     fun release()
