@@ -16,7 +16,9 @@ import com.docscanai.v2.data.ScanSessionRepository
 import com.docscanai.v2.data.ScannedPage
 import com.docscanai.v2.data.SettingsRepository
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,8 +38,24 @@ class ScanSessionViewModel(
 
     val document: StateFlow<ScanDocument> = repository.document
 
+    private val pendingCounter = AtomicInteger(0)
+    private val _pendingCount = MutableStateFlow(0)
+    val pendingCount: StateFlow<Int> = _pendingCount.asStateFlow()
+
     private val _isProcessing = MutableStateFlow(false)
     val isProcessing: StateFlow<Boolean> = _isProcessing.asStateFlow()
+
+    private fun incrementPending() {
+        val count = pendingCounter.incrementAndGet()
+        _pendingCount.value = count
+        _isProcessing.value = count > 0
+    }
+
+    private fun decrementPending() {
+        val count = pendingCounter.decrementAndGet().coerceAtLeast(0)
+        _pendingCount.value = count
+        _isProcessing.value = count > 0
+    }
 
     private val _processingError = MutableStateFlow<String?>(null)
     val processingError: StateFlow<String?> = _processingError.asStateFlow()
@@ -64,9 +82,58 @@ class ScanSessionViewModel(
         viewModelScope.launch { repository.persist() }
     }
 
-    /** Processes a captured still using full-still FairScan detection (or optional manual quad). */
+    /**
+     * Queues a captured still on [viewModelScope] so processing continues even while the user
+     * shoots the next page or switches to Review. Always recycles [source] in `finally`.
+     */
+    fun enqueueCapture(
+        source: Bitmap,
+        manualQuadOverride: Quad? = null,
+        onComplete: ((ScannedPage?) -> Unit)? = null
+    ) {
+        val session = repository.document.value
+        val settings = PageEnhanceSettings(mode = session.enhancementMode)
+        incrementPending()
+        _processingError.value = null
+        val start = System.currentTimeMillis()
+        runCatching { ServiceLocator.logModelPresence() }
+        viewModelScope.launch(start = CoroutineStart.ATOMIC) {
+            var result: ScannedPage? = null
+            try {
+                val page = pipeline.process(
+                    sessionId = session.sessionId,
+                    source = source,
+                    manualQuadOverride = manualQuadOverride,
+                    enhancement = settings
+                )
+                if (repository.document.value.sessionId != session.sessionId) {
+                    withContext(Dispatchers.IO) {
+                        listOfNotNull(page.imageFile, page.rawFile, page.thumbnailFile).forEach {
+                            runCatching { File(it).delete() }
+                        }
+                    }
+                } else {
+                    repository.addPage(page)
+                    repository.persist()
+                    Diag.log("ViewModel", "enqueueCapture done page=${page.id.take(8)} in ${System.currentTimeMillis() - start}ms")
+                    result = page
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Diag.logThrowable("ViewModel", t)
+                _processingError.value = "Processing failed — page kept as raw. [${t.message ?: t.javaClass.simpleName}]"
+            } finally {
+                runCatching { if (!source.isRecycled) source.recycle() }
+                decrementPending()
+                onComplete?.invoke(result)
+            }
+        }
+    }
+
+    /** Processes a captured still using full-still Stage-2/FairScan detection (or optional manual quad). */
     suspend fun processCapture(source: Bitmap, manualQuadOverride: Quad? = null): ScannedPage? {
-        _isProcessing.value = true
+        incrementPending()
         _processingError.value = null
         val start = System.currentTimeMillis()
         runCatching { ServiceLocator.logModelPresence() }
@@ -98,7 +165,7 @@ class ScanSessionViewModel(
             _processingError.value = "Processing failed — page kept as raw. [${t.message ?: t.javaClass.simpleName}]"
             null
         } finally {
-            _isProcessing.value = false
+            decrementPending()
         }
     }
 

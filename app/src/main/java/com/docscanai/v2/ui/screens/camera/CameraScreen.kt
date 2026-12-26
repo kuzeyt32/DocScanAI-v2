@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -186,7 +187,7 @@ private fun CameraContent(
     val frame by analyzer.snapshot.collectAsStateWithLifecycle()
     val captureState by stateMachine.state.collectAsStateWithLifecycle()
     val indicator by stateMachine.indicator.collectAsStateWithLifecycle()
-    val isProcessing by viewModel.isProcessing.collectAsStateWithLifecycle()
+    val pendingCount by viewModel.pendingCount.collectAsStateWithLifecycle()
     val processingError by viewModel.processingError.collectAsStateWithLifecycle()
     val autoCapture by ServiceLocator.settingsRepository.autoCaptureEnabled
         .collectAsStateWithLifecycle(initialValue = true)
@@ -198,10 +199,18 @@ private fun CameraContent(
     }
 
     var lastThumbPath by remember { mutableStateOf<String?>(null) }
+    var showThumbToast by remember { mutableStateOf(false) }
     var torchOn by remember { mutableStateOf(false) }
     var importBusy by remember { mutableStateOf(false) }
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
 
+    LaunchedEffect(lastThumbPath) {
+        if (lastThumbPath != null) {
+            showThumbToast = true
+            delay(THUMB_TOAST_MS)
+            showThumbToast = false
+        }
+    }
     LaunchedEffect(focusPoint) {
         if (focusPoint != null) {
             delay(900L)
@@ -209,9 +218,7 @@ private fun CameraContent(
         }
     }
     LaunchedEffect(captureState, importBusy) {
-        val shouldPause = captureState == CaptureState.CAPTURING ||
-            captureState == CaptureState.PROCESSING ||
-            importBusy
+        val shouldPause = captureState == CaptureState.CAPTURING || importBusy
         analyzer.paused = shouldPause
         if (shouldPause) analyzer.resetTracking()
     }
@@ -286,21 +293,15 @@ private fun CameraContent(
         stateMachine.captureRequests.collect {
             controller.capture { bitmap ->
                 scope.launch(start = CoroutineStart.ATOMIC) {
-                    try {
-                        if (!isActive || bitmap == null) {
-                            if (bitmap == null) stateMachine.onCaptureFailed()
-                            return@launch
-                        }
-                        stateMachine.onStillCaptured()
-                        // Always detect cleanly on the full-res still (no stale live-seed distortion).
-                        val page = viewModel.processCapture(bitmap, manualQuadOverride = null)
-                        lastThumbPath = page?.thumbnailFile
-                        stateMachine.onProcessingComplete()
-                    } catch (t: Throwable) {
-                        Diag.logThrowable("CameraScreen.capture", t)
-                        stateMachine.onCaptureFailed()
-                    } finally {
+                    if (!isActive || bitmap == null) {
                         bitmap?.let { runCatching { if (!it.isRecycled) it.recycle() } }
+                        if (bitmap == null) stateMachine.onCaptureFailed()
+                        return@launch
+                    }
+                    // Immediately return the camera to DETECTING while processing runs in background.
+                    stateMachine.onCaptureDispatched()
+                    viewModel.enqueueCapture(bitmap, manualQuadOverride = null) { page ->
+                        page?.thumbnailFile?.let { lastThumbPath = it }
                     }
                 }
             }
@@ -395,13 +396,14 @@ private fun CameraContent(
                     torchOn = !torchOn
                     controller.setTorchEnabled(torchOn)
                 },
-                shutterEnabled = captureState == CaptureState.DETECTING ||
+                shutterEnabled = (captureState == CaptureState.DETECTING ||
                     captureState == CaptureState.LOCKED ||
-                    captureState == CaptureState.THUMBNAIL_1S,
+                    captureState == CaptureState.THUMBNAIL_1S) &&
+                    pendingCount < MAX_PENDING_CAPTURES,
                 onShutter = { stateMachine.requestManualCapture() },
                 pages = document.pages,
                 onOpenReview = onOpenReview,
-                importEnabled = !importBusy && !isProcessing,
+                importEnabled = !importBusy && pendingCount == 0,
                 onImport = {
                     runCatching {
                         importLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -411,7 +413,7 @@ private fun CameraContent(
         }
 
         AnimatedVisibility(
-            visible = captureState == CaptureState.THUMBNAIL_1S && lastThumbPath != null,
+            visible = showThumbToast && lastThumbPath != null,
             enter = fadeIn() + scaleIn(initialScale = 0.8f),
             exit = fadeOut() + scaleOut(targetScale = 0.8f),
             modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(16.dp)
@@ -431,10 +433,38 @@ private fun CameraContent(
             }
         }
 
+        AnimatedVisibility(
+            visible = pendingCount > 0 && !importBusy,
+            enter = fadeIn() + scaleIn(initialScale = 0.9f),
+            exit = fadeOut() + scaleOut(targetScale = 0.9f),
+            modifier = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 16.dp, top = 60.dp)
+        ) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.62f),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White
+                    )
+                    Text(
+                        text = if (pendingCount > 1) "Processing ($pendingCount)…" else "Processing…",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
+        }
+
         val statusText = when {
             importBusy -> "Importing…"
             captureState == CaptureState.CAPTURING -> "Capturing…"
-            isProcessing && captureState == CaptureState.PROCESSING -> "Processing…"
             else -> null
         }
         if (statusText != null) {
@@ -696,3 +726,5 @@ private fun nextMode(mode: EnhancementMode): EnhancementMode = when (mode) {
 }
 
 private const val MAX_IMPORT_ITEMS = 20
+private const val MAX_PENDING_CAPTURES = 4
+private const val THUMB_TOAST_MS = 1200L

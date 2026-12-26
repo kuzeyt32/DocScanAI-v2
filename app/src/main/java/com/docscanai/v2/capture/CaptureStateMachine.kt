@@ -167,6 +167,23 @@ class CaptureStateMachine(
         _state.value = CaptureState.PROCESSING
     }
 
+    /**
+     * Releases the camera back to [CaptureState.DETECTING] immediately after a still bitmap is
+     * handed off to background processing, while preserving cooldown and duplicate-page guards.
+     */
+    @Synchronized
+    fun onCaptureDispatched() {
+        if (_state.value != CaptureState.CAPTURING) return
+        lastCaptureAtMs = SystemClock.elapsedRealtime()
+        lastCaptureQuad = pendingCaptureQuad
+        lastCaptureSignature = pendingCaptureSignature
+        pendingCaptureQuad = null
+        pendingCaptureSignature = null
+        stability.reset()
+        _indicator.value = CaptureIndicator.NONE
+        _state.value = CaptureState.DETECTING
+    }
+
     @Synchronized
     fun onCaptureFailed() {
         if (_state.value != CaptureState.CAPTURING && _state.value != CaptureState.PROCESSING) return
