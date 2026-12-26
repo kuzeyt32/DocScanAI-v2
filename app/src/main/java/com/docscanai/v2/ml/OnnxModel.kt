@@ -107,6 +107,45 @@ class OnnxModel private constructor(
         }
     }
 
+    /**
+     * Single-input / multi-output float inference (e.g. Dual-Head Live Student returning both
+     * `"probs"` and `"doc_prob"` in one `session.run` call).
+     *
+     * Returns `null` if the session is closed, inference fails, or any requested output is
+     * missing or non-float.
+     */
+    fun runFloats(
+        input: FloatBuffer,
+        shape: LongArray,
+        requestedOutputs: List<String>
+    ): Map<String, FloatArray>? {
+        val inputName = inputNames.firstOrNull() ?: return null
+        if (requestedOutputs.isEmpty()) return null
+        synchronized(lock) {
+            if (closed) return null
+            var tensor: OnnxTensor? = null
+            var result: OrtSession.Result? = null
+            return try {
+                tensor = OnnxTensor.createTensor(environment, input, shape)
+                result = session.run(mapOf(inputName to tensor))
+                val out = LinkedHashMap<String, FloatArray>(requestedOutputs.size)
+                for (name in requestedOutputs) {
+                    val ot = result.get(name).orElse(null) as? OnnxTensor ?: return null
+                    val buf = ot.floatBuffer ?: return null
+                    buf.rewind()
+                    out[name] = FloatArray(buf.remaining()).also { buf.get(it) }
+                }
+                out
+            } catch (t: Throwable) {
+                Log.w(TAG, "runFloats failed for ${file.name}: ${t.message}")
+                null
+            } finally {
+                runCatching { result?.close() }
+                runCatching { tensor?.close() }
+            }
+        }
+    }
+
     override fun close() {
         synchronized(lock) {
             if (closed) return
