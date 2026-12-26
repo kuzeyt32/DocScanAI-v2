@@ -343,6 +343,9 @@ class ScanSessionViewModel(
             repository.persist()
             if (page != null) {
                 withContext(Dispatchers.IO) {
+                    if (ServiceLocator.trainingVaultEnabled) {
+                        ServiceLocator.trainingVault.recordUserDeleted(pageId)
+                    }
                     listOfNotNull(page.imageFile, page.rawFile, page.thumbnailFile).forEach {
                         runCatching { File(it).delete() }
                     }

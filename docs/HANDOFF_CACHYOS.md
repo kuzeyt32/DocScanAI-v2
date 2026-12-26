@@ -76,7 +76,7 @@ export DOCSCAN_BOOKSPREAD_MANIFEST=/mnt/c/Users/Kuzey/Desktop/DocScanAI/tooling/
 ## 5. Planned Next Milestones on CachyOS
 
 1. **Benchmark Tur-2 `stage2_convnext_small_640_w16.onnx`** head-to-head against Tur-1 `512` and FairScan `256` using `eval/eval_stage2_onnx.py --model <path> --owner-limit 30`, visually inspect side-by-side heatmaps (especially dark blue cover `20261024_190145`, `0e39a29f`, and `bookspread16`).
-2. **Upgrade Offline Labeling on RX 9070 XT (ROCm):** Evaluate replacing/augmenting `SAM 2.1` in `tools/vault_review.py` with **`SAM 3` / `HQ-SAM 2`**, plus optional **`BiRefNet`** matting and **`Qwen2.5-VL`** scene tagging for the user's real `TrainingVault` homework photos.
+2. **Upgrade Offline Labeling on RX 9070 XT (ROCm) or Colab G4/A100:** Evaluate replacing/augmenting `SAM 2.1` in `tools/vault_review.py` with **`SAM 3` / `HQ-SAM 2`**, plus optional **`BiRefNet`** matting, multi-model consensus (`Stage-2` + `SAM` + `BiRefNet`), and a **`Qwen2.5-VL` visual-QC overlay auditor** checking masks for desk bleed or missed dark covers.
 3. **Zero-Waste Colab Dataset Caching:** Add a CPU-only prep cell saving the prepared `640×640` dataset as a single `work_data_640.tar` on Google Drive so future GPU runs extract in ~20 seconds without wasting GPU CU on streaming downloads.
 4. **Golden Dataset & Distillation (as Colab Pro 200 CU/month rolls over across 3 months):** Combine verified `extra_train` hard examples + targeted synthetic spreads (`fanned stack = background`) → optionally move to 3-class (`page`, `gutter`, `hand`) and Teacher→Student distill both live `256×256` and capture `640×640`.
 

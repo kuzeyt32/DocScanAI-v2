@@ -75,6 +75,7 @@ class TrainingVault(private val context: Context) {
                     .put("outside_mean", outsideMean)
                     .put("provenance", provenance)
                     .put("manually_corrected", false)
+                    .put("user_deleted", false)
                     .put("model_quad_norm", quadNorm)
                     .put("final_quad_norm", quadNorm)
 
@@ -118,6 +119,29 @@ class TrainingVault(private val context: Context) {
                 }
             }.onFailure { t ->
                 Diag.warn(TAG, "recordManualCorrection failed: ${t.message}")
+            }
+        }
+    }
+
+    /** Marks a single-deleted page so vault triage ignores blurry/accidental captures by default. */
+    fun recordUserDeleted(pageId: String) {
+        if (pageId.isBlank()) return
+        synchronized(lock) {
+            runCatching {
+                val dir = vaultDir() ?: return
+                val jsonFile = File(dir, "$pageId.json")
+                if (!jsonFile.isFile) return
+                val obj = JSONObject(jsonFile.readText())
+                obj.put("user_deleted", true)
+                obj.put("deleted_at_ms", System.currentTimeMillis())
+                val tmpJson = File(dir, "$pageId.json.tmp")
+                tmpJson.writeText(obj.toString(2))
+                if (!tmpJson.renameTo(jsonFile)) {
+                    tmpJson.copyTo(jsonFile, overwrite = true)
+                    tmpJson.delete()
+                }
+            }.onFailure { t ->
+                Diag.warn(TAG, "recordUserDeleted failed: ${t.message}")
             }
         }
     }

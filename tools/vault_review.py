@@ -217,7 +217,7 @@ def save_index(index: dict[str, Any]) -> None:
     INDEX_PATH.write_text(json.dumps(index, indent=2), encoding="utf-8")
 
 
-def cmd_pull(stage2_path: Path, clear_phone: bool, skip_sam: bool) -> int:
+def cmd_pull(stage2_path: Path, clear_phone: bool, skip_sam: bool, include_deleted: bool) -> int:
     INBOX_DIR.mkdir(parents=True, exist_ok=True)
     if ADB_EXE.is_file():
         print(f"Pulling vault from phone -> {INBOX_DIR} ...")
@@ -249,6 +249,20 @@ def cmd_pull(stage2_path: Path, clear_phone: bool, skip_sam: bool) -> int:
         if not jpg.is_file():
             continue
         existing = items.get(pid)
+        user_deleted = bool(meta.get("user_deleted", False))
+        if user_deleted and not include_deleted:
+            items[pid] = {
+                "page_id": pid,
+                "session_id": meta.get("session_id", ""),
+                "image_file": jpg.name,
+                "user_deleted": True,
+                "status": "excluded_deleted",
+                "risk": "AUTO_SAFE",
+                "reasons": ["user_deleted"],
+                "triaged": False,
+            }
+            print(f"[SKIP_DEL ] {pid[:8]} | user_deleted=True (excluded by default)")
+            continue
         if existing and existing.get("triaged") and existing.get("manually_corrected") == meta.get("manually_corrected"):
             continue
         bgr = cv2.imread(str(jpg))
@@ -302,6 +316,7 @@ def cmd_pull(stage2_path: Path, clear_phone: bool, skip_sam: bool) -> int:
             "quad_norm": quad_norm,
             "extra_points": existing.get("extra_points", []) if existing else [],
             "manually_corrected": manually,
+            "user_deleted": user_deleted,
             "mask_score": round(mask_score, 4),
             "outside_mean": round(outside_mean, 4),
             "rot180_iou": round(rot180_iou, 4),
@@ -480,7 +495,7 @@ load();
 """
 
 
-def cmd_serve(port: int) -> int:
+def cmd_serve(port: int, include_deleted: bool) -> int:
     sam = Sam2Engine()
 
     class Handler(BaseHTTPRequestHandler):
@@ -507,7 +522,10 @@ def cmd_serve(port: int) -> int:
                 return
             if parsed.path == "/api/items":
                 idx = load_index().get("items", {})
-                pending = [v for v in idx.values() if v.get("status", "pending") == "pending"]
+                pending = [
+                    v for v in idx.values()
+                    if v.get("status", "pending") == "pending" and (include_deleted or not v.get("user_deleted", False))
+                ]
                 pending.sort(key=lambda x: (0 if x.get("risk") == "HIGH_RISK" else 1, 0 if x.get("manually_corrected") else 1, x.get("page_id", "")))
                 self._send_json(pending)
                 return
@@ -617,6 +635,7 @@ def main() -> int:
     parser.add_argument("--serve", action="store_true", help="Start local 4-corner + SAM 2.1 review web UI")
     parser.add_argument("--clear-phone", action="store_true", help="Clear phone vault after successful ADB pull")
     parser.add_argument("--skip-sam", action="store_true", help="Skip SAM 2.1 during --pull triage")
+    parser.add_argument("--include-deleted", action="store_true", help="Include single-deleted phone pages in triage/review")
     parser.add_argument("--stage2", type=Path, default=DEFAULT_STAGE2, help="Path to Stage-2 ONNX model")
     parser.add_argument("--port", type=int, default=8765, help="Port for --serve")
     args = parser.parse_args()
@@ -625,9 +644,9 @@ def main() -> int:
         parser.print_help()
         return 0
     if args.pull:
-        cmd_pull(args.stage2, clear_phone=args.clear_phone, skip_sam=args.skip_sam)
+        cmd_pull(args.stage2, clear_phone=args.clear_phone, skip_sam=args.skip_sam, include_deleted=args.include_deleted)
     if args.serve:
-        cmd_serve(args.port)
+        cmd_serve(args.port, include_deleted=args.include_deleted)
     return 0
 
 
