@@ -120,3 +120,36 @@ Replaces **BOTH** `FairScan v1.2.0` (`17.49 MB`, GPL-3.0) **AND** `MobileCLIP2-S
   - `https://colab.research.google.com/github/kuzeyt32/DocScanAI-v2/blob/main/colab/build_commercial_dataset_cpu.ipynb`
 - **Dual-Head `256×256` Live Student Trainer (G4 / A100 / L4):** `colab/train_live_student_256.ipynb`
   - `https://colab.research.google.com/github/kuzeyt32/DocScanAI-v2/blob/main/colab/train_live_student_256.ipynb`
+
+---
+
+## 6. Verified 2024–2026 SOTA Engineering Upgrades (Research Audit)
+
+### 6.1 Pure-XNNPACK `256×256` Live Student Architecture
+Experimentally verified locally (`torch`, `timm`, `onnxruntime` CPU 4T) — replacing `ConvNeXt-Atto + smp.FPN` with **`mobilenetv4_conv_small.e3600_r256_in1k` + custom `LiteBNFPN`**:
+- **Why `smp.FPN` is slow on ARM64 XNNPACK:** `nn.GroupNorm(32, C)` exports to `7× InstanceNormalization + 14× Reshape + 7× Mul`, breaking XNNPACK fusion and causing NCHW↔NHWC layout thrashing.
+- **Why `MobileNetV4-Conv-Small` wins:** Native `256×256` ImageNet weights, Apache-2.0, `~1.34M` params (`~5.3 MB` FP32 / `~2.7–3 MB` W16), **100% pure `{Conv DW/PW, ReLU, Add, static Resize}`** ops (zero `LayerNormalization`, `InstanceNormalization`, `Erf`, `Shape`, or `Slice`).
+- **SOTA 3-Term KD Loss (`train_live_student_256.ipynb`):**
+  1. **Hard GT Boundary-Weighted BCE** on ALL frames (including top-15% hard-pixel mining on negative frames to crush table-edge reflections).
+  2. **NeurIPS 2023 Jaccard Metric Loss ($\overline{\Delta}_{\text{JML1}}$)** strictly gated to positive frames: works identically for hard `{0,1}` masks AND soft teacher targets.
+  3. **Boundary-Weighted Response KD (`T = 2.0`, `T²`-scaled)** from `ConvNeXt-Small 640` logits downsampled with `mode='area'`, plus **Focal BCE** (`γ = 2.0`, `α_neg = 0.65`) on `doc_prob`.
+
+### 6.2 Post-`UVDoc` Dewarp Upgrade: `AADD` (AAAI 2026 Oral, MIT)
+- **`Chao-Yun/AADD` (`aadd_full.onnx`, `31.60 MB`, MIT license verified live on HF & GitHub):** Exact drop-in replacement for `UVDoc 45×31` (`8.0M` params, identical `(1,3,712,488) -> (1,2,45,31)` I/O, zero RGB synthesis). Adds Axis-Aligned Geometric Constraint Loss (`L_AL`) to keep text lines/tables strictly horizontal/vertical.
+- **Curved-Book Dewarp Framing Bug Diagnosis (`NeuralGridDewarp.kt`, `WarpPolicy.kt`):**
+  1. Tight 4-corner homography slices bowed book sagittas (`3–10%`) before `UVDoc` sees the frame.
+  2. `BORDER_REPLICATE` conflicts with `UVDoc`/`AADD`'s expected dark context padding (`m_k = min(0.18, s_k) + 0.05`).
+  3. Hard `[0, 1]` clamp in `WarpPolicy.kt` prevents sampling outside the straight chord.
+  - **Fix:** Measure contour sagittas `(s_L, s_R, s_T, s_B)` → warp `H_model = A_pad · H` with `BORDER_CONSTANT(0)` → clamp boundary nodes to `[-s_k - 0.015, 1 + s_k + 0.015]` → compose once with `H_model^-1` into a single `INTER_CUBIC` `remap`.
+
+### 6.3 Zero-Blur 5-Stage CIE `L*a*b*` "Magic Color" & Gutter-Shadow Design (`ClassicalEnhancer.kt`)
+- Replaces per-channel BGR `MORPH_CLOSE` (which halos dark photos/figures and amplifies gutter paper grain) with:
+  1. Photo-safe, spine-aware illumination map at `512 px` (adaptive chroma/variance exclusion + column-median spine protection + normalized convolution hole-fill + anisotropic Gaussian + 1-pass **Fast Guided Filter**).
+  2. Gain-bounded `L*` shadow-ratio division (`g <= 2.8`).
+  3. Chroma-protected local paper white-balance neutralization + selective colored-ink/highlighter boost (`k_sat = 0.25`, excluding photos).
+  4. Photo-protected tone curve collapsing shadow grain smoothly into crisp white.
+  5. Gain-damped, edge-gated `L*` unsharp mask (`w_sharp = (1 - w_neu) · min(1.0, 1.4 / g)`).
+
+### 6.4 Clean-Room Apache-2.0 Mask-to-Quad Algorithm
+- Replaces GPL-3.0 `ContourOrientation` with: morph-open cleanup → **Greedy Minimum-Area Circumscribing Edge-Collapse MEQ** (mathematically encloses bowed book spines in `O(m log m)`) + **Multi-ε Hull RDP + IRLS Huber TLS Refit with `quantile_0.96` outward sagitta shift** → arbitrated by **Asymmetric Soft-Mask Coverage-IoU** (`γ_fn = 1.6`).
+
