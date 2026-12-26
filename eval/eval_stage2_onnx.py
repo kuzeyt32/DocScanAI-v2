@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -31,8 +32,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FAIRSCAN_ONNX = REPO_ROOT / "app" / "src" / "main" / "assets" / "models" / "fairscan_v1.2.0_fp32.onnx"
 FIELD_MANIFEST = REPO_ROOT / "data_private" / "field_regressions" / "manifest.json"
 FIELD_DIR = REPO_ROOT / "data_private" / "field_regressions"
-BOOKSPREAD_MANIFEST = Path(r"C:\Users\Kuzey\Desktop\DocScanAI\tooling\out\h32\gt_final.json")
-OWNER_CORPUS_DIR = Path(r"C:\Users\Kuzey\Desktop\DocScanAI\corpus_owner")
+BOOKSPREAD_MANIFEST = Path(os.environ.get("DOCSCAN_BOOKSPREAD_MANIFEST", r"C:\Users\Kuzey\Desktop\DocScanAI\tooling\out\h32\gt_final.json"))
+OWNER_CORPUS_DIR = Path(os.environ.get("DOCSCAN_OWNER_DIR", r"C:\Users\Kuzey\Desktop\DocScanAI\corpus_owner"))
 OUT_DIR = REPO_ROOT / "eval_out" / "stage2_compare"
 
 IMAGENET_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)

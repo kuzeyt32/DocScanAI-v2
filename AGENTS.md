@@ -22,6 +22,7 @@
 | [`docs/03_SYSTEM_ARCHITECTURE_V2.md`](docs/03_SYSTEM_ARCHITECTURE_V2.md) | Full working logic (preview, capture, decision layer, single-remap dewarp, enhancement, PDF), Android package blueprint & latency budgets | Designing or implementing Android / CV / ML code |
 | [`docs/04_MODEL_TRAINING_AND_COLAB_PLAYBOOK.md`](docs/04_MODEL_TRAINING_AND_COLAB_PLAYBOOK.md) | Custom 3-class (`page`, `gutter`, `hand`) instance segmenter, dataset split, synthetic factory & Google Colab workflow | Preparing datasets, training, exporting, or quantizing models |
 | [`docs/05_EVALUATION_AND_AGENT_PROTOCOL.md`](docs/05_EVALUATION_AND_AGENT_PROTOCOL.md) | Hard ship gates, rotation invariance checks, reproducible harness spec & Phase 0–4 roadmap | Running evaluations, claiming gains, or shipping releases |
+| [`docs/HANDOFF_CACHYOS.md`](docs/HANDOFF_CACHYOS.md) | Zero-assumption fresh-start handoff guide for CachyOS (Linux + RX 9070 XT ROCm) | Resuming on a fresh CachyOS Linux install |
 
 ## 3. Local Machine & Donor Assets Map (Verified Paths)
 

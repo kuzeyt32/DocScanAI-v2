@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import struct
 import subprocess
@@ -35,10 +36,11 @@ CACHE_DIR = REPO_ROOT / "data_private" / "vault_cache"
 EXPORT_DIR = REPO_ROOT / "data_private" / "extra_train"
 INDEX_PATH = INBOX_DIR / "index.json"
 
-ADB_EXE = Path(r"C:\Users\Kuzey\AppData\Local\Android\Sdk\platform-tools\adb.exe")
+_DEFAULT_ADB = shutil.which("adb") or r"C:\Users\Kuzey\AppData\Local\Android\Sdk\platform-tools\adb.exe"
+ADB_EXE = Path(os.environ.get("DOCSCAN_ADB", _DEFAULT_ADB))
 PHONE_VAULT_PATH = "/sdcard/Android/data/com.docscanai.v2/files/training_vault/."
 
-SAM_DIR = Path(r"E:\DocScanAI-cache\sam")
+SAM_DIR = Path(os.environ.get("DOCSCAN_SAM_DIR", r"E:\DocScanAI-cache\sam"))
 SAM_ENC_PATH = SAM_DIR / "vision_encoder.onnx"
 SAM_DEC_PATH = SAM_DIR / "prompt_encoder_mask_decoder.onnx"
 
