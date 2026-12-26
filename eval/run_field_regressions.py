@@ -295,10 +295,12 @@ def eval_fairscan_crop(
     in_name: str,
     out_name: str,
     bgr: np.ndarray,
+    img_size: int = 256,
 ) -> dict[str, Any]:
     orig_h, orig_w = bgr.shape[:2]
-    mw = mh = 256
-    rgb = cv2.cvtColor(cv2.resize(bgr, (mw, mh), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB).astype(np.float32)
+    mw = mh = img_size
+    interp = cv2.INTER_AREA if (orig_w > mw or orig_h > mh) else cv2.INTER_LINEAR
+    rgb = cv2.cvtColor(cv2.resize(bgr, (mw, mh), interpolation=interp), cv2.COLOR_BGR2RGB).astype(np.float32)
     inp = np.transpose((rgb - FS_MEAN) / FS_STD, (2, 0, 1))[None, ...].astype(np.float32)
     probs = sess.run([out_name], {in_name: inp})[0][0, 0]
     probs_c = np.where(np.isfinite(probs), np.clip(probs, 0.0, 1.0), 0.0).astype(np.float64)
@@ -374,6 +376,7 @@ def main() -> int:
         return 0
 
     fs_path = MODELS_DIR / "fairscan_v1.2.0_fp32.onnx"
+    s2_path = MODELS_DIR / "stage2_convnext_nano_512_w16.onnx"
     dg_path = MODELS_DIR / "mobileclip2_s0_vision_w16.onnx"
     pb_path = MODELS_DIR / "doc_gate_prompts_v1.bin"
     for p in (fs_path, dg_path, pb_path):
@@ -388,9 +391,12 @@ def main() -> int:
     opts.intra_op_num_threads = 4
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     fs_sess = ort.InferenceSession(str(fs_path), sess_options=opts, providers=["CPUExecutionProvider"])
+    s2_sess = ort.InferenceSession(str(s2_path), sess_options=opts, providers=["CPUExecutionProvider"]) if s2_path.is_file() else None
     dg_sess = ort.InferenceSession(str(dg_path), sess_options=opts, providers=["CPUExecutionProvider"])
     fs_in = fs_sess.get_inputs()[0].name
     fs_out = "probs" if any(o.name == "probs" for o in fs_sess.get_outputs()) else fs_sess.get_outputs()[0].name
+    s2_in = s2_sess.get_inputs()[0].name if s2_sess is not None else ""
+    s2_out = ("probs" if any(o.name == "probs" for o in s2_sess.get_outputs()) else s2_sess.get_outputs()[0].name) if s2_sess is not None else ""
     dg_in = dg_sess.get_inputs()[0].name
     dg_out = "image_embeds" if any(o.name == "image_embeds" for o in dg_sess.get_outputs()) else dg_sess.get_outputs()[0].name
 
@@ -422,19 +428,28 @@ def main() -> int:
                 failures.append(f"rot={deg} auto_pass={dg['auto_pass']} != expect={expect['doc_gate_auto']} (top2={dg['top2_margin']:+.4f})")
 
         crop_report: dict[str, Any] | None = None
+        s2_crop_report: dict[str, Any] | None = None
         if case.get("kind") == "positive_crop":
-            crop_report = eval_fairscan_crop(fs_sess, fs_in, fs_out, bgr)
+            crop_report = eval_fairscan_crop(fs_sess, fs_in, fs_out, bgr, img_size=256)
             if not crop_report["found"] or not crop_report["convex"]:
                 failures.append(f"invalid crop quad: {crop_report}")
             min_iou = float(expect.get("min_mask_iou", 0.0))
             if crop_report["mask_iou"] < min_iou:
                 failures.append(f"mask_iou={crop_report['mask_iou']:.4f} < min={min_iou:.4f}")
+            if s2_sess is not None:
+                s2_crop_report = eval_fairscan_crop(s2_sess, s2_in, s2_out, bgr, img_size=512)
+                if not s2_crop_report["found"] or not s2_crop_report["convex"]:
+                    failures.append(f"stage2 invalid crop quad: {s2_crop_report}")
+                if s2_crop_report["mask_iou"] < min_iou:
+                    failures.append(f"stage2 mask_iou={s2_crop_report['mask_iou']:.4f} < min={min_iou:.4f}")
 
         passed = len(failures) == 0
         if not passed:
             all_ok = False
         margins = [rot_reports[str(d)]["top2_margin"] for d in (0, 90, 180, 270)]
         crop_str = f" maskIoU={crop_report['mask_iou']:.4f} softIoU={crop_report['soft_iou']:.4f}" if crop_report else ""
+        if s2_crop_report:
+            crop_str += f" | s2_512 maskIoU={s2_crop_report['mask_iou']:.4f} softIoU={s2_crop_report['soft_iou']:.4f}"
         status = "PASS" if passed else "FAIL"
         print(f"[{status}] {cid:30s} top2(0/90/180/270)={margins}{crop_str}")
         for f in failures:
@@ -446,6 +461,7 @@ def main() -> int:
             "expect": expect,
             "rotations": rot_reports,
             "crop_0deg": crop_report,
+            "stage2_crop_0deg": s2_crop_report,
             "failures": failures,
         })
 

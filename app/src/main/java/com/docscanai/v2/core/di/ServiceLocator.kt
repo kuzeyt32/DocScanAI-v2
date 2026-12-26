@@ -91,6 +91,7 @@ object ServiceLocator {
 
     private val modelLock = Any()
     @Volatile private var cachedFairScanModel: OnnxModel? = null
+    @Volatile private var cachedStage2Model: OnnxModel? = null
     @Volatile private var cachedDewarpGridModel: OnnxModel? = null
     @Volatile private var cachedDocGateModel: OnnxModel? = null
 
@@ -109,6 +110,28 @@ object ServiceLocator {
         return try {
             OnnxModel.load(deterministicCpuFactory, file)?.also {
                 Diag.log(TAG, "FairScan FP32 ONNX loaded bytes=${file.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
+            }
+        } catch (t: Throwable) {
+            Diag.logThrowable(TAG, t)
+            null
+        }
+    }
+
+    val stage2Model: OnnxModel?
+        get() = cachedStage2Model ?: synchronized(modelLock) {
+            cachedStage2Model ?: createStage2Model()?.also { cachedStage2Model = it }
+        }
+
+    private fun createStage2Model(): OnnxModel? {
+        ensureOpenCv()
+        val file = modelDownloadManager.ensureBundledModel(
+            assetPath = ModelRegistry.BUNDLED_STAGE2_ASSET_PATH,
+            destDirName = ModelRegistry.BUNDLED_STAGE2_DIR,
+            fileName = ModelRegistry.BUNDLED_STAGE2_FILE_NAME
+        ) ?: return null
+        return try {
+            OnnxModel.load(deterministicCpuFactory, file)?.also {
+                Diag.log(TAG, "Stage-2 512 W16 ONNX loaded bytes=${file.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
             }
         } catch (t: Throwable) {
             Diag.logThrowable(TAG, t)
@@ -176,7 +199,8 @@ object ServiceLocator {
     val pageDetector: PageDetector by lazy {
         ensureOpenCv()
         FairScanPageDetector(
-            modelProvider = { if (neuralProcessingEnabled) fairScanModel else null }
+            modelProvider = { if (neuralProcessingEnabled) fairScanModel else null },
+            stage2ModelProvider = { if (neuralProcessingEnabled) stage2Model else null }
         )
     }
 
@@ -198,6 +222,7 @@ object ServiceLocator {
 
     fun modelPresenceSummary(): String = runCatching {
         "fairScanBundled=true " +
+            "stage2Bundled=true " +
             "docGateBundled=true " +
             "uvDocGridDownloaded=${modelDownloadManager.isModelAvailable(ModelRegistry.ID_M2_DEWARP_GRID)} " +
             "neuralEnabled=$neuralProcessingEnabled"

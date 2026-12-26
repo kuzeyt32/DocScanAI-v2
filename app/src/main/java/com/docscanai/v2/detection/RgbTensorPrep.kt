@@ -22,15 +22,13 @@ internal object RgbTensorPrep {
     const val INPUT_SIZE = 256
     private const val TAG = "RgbTensorPrep"
 
-    private val rgbBytesTl = ThreadLocal.withInitial { ByteArray(INPUT_SIZE * INPUT_SIZE * 3) }
-    private val floatBufTl = ThreadLocal.withInitial { FloatBuffer.allocate(INPUT_SIZE * INPUT_SIZE * 3) }
+    private class Scratch(val bytes: ByteArray, val floats: FloatBuffer)
+
+    private val scratchTl = ThreadLocal.withInitial { HashMap<Int, Scratch>() }
 
     /**
      * Prepares [bitmap] as a `[1, 3, 256, 256]` NCHW RGB float tensor normalised by the supplied
      * per-channel `mean*` / `std*`.
-     *
-     * @return a rewound buffer ready for `OnnxModel.runFloat(...)`, or `null` on invalid input or
-     *   a uniform blank frame (`minByte == maxByte`).
      */
     fun prepare256(
         bitmap: Bitmap,
@@ -40,7 +38,26 @@ internal object RgbTensorPrep {
         stdR: Float,
         stdG: Float,
         stdB: Float
+    ): FloatBuffer? = prepare(bitmap, INPUT_SIZE, meanR, meanG, meanB, stdR, stdG, stdB)
+
+    /**
+     * Prepares [bitmap] as a `[1, 3, inputSize, inputSize]` NCHW RGB float tensor normalised by the
+     * supplied per-channel `mean*` / `std*`.
+     *
+     * @return a rewound buffer ready for `OnnxModel.runFloat(...)`, or `null` on invalid input or
+     *   a uniform blank frame (`minByte == maxByte`).
+     */
+    fun prepare(
+        bitmap: Bitmap,
+        inputSize: Int,
+        meanR: Float,
+        meanG: Float,
+        meanB: Float,
+        stdR: Float,
+        stdG: Float,
+        stdB: Float
     ): FloatBuffer? {
+        if (inputSize <= 0) return null
         var ownedArgb: Bitmap? = null
         val rgba = Mat()
         val resizedRgba = Mat()
@@ -57,8 +74,8 @@ internal object RgbTensorPrep {
                 Diag.warn(TAG, "unexpected input Mat channels=${rgba.channels()} empty=${rgba.empty()}")
                 return null
             }
-            // Use anti-aliased INTER_AREA when downscaling high-res stills to 256x256 (no letterboxing).
-            val interp = if (rgba.cols() > INPUT_SIZE || rgba.rows() > INPUT_SIZE) {
+            // Use anti-aliased INTER_AREA when downscaling high-res stills (no letterboxing).
+            val interp = if (rgba.cols() > inputSize || rgba.rows() > inputSize) {
                 Imgproc.INTER_AREA
             } else {
                 Imgproc.INTER_LINEAR
@@ -66,7 +83,7 @@ internal object RgbTensorPrep {
             Imgproc.resize(
                 rgba,
                 resizedRgba,
-                Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()),
+                Size(inputSize.toDouble(), inputSize.toDouble()),
                 0.0,
                 0.0,
                 interp
@@ -80,13 +97,16 @@ internal object RgbTensorPrep {
                 return null
             }
 
-            val plane = INPUT_SIZE * INPUT_SIZE
-            val bytes = rgbBytesTl.get()!!
+            val plane = inputSize * inputSize
+            val scratch = scratchTl.get()!!.getOrPut(inputSize) {
+                Scratch(ByteArray(plane * 3), FloatBuffer.allocate(plane * 3))
+            }
+            val bytes = scratch.bytes
             resizedRgb.get(0, 0, bytes)
 
             var minByte = 255
             var maxByte = 0
-            val buffer = floatBufTl.get()!!.apply { clear() }
+            val buffer = scratch.floats.apply { clear() }
             for (i in 0 until plane) {
                 val base = i * 3
                 val r = bytes[base].toInt() and 0xFF

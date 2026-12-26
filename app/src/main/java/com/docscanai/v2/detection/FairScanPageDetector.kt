@@ -27,7 +27,9 @@ import org.opencv.imgproc.Imgproc
  * to a lightweight classical Canny/contour detector tagged [QuadProvenance.CLASSICAL_FALLBACK].
  */
 class FairScanPageDetector(
-    private val modelProvider: () -> OnnxModel?
+    private val modelProvider: () -> OnnxModel?,
+    private val stage2ModelProvider: () -> OnnxModel? = { null },
+    private val stage2InputSize: Int = STAGE2_INPUT_SIZE
 ) : PageDetector {
 
     override suspend fun detectWithResult(bitmap: Bitmap, fastLive: Boolean): DetectionResult? {
@@ -36,6 +38,22 @@ class FairScanPageDetector(
         }
 
         val startMs = System.currentTimeMillis()
+        val stage2Model = if (!fastLive) {
+            try {
+                stage2ModelProvider()
+            } catch (t: Throwable) {
+                Diag.logThrowable(TAG, t)
+                null
+            }
+        } else {
+            null
+        }
+        if (stage2Model != null) {
+            detectWithSegmentationModel(stage2Model, stage2InputSize, "stage2_512", bitmap, startMs, fastLive = false)
+                ?.let { return it }
+            Diag.log(TAG, "stage2_512 returned null; falling back to FairScan 256")
+        }
+
         val model = try {
             modelProvider()
         } catch (t: Throwable) {
@@ -44,7 +62,11 @@ class FairScanPageDetector(
         }
 
         if (model != null) {
-            return detectWithFairScan(model, bitmap, startMs, fastLive)
+            return detectWithSegmentationModel(model, INPUT_SIZE, "fairscan", bitmap, startMs, fastLive)
+        }
+
+        if (stage2Model != null) {
+            return null
         }
 
         // Classical fallback strictly for AI-OFF / missing-asset mode.
@@ -68,15 +90,18 @@ class FairScanPageDetector(
 
     override fun release() = Unit
 
-    private fun detectWithFairScan(
+    private fun detectWithSegmentationModel(
         model: OnnxModel,
+        inputSize: Int,
+        label: String,
         bitmap: Bitmap,
         startMs: Long,
         fastLive: Boolean
     ): DetectionResult? {
         return try {
-            val buffer = RgbTensorPrep.prepare256(
+            val buffer = RgbTensorPrep.prepare(
                 bitmap = bitmap,
+                inputSize = inputSize,
                 meanR = MEAN_R,
                 meanG = MEAN_G,
                 meanB = MEAN_B,
@@ -92,26 +117,26 @@ class FairScanPageDetector(
             }
             val probs = model.runFloat(
                 buffer,
-                longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong()),
+                longArrayOf(1L, 3L, inputSize.toLong(), inputSize.toLong()),
                 outputName = outputName
             ) ?: return null
 
-            val plane = INPUT_SIZE * INPUT_SIZE
+            val plane = inputSize * inputSize
             if (probs.size != plane) {
-                Diag.warn(TAG, "unexpected FairScan output length=${probs.size}, expected=$plane")
+                Diag.warn(TAG, "unexpected $label output length=${probs.size}, expected=$plane")
                 return null
             }
             for (v in probs) {
                 if (!v.isFinite()) {
-                    Diag.warn(TAG, "FairScan output contains non-finite value; rejecting")
+                    Diag.warn(TAG, "$label output contains non-finite value; rejecting")
                     return null
                 }
             }
 
             val extracted = FairScanMaskQuadExtractor.extract(
                 probs = probs,
-                mw = INPUT_SIZE,
-                mh = INPUT_SIZE,
+                mw = inputSize,
+                mh = inputSize,
                 origW = bitmap.width,
                 origH = bitmap.height,
                 fastLive = fastLive
@@ -122,7 +147,8 @@ class FairScanPageDetector(
                 TAG,
                 String.format(
                     java.util.Locale.US,
-                    "fairscan ok ms=%d maskScore=%.3f outside=%.3f gap=%.3f",
+                    "%s ok ms=%d maskScore=%.3f outside=%.3f gap=%.3f",
+                    label,
                     elapsed,
                     extracted.maskScore,
                     extracted.outsideMean,
@@ -225,6 +251,7 @@ class FairScanPageDetector(
     companion object {
         private const val TAG = "Detect"
         const val INPUT_SIZE = RgbTensorPrep.INPUT_SIZE
+        const val STAGE2_INPUT_SIZE = 512
         private const val OUTPUT_NAME = "probs"
         private const val CLASSICAL_WORK_EDGE = 512
 
