@@ -1,0 +1,156 @@
+package com.docscanai.v2.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import com.docscanai.v2.core.util.BitmapUtils
+import com.docscanai.v2.core.util.Diag
+import java.io.File
+import java.io.FileOutputStream
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Private on-device active-learning vault stored under `Android/data/<pkg>/files/training_vault/`.
+ *
+ * - Writes `.nomedia` on init so captured samples never appear in the Android Gallery.
+ * - Survives Review "Delete all" and stays cleanly pullable via `adb pull` even on release APKs.
+ * - Auto-prunes oldest `.jpg` / `.json` pairs beyond [MAX_VAULT_ITEMS].
+ */
+class TrainingVault(private val context: Context) {
+
+    private val lock = Any()
+
+    private fun vaultDir(): File? {
+        val base = context.getExternalFilesDir(VAULT_DIR_NAME)
+            ?: File(context.filesDir, VAULT_DIR_NAME)
+        if (!base.exists() && !base.mkdirs()) return null
+        val noMedia = File(base, ".nomedia")
+        if (!noMedia.exists()) runCatching { noMedia.createNewFile() }
+        return base
+    }
+
+    /** Records a captured raw frame (capped <= 2048 px) and model telemetry JSON atomically. */
+    fun recordCapture(
+        pageId: String,
+        sessionId: String,
+        rawBitmap: Bitmap,
+        enhancementMode: String,
+        modelQuad: Quad,
+        maskScore: Double,
+        outsideMean: Double,
+        provenance: String
+    ) {
+        if (rawBitmap.isRecycled || pageId.isBlank()) return
+        synchronized(lock) {
+            runCatching {
+                val dir = vaultDir() ?: return
+                val jpgFile = File(dir, "$pageId.jpg")
+                val tmpJpg = File(dir, "$pageId.jpg.tmp")
+                val scaled = BitmapUtils.downscaleToLongEdge(rawBitmap, MAX_LONG_EDGE)
+                try {
+                    FileOutputStream(tmpJpg).use { out ->
+                        scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                    }
+                    if (!tmpJpg.renameTo(jpgFile)) {
+                        tmpJpg.copyTo(jpgFile, overwrite = true)
+                        tmpJpg.delete()
+                    }
+                } finally {
+                    if (scaled !== rawBitmap && !scaled.isRecycled) {
+                        runCatching { scaled.recycle() }
+                    }
+                }
+
+                val w = rawBitmap.width.coerceAtLeast(1).toFloat()
+                val h = rawBitmap.height.coerceAtLeast(1).toFloat()
+                val quadNorm = quadToNormJson(modelQuad, w, h)
+                val obj = JSONObject()
+                    .put("page_id", pageId)
+                    .put("session_id", sessionId)
+                    .put("captured_at_ms", System.currentTimeMillis())
+                    .put("orig_width", rawBitmap.width)
+                    .put("orig_height", rawBitmap.height)
+                    .put("enhancement_mode", enhancementMode)
+                    .put("mask_score", maskScore)
+                    .put("outside_mean", outsideMean)
+                    .put("provenance", provenance)
+                    .put("manually_corrected", false)
+                    .put("model_quad_norm", quadNorm)
+                    .put("final_quad_norm", quadNorm)
+
+                val jsonFile = File(dir, "$pageId.json")
+                val tmpJson = File(dir, "$pageId.json.tmp")
+                tmpJson.writeText(obj.toString(2))
+                if (!tmpJson.renameTo(jsonFile)) {
+                    tmpJson.copyTo(jsonFile, overwrite = true)
+                    tmpJson.delete()
+                }
+                pruneIfNeeded(dir)
+            }.onFailure { t ->
+                Diag.warn(TAG, "recordCapture failed: ${t.message}")
+            }
+        }
+    }
+
+    /** Flags an existing vault record as manually corrected (Priority-1 hard example). */
+    fun recordManualCorrection(
+        pageId: String,
+        origWidth: Int,
+        origHeight: Int,
+        correctedQuad: Quad
+    ) {
+        if (pageId.isBlank() || origWidth <= 0 || origHeight <= 0) return
+        synchronized(lock) {
+            runCatching {
+                val dir = vaultDir() ?: return
+                val jsonFile = File(dir, "$pageId.json")
+                if (!jsonFile.isFile) return
+                val obj = JSONObject(jsonFile.readText())
+                val quadNorm = quadToNormJson(correctedQuad, origWidth.toFloat(), origHeight.toFloat())
+                obj.put("manually_corrected", true)
+                obj.put("final_quad_norm", quadNorm)
+                obj.put("corrected_at_ms", System.currentTimeMillis())
+                val tmpJson = File(dir, "$pageId.json.tmp")
+                tmpJson.writeText(obj.toString(2))
+                if (!tmpJson.renameTo(jsonFile)) {
+                    tmpJson.copyTo(jsonFile, overwrite = true)
+                    tmpJson.delete()
+                }
+            }.onFailure { t ->
+                Diag.warn(TAG, "recordManualCorrection failed: ${t.message}")
+            }
+        }
+    }
+
+    private fun pruneIfNeeded(dir: File) {
+        val jsons = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return
+        if (jsons.size <= MAX_VAULT_ITEMS) return
+        val sorted = jsons.sortedBy { it.lastModified() }
+        val dropCount = sorted.size - MAX_VAULT_ITEMS
+        for (i in 0 until dropCount) {
+            val jf = sorted[i]
+            val stem = jf.name.removeSuffix(".json")
+            runCatching { jf.delete() }
+            runCatching { File(dir, "$stem.jpg").delete() }
+        }
+    }
+
+    private fun quadToNormJson(quad: Quad, w: Float, h: Float): JSONArray {
+        val arr = JSONArray()
+        for (p in quad.points) {
+            val pair = JSONArray()
+            pair.put((p.x / w).coerceIn(0f, 1f).toDouble())
+            pair.put((p.y / h).coerceIn(0f, 1f).toDouble())
+            arr.put(pair)
+        }
+        return arr
+    }
+
+    companion object {
+        private const val TAG = "TrainingVault"
+        const val VAULT_DIR_NAME = "training_vault"
+        private const val MAX_LONG_EDGE = 2048
+        private const val JPEG_QUALITY = 92
+        private const val MAX_VAULT_ITEMS = 1000
+    }
+}

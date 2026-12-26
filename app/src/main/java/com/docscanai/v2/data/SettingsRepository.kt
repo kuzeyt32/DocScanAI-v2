@@ -27,6 +27,7 @@ class SettingsRepository(private val context: Context) {
         val ENHANCEMENT_MODE = stringPreferencesKey("enhancement_mode")
         val AUTO_CAPTURE_ENABLED = booleanPreferencesKey("auto_capture_enabled")
         val NEURAL_PROCESSING_ENABLED = booleanPreferencesKey("neural_processing_enabled")
+        val TRAINING_VAULT_ENABLED = booleanPreferencesKey("training_vault_enabled")
     }
 
     private val prefsFlow: Flow<Preferences> = context.docScanV2DataStore.data.catch { e ->
@@ -45,6 +46,9 @@ class SettingsRepository(private val context: Context) {
     val neuralProcessingEnabled: Flow<Boolean> =
         prefsFlow.map { it[Keys.NEURAL_PROCESSING_ENABLED] ?: true }
 
+    val trainingVaultEnabled: Flow<Boolean> =
+        prefsFlow.map { it[Keys.TRAINING_VAULT_ENABLED] ?: true }
+
     suspend fun setFirstLaunchCompleted(completed: Boolean) {
         context.docScanV2DataStore.edit { it[Keys.FIRST_LAUNCH_COMPLETED] = completed }
     }
@@ -59,5 +63,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setNeuralProcessingEnabled(enabled: Boolean) {
         context.docScanV2DataStore.edit { it[Keys.NEURAL_PROCESSING_ENABLED] = enabled }
+    }
+
+    suspend fun setTrainingVaultEnabled(enabled: Boolean) {
+        context.docScanV2DataStore.edit { it[Keys.TRAINING_VAULT_ENABLED] = enabled }
     }
 }

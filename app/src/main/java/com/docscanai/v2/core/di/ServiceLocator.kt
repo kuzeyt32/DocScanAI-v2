@@ -7,6 +7,7 @@ import com.docscanai.v2.core.util.Diag
 import com.docscanai.v2.data.ScanSessionRepository
 import com.docscanai.v2.data.SessionStore
 import com.docscanai.v2.data.SettingsRepository
+import com.docscanai.v2.data.TrainingVault
 import com.docscanai.v2.detection.DocumentPresenceGate
 import com.docscanai.v2.detection.FairScanPageDetector
 import com.docscanai.v2.detection.PageDetector
@@ -45,6 +46,9 @@ object ServiceLocator {
     @Volatile
     var neuralProcessingEnabled: Boolean = true
 
+    @Volatile
+    var trainingVaultEnabled: Boolean = true
+
     fun init(context: Context) {
         applicationContext = context.applicationContext
     }
@@ -75,6 +79,7 @@ object ServiceLocator {
     val frameDispatcher: CoroutineDispatcher by lazy { frameExecutor.asCoroutineDispatcher() }
 
     val settingsRepository: SettingsRepository by lazy { SettingsRepository(requireContext()) }
+    val trainingVault: TrainingVault by lazy { TrainingVault(requireContext()) }
     val sessionStore: SessionStore by lazy { SessionStore(requireContext()) }
     val scanSessionRepository: ScanSessionRepository by lazy { ScanSessionRepository(sessionStore) }
     val pdfExporter: PdfExporter by lazy { AndroidPdfExporter(requireContext()) }

@@ -1,9 +1,11 @@
 package com.docscanai.v2.ui.session
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.docscanai.v2.capture.CaptureTelemetry
 import com.docscanai.v2.capture.ScanPipeline
 import com.docscanai.v2.core.di.ServiceLocator
 import com.docscanai.v2.core.util.BitmapUtils
@@ -70,6 +72,11 @@ class ScanSessionViewModel(
             withContext(Dispatchers.IO) {
                 runCatching { pipeline.pruneOrphanSessions(repository.document.value.sessionId) }
             }
+            launch {
+                settingsRepository.trainingVaultEnabled.collect { enabled ->
+                    ServiceLocator.trainingVaultEnabled = enabled
+                }
+            }
             settingsRepository.enhancementMode.collect { mode ->
                 if (mode != repository.document.value.enhancementMode) {
                     repository.setEnhancementMode(mode)
@@ -99,12 +106,14 @@ class ScanSessionViewModel(
         runCatching { ServiceLocator.logModelPresence() }
         viewModelScope.launch(start = CoroutineStart.ATOMIC) {
             var result: ScannedPage? = null
+            var telemetry = CaptureTelemetry()
             try {
                 val page = pipeline.process(
                     sessionId = session.sessionId,
                     source = source,
                     manualQuadOverride = manualQuadOverride,
-                    enhancement = settings
+                    enhancement = settings,
+                    onTelemetry = { telemetry = it }
                 )
                 if (repository.document.value.sessionId != session.sessionId) {
                     withContext(Dispatchers.IO) {
@@ -113,6 +122,20 @@ class ScanSessionViewModel(
                         }
                     }
                 } else {
+                    if (ServiceLocator.trainingVaultEnabled) {
+                        withContext(Dispatchers.IO) {
+                            ServiceLocator.trainingVault.recordCapture(
+                                pageId = page.id,
+                                sessionId = session.sessionId,
+                                rawBitmap = source,
+                                enhancementMode = settings.mode.id,
+                                modelQuad = page.corners ?: BitmapUtils.fullFrameQuad(source.width, source.height),
+                                maskScore = telemetry.maskScore,
+                                outsideMean = telemetry.outsideMean,
+                                provenance = telemetry.provenance
+                            )
+                        }
+                    }
                     repository.addPage(page)
                     repository.persist()
                     Diag.log("ViewModel", "enqueueCapture done page=${page.id.take(8)} in ${System.currentTimeMillis() - start}ms")
@@ -140,11 +163,13 @@ class ScanSessionViewModel(
         return try {
             val session = repository.document.value
             val settings = PageEnhanceSettings(mode = session.enhancementMode)
+            var telemetry = CaptureTelemetry()
             val page = pipeline.process(
                 sessionId = session.sessionId,
                 source = source,
                 manualQuadOverride = manualQuadOverride,
-                enhancement = settings
+                enhancement = settings,
+                onTelemetry = { telemetry = it }
             )
             if (repository.document.value.sessionId != session.sessionId) {
                 withContext(Dispatchers.IO) {
@@ -153,6 +178,20 @@ class ScanSessionViewModel(
                     }
                 }
                 return null
+            }
+            if (ServiceLocator.trainingVaultEnabled) {
+                withContext(Dispatchers.IO) {
+                    ServiceLocator.trainingVault.recordCapture(
+                        pageId = page.id,
+                        sessionId = session.sessionId,
+                        rawBitmap = source,
+                        enhancementMode = settings.mode.id,
+                        modelQuad = page.corners ?: BitmapUtils.fullFrameQuad(source.width, source.height),
+                        maskScore = telemetry.maskScore,
+                        outsideMean = telemetry.outsideMean,
+                        provenance = telemetry.provenance
+                    )
+                }
             }
             repository.addPage(page)
             repository.persist()
@@ -185,13 +224,29 @@ class ScanSessionViewModel(
     suspend fun reCropWithCorners(pageId: String, corners: Quad): ScannedPage? {
         val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
         val targetMode = if (page.enhancement.mode == EnhancementMode.UNCUT) EnhancementMode.ORIGINAL else page.enhancement.mode
-        return reprocessPage(
+        val updated = reprocessPage(
             pageId = pageId,
             targetMode = targetMode,
             quadOverride = corners,
             updateCornersFromResult = false,
             errorPrefix = "Re-crop failed."
         )
+        if (updated != null && ServiceLocator.trainingVaultEnabled) {
+            withContext(Dispatchers.IO) {
+                val rawPath = page.rawFile ?: page.imageFile
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(rawPath, opts)
+                if (opts.outWidth > 0 && opts.outHeight > 0) {
+                    ServiceLocator.trainingVault.recordManualCorrection(
+                        pageId = pageId,
+                        origWidth = opts.outWidth,
+                        origHeight = opts.outHeight,
+                        correctedQuad = corners
+                    )
+                }
+            }
+        }
+        return updated
     }
 
     /**

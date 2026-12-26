@@ -26,6 +26,12 @@ import kotlinx.coroutines.withContext
 
 enum class PipelineStage { IDLE, DETECTING, WARPING, ENHANCING, STORING, DONE, FAILED }
 
+data class CaptureTelemetry(
+    val maskScore: Double = 0.0,
+    val outsideMean: Double = 0.0,
+    val provenance: String = "UNKNOWN"
+)
+
 /**
  * Clean DocScan AI v2 still processing pipeline:
  *   full-still FairScan detect (or explicit `manualQuadOverride`) -> full-res source (<=4096 px)
@@ -49,7 +55,8 @@ class ScanPipeline(
         manualQuadOverride: Quad? = null,
         enhancement: PageEnhanceSettings,
         saveRaw: Boolean = true,
-        onStage: ((PipelineStage) -> Unit)? = null
+        onStage: ((PipelineStage) -> Unit)? = null,
+        onTelemetry: ((CaptureTelemetry) -> Unit)? = null
     ): ScannedPage = withContext(dispatcher) {
         val pageId = UUID.randomUUID().toString()
         val dir = sessionDir(sessionId)
@@ -86,6 +93,7 @@ class ScanPipeline(
             if (manualQuadOverride != null) {
                 detectedOk = true
                 effectiveQuad = manualQuadOverride
+                runCatching { onTelemetry?.invoke(CaptureTelemetry(provenance = "MANUAL")) }
                 Diag.stageExit("Detect", 0L, "manualQuadOverride=true")
             } else {
                 val detection = try {
@@ -108,6 +116,15 @@ class ScanPipeline(
                 val passed = detectedRaw != null && (gate == null || gate.passed)
                 detectedOk = passed
                 effectiveQuad = if (passed) detectedRaw!! else BitmapUtils.fullFrameQuad(source.width, source.height)
+                runCatching {
+                    onTelemetry?.invoke(
+                        CaptureTelemetry(
+                            maskScore = detection?.maskScore ?: 0.0,
+                            outsideMean = detection?.outsideMean ?: 0.0,
+                            provenance = detection?.provenance?.name ?: "NONE"
+                        )
+                    )
+                }
                 Diag.stageExit(
                     "Detect",
                     System.currentTimeMillis() - detectStart,

@@ -193,6 +193,8 @@ private fun CameraContent(
         .collectAsStateWithLifecycle(initialValue = true)
     val aiEnabled by ServiceLocator.settingsRepository.neuralProcessingEnabled
         .collectAsStateWithLifecycle(initialValue = true)
+    val vaultEnabled by ServiceLocator.settingsRepository.trainingVaultEnabled
+        .collectAsStateWithLifecycle(initialValue = true)
 
     LaunchedEffect(aiEnabled) {
         if (aiEnabled) ServiceLocator.warmFairScanModel()
@@ -350,6 +352,14 @@ private fun CameraContent(
                 ServiceLocator.neuralProcessingEnabled = next
                 scope.launch {
                     runCatching { ServiceLocator.settingsRepository.setNeuralProcessingEnabled(next) }
+                }
+            },
+            vaultEnabled = vaultEnabled,
+            onToggleVault = {
+                val next = !vaultEnabled
+                ServiceLocator.trainingVaultEnabled = next
+                scope.launch {
+                    runCatching { ServiceLocator.settingsRepository.setTrainingVaultEnabled(next) }
                 }
             },
             modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding()
@@ -556,6 +566,8 @@ private fun TopControls(
     onOpenLibrary: () -> Unit,
     aiEnabled: Boolean,
     onToggleAi: () -> Unit,
+    vaultEnabled: Boolean,
+    onToggleVault: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Row(
@@ -571,7 +583,19 @@ private fun TopControls(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
             )
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = if (vaultEnabled) Color(0xFF1F6E43).copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.45f),
+                modifier = Modifier.clickable { onToggleVault() }
+            ) {
+                Text(
+                    text = if (vaultEnabled) "Vault: On" else "Vault: Off",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = if (aiEnabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.45f),
@@ -584,7 +608,6 @@ private fun TopControls(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                 )
             }
-            Spacer(Modifier.width(4.dp))
             IconButton(onClick = onOpenLibrary) {
                 Icon(Icons.Filled.Collections, contentDescription = "Library", tint = Color.White)
             }
