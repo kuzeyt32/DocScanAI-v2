@@ -141,7 +141,7 @@ object ServiceLocator {
         ) ?: return null
         return try {
             OnnxModel.load(staticFastCpuFactory, file)?.also {
-                Diag.log(TAG, "Stage-2 512 W16 ONNX loaded bytes=${file.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
+                Diag.log(TAG, "Stage-2 W16 ONNX loaded bytes=${file.length()} shape=${it.inputShape?.contentToString()} inputs=${it.inputNames} outputs=${it.outputNames}")
             }
         } catch (t: Throwable) {
             Diag.logThrowable(TAG, t)

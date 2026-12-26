@@ -80,10 +80,10 @@ class ModelRegistry {
         const val BUNDLED_FAIRSCAN_DIR = "fairscan_v12_fp32"
         const val BUNDLED_FAIRSCAN_FILE_NAME = "fairscan_v1.2.0_fp32.onnx"
 
-        /** Bundled Stage-2 ConvNeXt-Nano FPN W16 ONNX (512x512 capture-only segmenter). */
-        const val BUNDLED_STAGE2_ASSET_PATH = "models/stage2_convnext_nano_512_w16.onnx"
-        const val BUNDLED_STAGE2_DIR = "stage2_convnext_nano_512_w16"
-        const val BUNDLED_STAGE2_FILE_NAME = "stage2_convnext_nano_512_w16.onnx"
+        /** Bundled Stage-2 ConvNeXt-Small FPN W16 ONNX (640x640 capture-only segmenter). */
+        const val BUNDLED_STAGE2_ASSET_PATH = "models/stage2_convnext_small_640_w16.onnx"
+        const val BUNDLED_STAGE2_DIR = "stage2_convnext_small_640_w16"
+        const val BUNDLED_STAGE2_FILE_NAME = "stage2_convnext_small_640_w16.onnx"
 
         /** Bundled MobileCLIP2-S0 W16 vision encoder + precomputed prompt bank (doc presence gate). */
         const val BUNDLED_DOC_GATE_ASSET_PATH = "models/mobileclip2_s0_vision_w16.onnx"

@@ -376,7 +376,9 @@ def main() -> int:
         return 0
 
     fs_path = MODELS_DIR / "fairscan_v1.2.0_fp32.onnx"
-    s2_path = MODELS_DIR / "stage2_convnext_nano_512_w16.onnx"
+    s2_640 = MODELS_DIR / "stage2_convnext_small_640_w16.onnx"
+    s2_512 = MODELS_DIR / "stage2_convnext_nano_512_w16.onnx"
+    s2_path = s2_640 if s2_640.is_file() else s2_512
     dg_path = MODELS_DIR / "mobileclip2_s0_vision_w16.onnx"
     pb_path = MODELS_DIR / "doc_gate_prompts_v1.bin"
     for p in (fs_path, dg_path, pb_path):
@@ -397,6 +399,11 @@ def main() -> int:
     fs_out = "probs" if any(o.name == "probs" for o in fs_sess.get_outputs()) else fs_sess.get_outputs()[0].name
     s2_in = s2_sess.get_inputs()[0].name if s2_sess is not None else ""
     s2_out = ("probs" if any(o.name == "probs" for o in s2_sess.get_outputs()) else s2_sess.get_outputs()[0].name) if s2_sess is not None else ""
+    s2_size = (
+        int(s2_sess.get_inputs()[0].shape[2])
+        if s2_sess is not None and len(s2_sess.get_inputs()[0].shape) == 4 and isinstance(s2_sess.get_inputs()[0].shape[2], int)
+        else 512
+    )
     dg_in = dg_sess.get_inputs()[0].name
     dg_out = "image_embeds" if any(o.name == "image_embeds" for o in dg_sess.get_outputs()) else dg_sess.get_outputs()[0].name
 
@@ -437,7 +444,7 @@ def main() -> int:
             if crop_report["mask_iou"] < min_iou:
                 failures.append(f"mask_iou={crop_report['mask_iou']:.4f} < min={min_iou:.4f}")
             if s2_sess is not None:
-                s2_crop_report = eval_fairscan_crop(s2_sess, s2_in, s2_out, bgr, img_size=512)
+                s2_crop_report = eval_fairscan_crop(s2_sess, s2_in, s2_out, bgr, img_size=s2_size)
                 if not s2_crop_report["found"] or not s2_crop_report["convex"]:
                     failures.append(f"stage2 invalid crop quad: {s2_crop_report}")
                 if s2_crop_report["mask_iou"] < min_iou:
@@ -449,7 +456,7 @@ def main() -> int:
         margins = [rot_reports[str(d)]["top2_margin"] for d in (0, 90, 180, 270)]
         crop_str = f" maskIoU={crop_report['mask_iou']:.4f} softIoU={crop_report['soft_iou']:.4f}" if crop_report else ""
         if s2_crop_report:
-            crop_str += f" | s2_512 maskIoU={s2_crop_report['mask_iou']:.4f} softIoU={s2_crop_report['soft_iou']:.4f}"
+            crop_str += f" | s2_{s2_size} maskIoU={s2_crop_report['mask_iou']:.4f} softIoU={s2_crop_report['soft_iou']:.4f}"
         status = "PASS" if passed else "FAIL"
         print(f"[{status}] {cid:30s} top2(0/90/180/270)={margins}{crop_str}")
         for f in failures:
