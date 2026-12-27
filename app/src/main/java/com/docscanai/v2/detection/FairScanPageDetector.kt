@@ -67,7 +67,7 @@ class FairScanPageDetector(
         }
 
         if (model != null) {
-            return detectWithSegmentationModel(model, INPUT_SIZE, "fairscan", bitmap, startMs, fastLive)
+            return detectWithSegmentationModel(model, INPUT_SIZE, "live256", bitmap, startMs, fastLive)
         }
 
         if (stage2Model != null) {
@@ -120,11 +120,29 @@ class FairScanPageDetector(
             } else {
                 model.outputNames.firstOrNull()
             }
-            val probs = model.runFloat(
-                buffer,
-                longArrayOf(1L, 3L, inputSize.toLong(), inputSize.toLong()),
-                outputName = outputName
-            ) ?: return null
+            val inputShape = longArrayOf(1L, 3L, inputSize.toLong(), inputSize.toLong())
+            val isDualHead = outputName != null && model.outputNames.contains(DOC_PROB_OUTPUT_NAME)
+            val probs: FloatArray
+            val docProb: Float?
+            if (isDualHead) {
+                val outs = model.runFloats(
+                    buffer,
+                    inputShape,
+                    listOf(outputName!!, DOC_PROB_OUTPUT_NAME)
+                ) ?: return null
+                probs = outs[outputName] ?: return null
+                docProb = outs[DOC_PROB_OUTPUT_NAME]
+                    ?.firstOrNull()
+                    ?.takeIf { it.isFinite() }
+                    ?.coerceIn(0f, 1f)
+            } else {
+                probs = model.runFloat(
+                    buffer,
+                    inputShape,
+                    outputName = outputName
+                ) ?: return null
+                docProb = null
+            }
 
             val plane = inputSize * inputSize
             if (probs.size != plane) {
@@ -138,7 +156,7 @@ class FairScanPageDetector(
                 }
             }
 
-            val extracted = FairScanMaskQuadExtractor.extract(
+            val extracted = MaskQuadExtractor.extract(
                 probs = probs,
                 mw = inputSize,
                 mh = inputSize,
@@ -148,16 +166,18 @@ class FairScanPageDetector(
             ) ?: return null
 
             val elapsed = System.currentTimeMillis() - startMs
+            val docStr = docProb?.let { String.format(java.util.Locale.US, " docProb=%.3f", it) } ?: ""
             Diag.log(
                 TAG,
                 String.format(
                     java.util.Locale.US,
-                    "%s ok ms=%d maskScore=%.3f outside=%.3f gap=%.3f",
+                    "%s ok ms=%d maskScore=%.3f outside=%.3f gap=%.3f%s",
                     label,
                     elapsed,
                     extracted.maskScore,
                     extracted.outsideMean,
-                    extracted.maskScore - extracted.outsideMean
+                    extracted.maskScore - extracted.outsideMean,
+                    docStr
                 )
             )
             DetectionResult(
@@ -165,7 +185,8 @@ class FairScanPageDetector(
                 maskScore = extracted.maskScore,
                 outsideMean = extracted.outsideMean,
                 provenance = QuadProvenance.SEGMENTATION_MODEL,
-                sagitta = extracted.sagitta
+                sagitta = extracted.sagitta,
+                docProb = docProb
             )
         } catch (t: Throwable) {
             Diag.logThrowable(TAG, t)
@@ -204,7 +225,7 @@ class FairScanPageDetector(
             Imgproc.findContours(dilated, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
 
             val minArea = 0.08 * sw * sh
-            var bestQuad: Array<FairScanMaskQuadExtractor.Vec2>? = null
+            var bestQuad: Array<QuadGeometry.Vec2>? = null
             var bestArea = 0.0
             for (c in contours) {
                 val area = abs(Imgproc.contourArea(c))
@@ -216,10 +237,10 @@ class FairScanPageDetector(
                     Imgproc.approxPolyDP(c2f, approx, 0.02 * peri, true)
                     val pts = approx.toArray()
                     if (pts.size == 4) {
-                        val v = FairScanMaskQuadExtractor.orderQuadCw(
-                            Array(4) { i -> FairScanMaskQuadExtractor.Vec2(pts[i].x / scale, pts[i].y / scale) }
+                        val v = QuadGeometry.orderQuadCw(
+                            Array(4) { i -> QuadGeometry.Vec2(pts[i].x / scale, pts[i].y / scale) }
                         )
-                        if (FairScanMaskQuadExtractor.isConvexQuad(v)) {
+                        if (QuadGeometry.isConvexQuad(v)) {
                             bestArea = area
                             bestQuad = v
                         }
@@ -259,6 +280,7 @@ class FairScanPageDetector(
         const val INPUT_SIZE = RgbTensorPrep.INPUT_SIZE
         const val STAGE2_INPUT_SIZE = 512
         private const val OUTPUT_NAME = "probs"
+        private const val DOC_PROB_OUTPUT_NAME = "doc_prob"
         private const val CLASSICAL_WORK_EDGE = 512
 
         // Exact ImageNet RGB normalization from FairScan train.py (Albumentations default).

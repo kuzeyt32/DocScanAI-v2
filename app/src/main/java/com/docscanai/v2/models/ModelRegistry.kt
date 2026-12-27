@@ -33,10 +33,11 @@ data class ModelSpec(
 /**
  * Clean DocScan AI v2 model registry.
  *
- * Page detection (**FairScan v1.2.0 FP32 ONNX**, GPL-3.0) is **bundled directly in APK assets**
- * under `assets/models/fairscan_v1.2.0_fp32.onnx`, so detection works offline out of the box.
- * Only **UVDoc 45x31 grid dewarp** (~31.8 MB, Apache-2.0) is offered as an optional one-time
- * download for curved-page flattening.
+ * Page detection uses the bundled **256×256 Dual-Head Live Student W16 ONNX** (`Apache-2.0`,
+ * `probs` + `doc_prob`) under `assets/models/live_student_256_w16.onnx` plus the bundled
+ * **Stage-2 ConvNeXt-Small 640 W16 ONNX** for high-accuracy capture refinement, so detection works
+ * offline out of the box. Only **UVDoc 45x31 grid dewarp** (~31.8 MB, Apache-2.0) is offered as
+ * an optional one-time download for curved-page flattening.
  */
 class ModelRegistry {
 
@@ -75,7 +76,12 @@ class ModelRegistry {
     val downloadableSpecs: List<ModelSpec> = models.filter { it.userFacing }
 
     companion object {
-        /** Bundled FairScan v1.2.0 FP32 ONNX asset contract (fast 256x256 live preview + fallback). */
+        /** Bundled Dual-Head 256x256 Live Student W16 ONNX (`probs` + `doc_prob`, pure XNNPACK). */
+        const val BUNDLED_LIVE_STUDENT_ASSET_PATH = "models/live_student_256_w16.onnx"
+        const val BUNDLED_LIVE_STUDENT_DIR = "live_student_256_w16"
+        const val BUNDLED_LIVE_STUDENT_FILE_NAME = "live_student_256_w16.onnx"
+
+        /** Bundled FairScan v1.2.0 FP32 ONNX asset contract (legacy fallback if live student absent). */
         const val BUNDLED_FAIRSCAN_ASSET_PATH = "models/fairscan_v1.2.0_fp32.onnx"
         const val BUNDLED_FAIRSCAN_DIR = "fairscan_v12_fp32"
         const val BUNDLED_FAIRSCAN_FILE_NAME = "fairscan_v1.2.0_fp32.onnx"

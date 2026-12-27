@@ -66,7 +66,7 @@ import com.docscanai.v2.capture.PreviewFrameMapping
 import com.docscanai.v2.data.EnhancementMode
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
-import com.docscanai.v2.detection.FairScanMaskQuadExtractor
+import com.docscanai.v2.detection.QuadGeometry
 import com.docscanai.v2.ui.session.ScanSessionViewModel
 import java.io.File
 import kotlin.math.hypot
@@ -295,15 +295,15 @@ fun PageEditScreen(
                     Button(
                         enabled = !busy && draftCorners.size == 4,
                         onClick = {
-                            val ordered = FairScanMaskQuadExtractor.orderQuadCw(
+                            val ordered = QuadGeometry.orderQuadCw(
                                 Array(4) { i ->
-                                    FairScanMaskQuadExtractor.Vec2(
+                                    QuadGeometry.Vec2(
                                         draftCorners[i].x.toDouble(),
                                         draftCorners[i].y.toDouble()
                                     )
                                 }
                             )
-                            if (!FairScanMaskQuadExtractor.isConvexQuad(ordered)) {
+                            if (!QuadGeometry.isConvexQuad(ordered)) {
                                 cropError = "Corners must form a convex quadrilateral."
                                 return@Button
                             }

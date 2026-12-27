@@ -160,7 +160,24 @@ class FrameAnalyzer(
                     var gateScore = 0.0
 
                     if (rawQuad != null) {
-                        if (documentPresenceGate == null || detection.provenance != QuadProvenance.SEGMENTATION_MODEL) {
+                        val builtInDocProb = detection.docProb
+                        if (detection.provenance == QuadProvenance.SEGMENTATION_MODEL && builtInDocProb != null) {
+                            val baseGate = PagePlausibility.evaluate(
+                                working,
+                                rawQuad,
+                                "live",
+                                detection,
+                                runContentAnalysis = false
+                            )
+                            gateScore = baseGate.score
+                            if (baseGate.passed) {
+                                val (liveOk, autoOk) = evaluateDualHeadGate(builtInDocProb, detection.maskScore)
+                                if (liveOk) {
+                                    accepted = rawQuad
+                                    autoEligible = autoOk
+                                }
+                            }
+                        } else if (documentPresenceGate == null || detection.provenance != QuadProvenance.SEGMENTATION_MODEL) {
                             val gate = PagePlausibility.evaluate(
                                 working,
                                 rawQuad,
@@ -341,12 +358,23 @@ class FrameAnalyzer(
         )
     }
 
-    private companion object {
-        const val SIG_EDGE = 24
-        const val MOTION_SKIP_MAD = 0.045
-        const val MOTION_LOG_INTERVAL_MS = 1000L
-        const val DOC_GATE_CACHE_MS = 300L
+    companion object {
+        private const val SIG_EDGE = 24
+        private const val MOTION_SKIP_MAD = 0.045
+        private const val MOTION_LOG_INTERVAL_MS = 1000L
+        private const val DOC_GATE_CACHE_MS = 300L
         const val DOC_GATE_REUSE_MAD = 0.035
         const val DOC_GATE_MASK_AUTO_MIN = 0.72
+        const val LIVE_DOC_PROB_THRESHOLD = 0.45f
+        const val AUTO_DOC_PROB_THRESHOLD = 0.55f
+
+        /** Pure threshold evaluator for the Dual-Head Live Student `doc_prob` head. */
+        internal fun evaluateDualHeadGate(docProb: Float, maskScore: Double): Pair<Boolean, Boolean> {
+            val livePass = docProb >= LIVE_DOC_PROB_THRESHOLD
+            val autoPass = livePass &&
+                docProb >= AUTO_DOC_PROB_THRESHOLD &&
+                maskScore >= DOC_GATE_MASK_AUTO_MIN
+            return livePass to autoPass
+        }
     }
 }

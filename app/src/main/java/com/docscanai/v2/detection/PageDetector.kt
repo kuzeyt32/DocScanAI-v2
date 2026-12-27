@@ -6,7 +6,7 @@ import com.docscanai.v2.data.Quad
 
 /** Provenance of a returned page boundary quad. */
 enum class QuadProvenance {
-    /** Bundled FairScan v1.2.0 segmentation model + ContourOrientation extractor. */
+    /** Bundled segmentation model + clean-room Apache-2.0 MaskQuadExtractor. */
     SEGMENTATION_MODEL,
 
     /** Lightweight classical OpenCV edge/contour fallback (used when AI toggle is OFF). */
@@ -28,7 +28,8 @@ data class DetectionResult(
     val maskScore: Double = 0.0,
     val outsideMean: Double = 0.0,
     val provenance: QuadProvenance = QuadProvenance.UNKNOWN,
-    val sagitta: PageSagitta = PageSagitta.ZERO
+    val sagitta: PageSagitta = PageSagitta.ZERO,
+    val docProb: Float? = null
 )
 
 /** Detects a single smart document boundary ([Quad]) in an upright bitmap. */

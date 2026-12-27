@@ -31,9 +31,11 @@ MANIFEST_PATH = VAULT_DIR / "manifest.json"
 MODELS_DIR = REPO_ROOT / "app" / "src" / "main" / "assets" / "models"
 OUT_JSON = REPO_ROOT / "eval_out" / "field_regressions" / "latest.json"
 
-# Exact Kotlin thresholds from DocumentPresenceGate.kt
+# Exact Kotlin thresholds from DocumentPresenceGate.kt (legacy) & FrameAnalyzer.kt (dual-head)
 LIVE_PASS_MARGIN = -0.015
 AUTO_CAPTURE_MARGIN = 0.005
+LIVE_DOC_PROB_THRESHOLD = 0.45
+AUTO_DOC_PROB_THRESHOLD = 0.55
 
 # Exact ImageNet RGB normalization from FairScanPageDetector.kt
 FS_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
@@ -370,33 +372,53 @@ def eval_fairscan_crop(
     }
 
 
+def dual_head_doc_score(
+    sess: ort.InferenceSession,
+    in_name: str,
+    probs_out: str,
+    doc_out: str,
+    bgr: np.ndarray,
+    img_size: int = 256,
+) -> dict[str, Any]:
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    resized = cv2.resize(rgb, (img_size, img_size), interpolation=cv2.INTER_AREA).astype(np.float32)
+    norm = (resized - FS_MEAN) / FS_STD
+    inp = np.ascontiguousarray(np.transpose(norm, (2, 0, 1))[None, ...], dtype=np.float32)
+    outs = sess.run([probs_out, doc_out], {in_name: inp})
+    doc_prob = float(np.clip(np.asarray(outs[1]).reshape(-1)[0], 0.0, 1.0))
+    return {
+        "doc_prob": round(doc_prob, 5),
+        "live_pass": doc_prob >= LIVE_DOC_PROB_THRESHOLD,
+        "auto_pass": doc_prob >= AUTO_DOC_PROB_THRESHOLD,
+    }
+
+
 def main() -> int:
     if not MANIFEST_PATH.is_file():
         print(f"No private field-regression vault found at {MANIFEST_PATH} — skipping cleanly.")
         return 0
 
+    live_path = MODELS_DIR / "live_student_256_w16.onnx"
     fs_path = MODELS_DIR / "fairscan_v1.2.0_fp32.onnx"
     s2_640 = MODELS_DIR / "stage2_convnext_small_640_w16.onnx"
     s2_512 = MODELS_DIR / "stage2_convnext_nano_512_w16.onnx"
     s2_path = s2_640 if s2_640.is_file() else s2_512
     dg_path = MODELS_DIR / "mobileclip2_s0_vision_w16.onnx"
     pb_path = MODELS_DIR / "doc_gate_prompts_v1.bin"
-    for p in (fs_path, dg_path, pb_path):
-        if not p.is_file():
-            print(f"ERROR: Missing bundled asset: {p}", file=sys.stderr)
-            return 1
+
+    use_dual_head = live_path.is_file()
+    if not use_dual_head:
+        for p in (fs_path, dg_path, pb_path):
+            if not p.is_file():
+                print(f"ERROR: Missing bundled asset: {p}", file=sys.stderr)
+                return 1
 
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    pos_prompts, neg_prompts, dim = load_prompt_bank(pb_path)
 
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 4
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    fs_sess = ort.InferenceSession(str(fs_path), sess_options=opts, providers=["CPUExecutionProvider"])
     s2_sess = ort.InferenceSession(str(s2_path), sess_options=opts, providers=["CPUExecutionProvider"]) if s2_path.is_file() else None
-    dg_sess = ort.InferenceSession(str(dg_path), sess_options=opts, providers=["CPUExecutionProvider"])
-    fs_in = fs_sess.get_inputs()[0].name
-    fs_out = "probs" if any(o.name == "probs" for o in fs_sess.get_outputs()) else fs_sess.get_outputs()[0].name
     s2_in = s2_sess.get_inputs()[0].name if s2_sess is not None else ""
     s2_out = ("probs" if any(o.name == "probs" for o in s2_sess.get_outputs()) else s2_sess.get_outputs()[0].name) if s2_sess is not None else ""
     s2_size = (
@@ -404,12 +426,32 @@ def main() -> int:
         if s2_sess is not None and len(s2_sess.get_inputs()[0].shape) == 4 and isinstance(s2_sess.get_inputs()[0].shape[2], int)
         else 512
     )
-    dg_in = dg_sess.get_inputs()[0].name
-    dg_out = "image_embeds" if any(o.name == "image_embeds" for o in dg_sess.get_outputs()) else dg_sess.get_outputs()[0].name
+
+    if use_dual_head:
+        fs_sess = ort.InferenceSession(str(live_path), sess_options=opts, providers=["CPUExecutionProvider"])
+        fs_in = fs_sess.get_inputs()[0].name
+        fs_out = "probs" if any(o.name == "probs" for o in fs_sess.get_outputs()) else fs_sess.get_outputs()[0].name
+        doc_out = "doc_prob"
+        dg_sess = None
+        dg_in = ""
+        dg_out = ""
+        pos_prompts = neg_prompts = None
+        dim = 0
+        mode_label = f"dual-head {live_path.name} (live>={LIVE_DOC_PROB_THRESHOLD}, auto>={AUTO_DOC_PROB_THRESHOLD})"
+    else:
+        pos_prompts, neg_prompts, dim = load_prompt_bank(pb_path)
+        fs_sess = ort.InferenceSession(str(fs_path), sess_options=opts, providers=["CPUExecutionProvider"])
+        dg_sess = ort.InferenceSession(str(dg_path), sess_options=opts, providers=["CPUExecutionProvider"])
+        fs_in = fs_sess.get_inputs()[0].name
+        fs_out = "probs" if any(o.name == "probs" for o in fs_sess.get_outputs()) else fs_sess.get_outputs()[0].name
+        doc_out = ""
+        dg_in = dg_sess.get_inputs()[0].name
+        dg_out = "image_embeds" if any(o.name == "image_embeds" for o in dg_sess.get_outputs()) else dg_sess.get_outputs()[0].name
+        mode_label = f"legacy {fs_path.name} + {dg_path.name}"
 
     all_ok = True
     results: list[dict[str, Any]] = []
-    print(f"=== DocScan AI v2 Field Regression Gate ({len(manifest['cases'])} cases) ===")
+    print(f"=== DocScan AI v2 Field Regression Gate ({len(manifest['cases'])} cases, {mode_label}) ===")
 
     for case in manifest["cases"]:
         cid = case["id"]
@@ -427,12 +469,17 @@ def main() -> int:
         rot_reports: dict[str, Any] = {}
         for deg in (0, 90, 180, 270):
             rot = bgr if deg == 0 else np.rot90(bgr, deg // 90)
-            dg = doc_gate_score(dg_sess, dg_in, dg_out, rot, pos_prompts, neg_prompts, dim)
+            if use_dual_head:
+                dg = dual_head_doc_score(fs_sess, fs_in, fs_out, doc_out, rot, img_size=256)
+                score_repr = f"docProb={dg['doc_prob']:.4f}"
+            else:
+                dg = doc_gate_score(dg_sess, dg_in, dg_out, rot, pos_prompts, neg_prompts, dim)
+                score_repr = f"top2={dg['top2_margin']:+.4f}"
             rot_reports[str(deg)] = dg
             if "doc_gate_live" in expect and dg["live_pass"] != bool(expect["doc_gate_live"]):
-                failures.append(f"rot={deg} live_pass={dg['live_pass']} != expect={expect['doc_gate_live']} (top2={dg['top2_margin']:+.4f})")
+                failures.append(f"rot={deg} live_pass={dg['live_pass']} != expect={expect['doc_gate_live']} ({score_repr})")
             if "doc_gate_auto" in expect and dg["auto_pass"] != bool(expect["doc_gate_auto"]):
-                failures.append(f"rot={deg} auto_pass={dg['auto_pass']} != expect={expect['doc_gate_auto']} (top2={dg['top2_margin']:+.4f})")
+                failures.append(f"rot={deg} auto_pass={dg['auto_pass']} != expect={expect['doc_gate_auto']} ({score_repr})")
 
         crop_report: dict[str, Any] | None = None
         s2_crop_report: dict[str, Any] | None = None
@@ -453,12 +500,17 @@ def main() -> int:
         passed = len(failures) == 0
         if not passed:
             all_ok = False
-        margins = [rot_reports[str(d)]["top2_margin"] for d in (0, 90, 180, 270)]
+        if use_dual_head:
+            scores = [rot_reports[str(d)]["doc_prob"] for d in (0, 90, 180, 270)]
+            score_label = f"docProb(0/90/180/270)={scores}"
+        else:
+            scores = [rot_reports[str(d)]["top2_margin"] for d in (0, 90, 180, 270)]
+            score_label = f"top2(0/90/180/270)={scores}"
         crop_str = f" maskIoU={crop_report['mask_iou']:.4f} softIoU={crop_report['soft_iou']:.4f}" if crop_report else ""
         if s2_crop_report:
             crop_str += f" | s2_{s2_size} maskIoU={s2_crop_report['mask_iou']:.4f} softIoU={s2_crop_report['soft_iou']:.4f}"
         status = "PASS" if passed else "FAIL"
-        print(f"[{status}] {cid:30s} top2(0/90/180/270)={margins}{crop_str}")
+        print(f"[{status}] {cid:30s} {score_label}{crop_str}")
         for f in failures:
             print(f"       -> {f}")
         results.append({

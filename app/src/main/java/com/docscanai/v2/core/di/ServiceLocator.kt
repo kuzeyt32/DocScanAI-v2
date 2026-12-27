@@ -112,6 +112,21 @@ object ServiceLocator {
 
     private fun createFairScanModel(): OnnxModel? {
         ensureOpenCv()
+        val liveFile = modelDownloadManager.ensureBundledModel(
+            assetPath = ModelRegistry.BUNDLED_LIVE_STUDENT_ASSET_PATH,
+            destDirName = ModelRegistry.BUNDLED_LIVE_STUDENT_DIR,
+            fileName = ModelRegistry.BUNDLED_LIVE_STUDENT_FILE_NAME
+        )
+        if (liveFile != null) {
+            return try {
+                OnnxModel.load(staticFastCpuFactory, liveFile)?.also {
+                    Diag.log(TAG, "LiveStudent 256 W16 ONNX loaded bytes=${liveFile.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
+                }
+            } catch (t: Throwable) {
+                Diag.logThrowable(TAG, t)
+                null
+            }
+        }
         val file = modelDownloadManager.ensureBundledModel(
             assetPath = ModelRegistry.BUNDLED_FAIRSCAN_ASSET_PATH,
             destDirName = ModelRegistry.BUNDLED_FAIRSCAN_DIR,
@@ -191,14 +206,26 @@ object ServiceLocator {
 
     val documentPresenceGate: DocumentPresenceGate by lazy {
         ensureOpenCv()
-        DocumentPresenceGate(requireContext()) { if (neuralProcessingEnabled) docGateModel else null }
+        DocumentPresenceGate(requireContext()) {
+            if (!neuralProcessingEnabled || fairScanModel?.outputNames?.contains("doc_prob") == true) {
+                null
+            } else {
+                docGateModel
+            }
+        }
     }
 
     suspend fun warmFairScanModel(): Long = withContext(frameDispatcher) {
         if (!neuralProcessingEnabled) return@withContext 0L
         val t0 = System.currentTimeMillis()
-        val fsOk = runCatching { fairScanModel != null }.getOrDefault(false)
+        val liveModel = runCatching { fairScanModel }.getOrNull()
+        val fsOk = liveModel != null
         val fsDt = System.currentTimeMillis() - t0
+        val hasBuiltInDocHead = liveModel?.outputNames?.contains("doc_prob") == true
+        if (hasBuiltInDocHead) {
+            Diag.log(TAG, "Prewarm liveStudent ok=$fsOk tookMs=${fsDt} | builtInDocHead=true (MobileCLIP2 skipped)")
+            return@withContext fsDt
+        }
         val t1 = System.currentTimeMillis()
         val dgOk = runCatching { docGateModel != null }.getOrDefault(false)
         val dgDt = System.currentTimeMillis() - t1
