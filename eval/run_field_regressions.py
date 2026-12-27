@@ -5,9 +5,9 @@ Local field-regression gate for DocScan AI v2.
 Evaluates every device-owner-reported real photo stored under the strictly private (git-ignored)
 `data_private/field_regressions/manifest.json` against the exact bundled ONNX assets under
 `app/src/main/assets/models/`:
-  - DocumentPresenceGate (MobileCLIP2-S0 W16 + doc_gate_prompts_v1.bin) across 0/90/180/270 deg
-  - FairScan v1.2.0 FP32 ONNX + Soft-IoU + cyclic wrap-merge + curved-edge/convex-hull extractor
-    for `positive_crop` cases
+  - LiveStudent 256 W16 dual-head ONNX (or legacy FairScan + MobileCLIP2-S0 W16)
+  - Clean-room Apache-2.0 MaskQuadExtractor (MEQ + IRLS Huber outer refit + asymmetric soft-IoU)
+    for `positive_crop` cases, matching `MaskQuadExtractor.kt` / `QuadGeometry.kt` on Android
 
 Outputs JSON report to `eval_out/field_regressions/latest.json` (git-ignored).
 Exits 0 iff all assertions pass, 1 on any regression.
@@ -40,8 +40,10 @@ AUTO_DOC_PROB_THRESHOLD = 0.55
 # Exact ImageNet RGB normalization from FairScanPageDetector.kt
 FS_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
 FS_STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
-CAPTURE_THRESHOLDS = (0.50, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95)
+CAPTURE_THRESHOLDS = (0.50, 0.70, 0.80, 0.90)
 MIN_AREA_RATIO = 0.02
+BOUNDS_MARGIN_FRAC = 0.05
+FN_PENALTY = 1.6
 
 
 def load_prompt_bank(path: Path) -> tuple[np.ndarray, np.ndarray, int]:
@@ -91,47 +93,47 @@ def doc_gate_score(
     }
 
 
-def _norm_angle(a: float) -> float:
-    while a <= -math.pi:
-        a += 2.0 * math.pi
-    while a > math.pi:
-        a -= 2.0 * math.pi
-    return a
+def _signed_area(pts: list[tuple[float, float]]) -> float:
+    if len(pts) < 3:
+        return 0.0
+    s = 0.0
+    n = len(pts)
+    for i in range(n):
+        a = pts[i]
+        b = pts[(i + 1) % n]
+        s += a[0] * b[1] - b[0] * a[1]
+    return 0.5 * s
 
 
-def _angle_diff(a: float, b: float) -> float:
-    return abs(_norm_angle(a - b))
+def _polygon_area(pts: list[tuple[float, float]]) -> float:
+    return abs(_signed_area(pts))
 
 
-def _angle_mean(a: float, b: float) -> float:
-    return math.atan2(math.sin(a) + math.sin(b), math.cos(a) + math.cos(b))
-
-
-def _fit_line(pts: list[tuple[float, float]]) -> tuple[float, float, float, float]:
-    cx = sum(p[0] for p in pts) / len(pts)
-    cy = sum(p[1] for p in pts) / len(pts)
-    xx = sum((p[0] - cx) ** 2 for p in pts)
-    xy = sum((p[0] - cx) * (p[1] - cy) for p in pts)
-    yy = sum((p[1] - cy) ** 2 for p in pts)
-    theta = 0.5 * math.atan2(2.0 * xy, xx - yy)
-    return (cx, cy, math.cos(theta), math.sin(theta))
-
-
-def _intersect_lines(l1: tuple[float, float, float, float], l2: tuple[float, float, float, float]) -> tuple[float, float] | None:
-    x1, y1 = l1[0], l1[1]
-    x2, y2 = x1 + l1[2], y1 + l1[3]
-    x3, y3 = l2[0], l2[1]
-    x4, y4 = x3 + l2[2], y3 + l2[3]
-    denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
-    if abs(denom) < 1e-6:
+def _intersect_rays(
+    p1: tuple[float, float],
+    d1: tuple[float, float],
+    p2: tuple[float, float],
+    d2: tuple[float, float],
+) -> tuple[float, float] | None:
+    det = d1[0] * d2[1] - d1[1] * d2[0]
+    if abs(det) < 1e-9:
         return None
-    det12 = x1 * y2 - y1 * x2
-    det34 = x3 * y4 - y3 * x4
-    px = (det12 * (x3 - x4) - (x1 - x2) * det34) / denom
-    py = (det12 * (y3 - y4) - (y1 - y2) * det34) / denom
-    if not (math.isfinite(px) and math.isfinite(py)):
+    t = ((p2[0] - p1[0]) * d2[1] - (p2[1] - p1[1]) * d2[0]) / det
+    return (p1[0] + t * d1[0], p1[1] + t * d1[1])
+
+
+def _intersect_normal_lines(
+    l1: tuple[float, float, float],
+    l2: tuple[float, float, float],
+) -> tuple[float, float] | None:
+    det = l1[0] * l2[1] - l1[1] * l2[0]
+    if abs(det) < 1e-9:
         return None
-    return (px, py)
+    x = (l1[2] * l2[1] - l2[2] * l1[1]) / det
+    y = (l1[0] * l2[2] - l2[0] * l1[2]) / det
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return (x, y)
 
 
 def _order_quad_cw(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -163,136 +165,252 @@ def _is_convex_quad(pts: list[tuple[float, float]]) -> bool:
     return pos == 4 or neg == 4
 
 
-def _biggest_contour(src_u8: np.ndarray) -> np.ndarray | None:
-    _, bw = cv2.threshold(src_u8, 128, 255, cv2.THRESH_BINARY)
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    cl = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, k)
-    op = cv2.morphologyEx(cl, cv2.MORPH_OPEN, k)
-    bl = cv2.GaussianBlur(op, (5, 5), 0)
-    ed = cv2.Canny(bl, 75, 200)
-    cnts, _ = cv2.findContours(ed, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+def _greedy_circumscribing_quad(hull_pts: list[tuple[float, float]]) -> list[tuple[float, float]] | None:
+    if len(hull_pts) < 4:
+        return None
+    if len(hull_pts) == 4:
+        return _order_quad_cw(hull_pts)
+    verts = list(hull_pts)
+    if _signed_area(verts) < 0.0:
+        verts.reverse()
+
+    while len(verts) > 4:
+        m = len(verts)
+        best_area = float("inf")
+        best_idx = -1
+        best_pt: tuple[float, float] | None = None
+        for i in range(m):
+            a = verts[(i - 1) % m]
+            b = verts[i]
+            c = verts[(i + 1) % m]
+            d = verts[(i + 2) % m]
+            d_prev = (b[0] - a[0], b[1] - a[1])
+            d_next = (c[0] - d[0], c[1] - d[1])
+            p_ext = _intersect_rays(a, d_prev, d, d_next)
+            if p_ext is None:
+                continue
+            ex = c[0] - b[0]
+            ey = c[1] - b[1]
+            cross_out = ex * (p_ext[1] - b[1]) - ey * (p_ext[0] - b[0])
+            if cross_out >= -1e-6:
+                continue
+            tri_area = 0.5 * abs(cross_out)
+            if math.isfinite(tri_area) and tri_area < best_area:
+                best_area = tri_area
+                best_idx = i
+                best_pt = p_ext
+        if best_idx < 0 or best_pt is None:
+            break
+        nxt = (best_idx + 1) % len(verts)
+        verts[best_idx] = best_pt
+        verts.pop(nxt if nxt > best_idx else 0)
+    return _order_quad_cw(verts) if len(verts) == 4 else None
+
+
+def _oriented_normal_line(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    cx: float,
+    cy: float,
+) -> tuple[float, float, float]:
+    ex = b[0] - a[0]
+    ey = b[1] - a[1]
+    length = max(1e-9, math.hypot(ex, ey))
+    nx = -ey / length
+    ny = ex / length
+    d = nx * a[0] + ny * a[1]
+    if nx * cx + ny * cy > d:
+        nx, ny, d = -nx, -ny, -d
+    return (nx, ny, d)
+
+
+def _fit_huber_normal_line(
+    pts: list[tuple[float, float]],
+    seed: tuple[float, float, float],
+    cx: float,
+    cy: float,
+    delta: float,
+) -> tuple[float, float, float]:
+    weights = [1.0] * len(pts)
+    cur = seed
+    for _ in range(3):
+        w_sum = sum(weights)
+        if w_sum <= 1e-9:
+            return cur
+        mx = sum(w * p[0] for w, p in zip(weights, pts)) / w_sum
+        my = sum(w * p[1] for w, p in zip(weights, pts)) / w_sum
+        xx = sum(w * (p[0] - mx) ** 2 for w, p in zip(weights, pts))
+        xy = sum(w * (p[0] - mx) * (p[1] - my) for w, p in zip(weights, pts))
+        yy = sum(w * (p[1] - my) ** 2 for w, p in zip(weights, pts))
+        theta = 0.5 * math.atan2(2.0 * xy, xx - yy)
+        nx = -math.sin(theta)
+        ny = math.cos(theta)
+        d = nx * mx + ny * my
+        if nx * cx + ny * cy > d:
+            nx, ny, d = -nx, -ny, -d
+        cur = (nx, ny, d)
+        weights = [
+            1.0 if abs(cur[0] * p[0] + cur[1] * p[1] - cur[2]) <= delta else delta / abs(cur[0] * p[0] + cur[1] * p[1] - cur[2])
+            for p in pts
+        ]
+    return cur
+
+
+def _refit_quad_huber_outer(
+    contour: np.ndarray,
+    seed_cw: list[tuple[float, float]],
+    border_w: int | None = None,
+    border_h: int | None = None,
+    huber_delta: float = 2.0,
+    bow_trigger_ratio: float = 0.012,
+) -> list[tuple[float, float]] | None:
+    if len(contour) < 16 or len(seed_cw) != 4:
+        return None
+    ordered = _order_quad_cw(seed_cw)
+    cx = sum(p[0] for p in ordered) / 4.0
+    cy = sum(p[1] for p in ordered) / 4.0
+    buckets: list[list[tuple[float, float]]] = [[], [], [], []]
+    edge_lengths = [
+        math.hypot(ordered[(i + 1) % 4][0] - ordered[i][0], ordered[(i + 1) % 4][1] - ordered[i][1])
+        for i in range(4)
+    ]
+
+    for row in contour:
+        px, py = float(row[0]), float(row[1])
+        if border_w is not None and border_h is not None:
+            if px <= 2.0 or px >= border_w - 3.0 or py <= 2.0 or py >= border_h - 3.0:
+                continue
+        best_edge = -1
+        best_dist = float("inf")
+        best_t = 0.0
+        for i in range(4):
+            a = ordered[i]
+            b = ordered[(i + 1) % 4]
+            dx = b[0] - a[0]
+            dy = b[1] - a[1]
+            len2 = dx * dx + dy * dy
+            if len2 < 1e-6:
+                continue
+            t = ((px - a[0]) * dx + (py - a[1]) * dy) / len2
+            tc = min(1.0, max(0.0, t))
+            dist = math.hypot(px - (a[0] + tc * dx), py - (a[1] + tc * dy))
+            if dist < best_dist:
+                best_dist = dist
+                best_edge = i
+                best_t = t
+        if best_edge >= 0 and 0.08 <= best_t <= 0.92:
+            buckets[best_edge].append((px, py))
+
+    lines: list[tuple[float, float, float]] = []
+    for i in range(4):
+        seed_line = _oriented_normal_line(ordered[i], ordered[(i + 1) % 4], cx, cy)
+        pts = buckets[i]
+        if len(pts) < 4:
+            lines.append(seed_line)
+        else:
+            fitted = _fit_huber_normal_line(pts, seed_line, cx, cy, huber_delta)
+            residuals = sorted(fitted[0] * p[0] + fitted[1] * p[1] - fitted[2] for p in pts)
+            q96_idx = min(len(residuals) - 1, max(0, int((len(residuals) - 1) * 0.96)))
+            q96 = residuals[q96_idx]
+            if q96 > bow_trigger_ratio * max(1.0, edge_lengths[i]):
+                lines.append((fitted[0], fitted[1], fitted[2] + q96))
+            else:
+                lines.append(fitted)
+
+    corners: list[tuple[float, float]] = []
+    for i in range(4):
+        c = _intersect_normal_lines(lines[(i + 3) % 4], lines[i])
+        if c is None:
+            return None
+        corners.append(c)
+    return _order_quad_cw(corners) if _is_convex_quad(corners) else None
+
+
+def _asymmetric_soft_iou(
+    mask_bool: np.ndarray,
+    probs_c: np.ndarray,
+    min_area_ratio: float = MIN_AREA_RATIO,
+    fn_penalty: float = FN_PENALTY,
+) -> float:
+    inside_cnt = int(mask_bool.sum())
+    if inside_cnt == 0 or inside_cnt / float(mask_bool.size) < min_area_ratio:
+        return 0.0
+    tp = float(probs_c[mask_bool].sum())
+    fp = float((1.0 - probs_c[mask_bool]).sum())
+    fn = float(probs_c[~mask_bool].sum())
+    denom = tp + fn_penalty * fn + fp
+    return tp / denom if denom > 1e-6 else 0.0
+
+
+def _biggest_contour(bin_u8: np.ndarray) -> np.ndarray | None:
+    padded = cv2.copyMakeBorder(bin_u8, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    cnts, _ = cv2.findContours(padded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not cnts:
         return None
-    return max(cnts, key=lambda c: abs(cv2.contourArea(c))).reshape(-1, 2).astype(np.float64)
-
-
-def _find_quad_co(
-    contour: list[tuple[float, float]],
-    smooth_window: int = 5,
-    max_angle_var_deg: float = 5.0,
-    merge_angle_deg: float = 7.0,
-    min_side_ratio: float = 0.03,
-) -> list[tuple[float, float]] | None:
-    n = len(contour)
-    if n < 20:
+    best = max(cnts, key=lambda c: abs(cv2.contourArea(c)))
+    if len(best) == 0:
         return None
-    cos_a = np.zeros(n)
-    sin_a = np.zeros(n)
-    for i in range(n):
-        prev = contour[(i - 1) % n]
-        nxt = contour[(i + 1) % n]
-        ang = math.atan2(nxt[1] - prev[1], nxt[0] - prev[0])
-        cos_a[i] = math.cos(ang)
-        sin_a[i] = math.sin(ang)
-    angles = np.zeros(n)
-    for i in range(n):
-        idx = [(i + k) % n for k in range(-smooth_window, smooth_window + 1)]
-        angles[i] = math.atan2(sin_a[idx].sum(), cos_a[idx].sum())
+    return best.reshape(-1, 2).astype(np.float64) - 1.0
 
-    cum = np.zeros(n + 1)
-    for i in range(n):
-        a, b = contour[i], contour[(i + 1) % n]
-        cum[i + 1] = cum[i] + math.hypot(b[0] - a[0], b[1] - a[1])
-    perim = float(cum[n])
-    if perim <= 1e-6:
+
+def _convex_hull_points(contour: np.ndarray) -> list[tuple[float, float]] | None:
+    idx = cv2.convexHull(contour.astype(np.float32), returnPoints=False)
+    if idx is None or len(idx) < 4:
         return None
-    min_len = perim * min_side_ratio
-
-    def seg_len(s: int, e: int) -> float:
-        return float((cum[e] - cum[s]) if e >= s else (perim - cum[s] + cum[e]))
-
-    best_idx = max(range(n), key=lambda i: _angle_diff(float(angles[i]), float(angles[(i + 1) % n])))
-    start_idx = (best_idx + 1) % n
-    start = start_idx
-    ref = float(angles[start_idx])
-    max_var_rad = math.radians(max_angle_var_deg)
-    segments: list[list[Any]] = []
-    for step in range(1, n + 1):
-        idx = (start_idx + step) % n
-        if step < n and _angle_diff(float(angles[idx]), ref) < max_var_rad:
-            ref = _angle_mean(ref, float(angles[idx]))
-        else:
-            ln = seg_len(start, idx)
-            if ln >= min_len:
-                segments.append([start, idx, ref, ln])
-            start = idx
-            ref = float(angles[idx])
-    if not segments:
-        return None
-
-    merge_rad = math.radians(merge_angle_deg)
-    if len(segments) > 4:
-        merged: list[list[Any]] = []
-        cur = segments[0]
-        for seg in segments[1:]:
-            if _angle_diff(seg[2], cur[2]) < merge_rad:
-                cur = [cur[0], seg[1], _angle_mean(cur[2], seg[2]), cur[3] + seg[3]]
-            else:
-                merged.append(cur)
-                cur = seg
-        merged.append(cur)
-        if len(merged) > 4 and _angle_diff(merged[0][2], merged[-1][2]) < merge_rad:
-            last = merged.pop()
-            first = merged[0]
-            merged[0] = [last[0], first[1], _angle_mean(last[2], first[2]), last[3] + first[3]]
-    else:
-        merged = segments
-
-    min_sep = math.radians(25.0)
-    selected: list[list[Any]] = []
-    for seg in sorted(merged, key=lambda x: -x[3]):
-        if all(_angle_diff(seg[2], s[2]) >= min_sep for s in selected):
-            selected.append(seg)
-            if len(selected) == 4:
-                break
-    if len(selected) != 4:
-        return None
-    selected.sort(key=lambda x: x[0])
-
-    lines = []
-    for seg in selected:
-        s, e = seg[0], seg[1]
-        pts = [contour[i] for i in range(s, e)] if s < e else ([contour[i] for i in range(s, n)] + [contour[i] for i in range(0, e)])
-        if len(pts) < 2:
-            return None
-        lines.append(_fit_line(pts))
-
-    quad = []
-    for i in range(4):
-        p = _intersect_lines(lines[i], lines[(i + 1) % 4])
-        if p is None:
-            return None
-        quad.append(p)
-    return quad
-
-
-def _convex_hull_approx_quad(contour_mask: np.ndarray) -> list[tuple[float, float]] | None:
-    if len(contour_mask) < 4:
-        return None
-    hull = cv2.convexHull(contour_mask.astype(np.float32)).reshape(-1, 2)
-    if len(hull) < 4:
-        return None
-    peri = cv2.arcLength(hull, True)
+    raw_hull = contour[idx.reshape(-1)].astype(np.float32)
+    peri = cv2.arcLength(raw_hull, True)
     if peri <= 1e-6:
         return None
-    for eps in (0.02, 0.03, 0.04, 0.05, 0.07, 0.09, 0.12):
-        approx = cv2.approxPolyDP(hull, eps * peri, True).reshape(-1, 2)
+    simp = cv2.approxPolyDP(raw_hull, 0.004 * peri, True).reshape(-1, 2)
+    pts = simp if len(simp) >= 4 else raw_hull.reshape(-1, 2)
+    return [(float(p[0]), float(p[1])) for p in pts]
+
+
+def _hull_approx_quad(hull: list[tuple[float, float]]) -> list[tuple[float, float]] | None:
+    if len(hull) < 4:
+        return None
+    h2f = np.array(hull, dtype=np.float32).reshape(-1, 1, 2)
+    peri = cv2.arcLength(h2f, True)
+    if peri <= 1e-6:
+        return None
+    for eps in (0.015, 0.03, 0.05, 0.08):
+        approx = cv2.approxPolyDP(h2f, eps * peri, True).reshape(-1, 2)
         if len(approx) == 4:
             return [(float(p[0]), float(p[1])) for p in approx]
     return None
 
 
-def eval_fairscan_crop(
+def _clamp_near_bounds(
+    pts: list[tuple[float, float]],
+    mw: int,
+    mh: int,
+    margin_frac: float = BOUNDS_MARGIN_FRAC,
+) -> list[tuple[float, float]] | None:
+    mx = margin_frac * mw
+    my = margin_frac * mh
+    max_x = float(mw - 1)
+    max_y = float(mh - 1)
+    out: list[tuple[float, float]] = []
+    for px, py in pts:
+        if not (math.isfinite(px) and math.isfinite(py)):
+            return None
+        if px < -mx or px > mw + mx or py < -my or py > mh + my:
+            return None
+        out.append((min(max_x, max(0.0, px)), min(max_y, max(0.0, py))))
+    return out
+
+
+def _min_area_rect_clamped(contour: np.ndarray, mw: int, mh: int) -> list[tuple[float, float]] | None:
+    if len(contour) < 3:
+        return None
+    rect = cv2.minAreaRect(contour.astype(np.float32))
+    box = cv2.boxPoints(rect)
+    max_x = float(mw - 1)
+    max_y = float(mh - 1)
+    return [(min(max_x, max(0.0, float(p[0]))), min(max_y, max(0.0, float(p[1])))) for p in box]
+
+
+def eval_mask_crop(
     sess: ort.InferenceSession,
     in_name: str,
     out_name: str,
@@ -306,70 +424,87 @@ def eval_fairscan_crop(
     inp = np.transpose((rgb - FS_MEAN) / FS_STD, (2, 0, 1))[None, ...].astype(np.float32)
     probs = sess.run([out_name], {in_name: inp})[0][0, 0]
     probs_c = np.where(np.isfinite(probs), np.clip(probs, 0.0, 1.0), 0.0).astype(np.float64)
-    total_prob = float(probs_c.sum())
 
     prob_u8 = np.clip(np.round(probs_c * 255.0), 0, 255).astype(np.uint8)
     prob_smooth = cv2.GaussianBlur(prob_u8, (3, 3), 0)
+    k_sz = 5 if mw >= 512 else 3
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
     k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    sx, sy = orig_w / float(mw), orig_h / float(mh)
 
     best_quad: list[tuple[float, float]] | None = None
     best_score = 0.0
 
     for thr in CAPTURE_THRESHOLDS:
         _, bin_u8 = cv2.threshold(prob_smooth, thr * 255.0, 255, cv2.THRESH_BINARY)
-        closed = cv2.morphologyEx(bin_u8, cv2.MORPH_CLOSE, k_close)
-        contour = _biggest_contour(closed)
+        cleaned = cv2.morphologyEx(bin_u8, cv2.MORPH_OPEN, k_open)
+        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, k_close)
+        contour = _biggest_contour(cleaned)
         if contour is None:
             continue
-        scaled = [(float(p[0]) * sx, float(p[1]) * sy) for p in contour]
-        candidates: list[list[tuple[float, float]]] = []
-        q_std = _find_quad_co(scaled, max_angle_var_deg=5.0, merge_angle_deg=7.0)
-        if q_std is not None:
-            candidates.append([(p[0] / sx, p[1] / sy) for p in q_std])
-        q_cur = _find_quad_co(scaled, max_angle_var_deg=10.0, merge_angle_deg=14.0)
-        if q_cur is not None:
-            candidates.append([(p[0] / sx, p[1] / sy) for p in q_cur])
-        q_hull = _convex_hull_approx_quad(contour)
-        if q_hull is not None:
-            candidates.append(q_hull)
+        hull = _convex_hull_points(contour)
+        if hull is None:
+            continue
 
-        for q_mask in candidates:
-            if not all(math.isfinite(p[0]) and math.isfinite(p[1]) and 0.0 <= p[0] <= mw and 0.0 <= p[1] <= mh for p in q_mask):
+        candidates: list[list[tuple[float, float]]] = []
+        meq = _greedy_circumscribing_quad(hull)
+        if meq is not None:
+            candidates.append(meq)
+            refit = _refit_quad_huber_outer(contour, meq, border_w=mw, border_h=mh)
+            if refit is not None:
+                candidates.append(refit)
+        seed = _hull_approx_quad(hull)
+        if seed is not None:
+            candidates.append(seed)
+            refit = _refit_quad_huber_outer(contour, seed, border_w=mw, border_h=mh)
+            if refit is not None:
+                candidates.append(refit)
+
+        for cand in candidates:
+            clamped = _clamp_near_bounds(cand, mw, mh, BOUNDS_MARGIN_FRAC)
+            if clamped is None:
                 continue
-            ordered = _order_quad_cw(q_mask)
+            ordered = _order_quad_cw(clamped)
             if not _is_convex_quad(ordered):
                 continue
             poly = np.zeros((mh, mw), dtype=np.uint8)
             cv2.fillPoly(poly, [np.round(ordered).astype(np.int32)], 1)
-            mask = poly > 0
-            inside_cnt = int(mask.sum())
-            if inside_cnt == 0 or inside_cnt / float(mw * mh) < MIN_AREA_RATIO:
-                continue
-            tp = float(probs_c[mask].sum())
-            fp = float((1.0 - probs_c[mask]).sum())
-            denom = total_prob + fp
-            score = tp / denom if denom > 1e-6 else 0.0
+            score = _asymmetric_soft_iou(poly > 0, probs_c, MIN_AREA_RATIO, FN_PENALTY)
             if score > best_score:
                 best_score = score
                 best_quad = ordered
 
     if best_quad is None:
+        _, bin_u8 = cv2.threshold(prob_smooth, 0.50 * 255.0, 255, cv2.THRESH_BINARY)
+        contour = _biggest_contour(bin_u8)
+        if contour is not None and len(contour) >= 3:
+            best_quad = _min_area_rect_clamped(contour, mw, mh)
+
+    if best_quad is None:
+        return {"found": False, "convex": False, "mask_iou": 0.0, "soft_iou": 0.0}
+
+    clamped_final = _clamp_near_bounds(best_quad, mw, mh, BOUNDS_MARGIN_FRAC)
+    if clamped_final is None:
+        return {"found": False, "convex": False, "mask_iou": 0.0, "soft_iou": 0.0}
+    ordered_final = _order_quad_cw(clamped_final)
+    if _polygon_area(ordered_final) < MIN_AREA_RATIO * float(mw * mh) or not _is_convex_quad(ordered_final):
         return {"found": False, "convex": False, "mask_iou": 0.0, "soft_iou": 0.0}
 
     poly = np.zeros((mh, mw), dtype=np.uint8)
-    cv2.fillPoly(poly, [np.round(best_quad).astype(np.int32)], 1)
+    cv2.fillPoly(poly, [np.round(ordered_final).astype(np.int32)], 1)
     mask = poly > 0
     fg = probs_c > 0.5
     union = int(np.logical_or(mask, fg).sum())
     mask_iou = float(np.logical_and(mask, fg).sum()) / float(union) if union > 0 else 0.0
     return {
         "found": True,
-        "convex": _is_convex_quad(best_quad),
+        "convex": _is_convex_quad(ordered_final),
         "mask_iou": round(mask_iou, 4),
         "soft_iou": round(best_score, 4),
-        "quad_norm": [[round(p[0] / mw, 3), round(p[1] / mh, 3)] for p in best_quad],
+        "quad_norm": [[round(p[0] / mw, 3), round(p[1] / mh, 3)] for p in ordered_final],
     }
+
+
+eval_fairscan_crop = eval_mask_crop
 
 
 def dual_head_doc_score(
