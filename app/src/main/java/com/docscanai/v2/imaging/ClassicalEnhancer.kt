@@ -49,8 +49,14 @@ class ClassicalEnhancer : Enhancer {
         }
 
         val rgba = Mat()
+        var workingSource = source
+        var ownedCopy: Bitmap? = null
         try {
-            Utils.bitmapToMat(source, rgba)
+            if (source.config != Bitmap.Config.ARGB_8888 && source.config != Bitmap.Config.RGB_565) {
+                ownedCopy = source.copy(Bitmap.Config.ARGB_8888, false)
+                if (ownedCopy != null) workingSource = ownedCopy
+            }
+            Utils.bitmapToMat(workingSource, rgba)
             val initial = Mat()
             Imgproc.cvtColor(rgba, initial, Imgproc.COLOR_RGBA2BGR)
             rgba.release()
@@ -95,6 +101,7 @@ class ClassicalEnhancer : Enhancer {
             return fallback
         } finally {
             rgba.release()
+            ownedCopy?.let { if (!it.isRecycled) runCatching { it.recycle() } }
         }
     }
 
@@ -132,7 +139,7 @@ class ClassicalEnhancer : Enhancer {
         val bFill = Mat()
         val lCleanBg = Mat()
         val bAniso = Mat()
-        val bS = Mat()
+        val illumBS = Mat()
         val bL = Mat()
         val baS = Mat()
         val bbS = Mat()
@@ -142,6 +149,7 @@ class ClassicalEnhancer : Enhancer {
         val numA = Mat()
         val numB = Mat()
         val mPh = Mat()
+        val mNonPaperFull = Mat()
         val lBlur = Mat()
         val kTxtMat = Imgproc.getStructuringElement(
             Imgproc.MORPH_ELLIPSE,
@@ -264,14 +272,14 @@ class ClassicalEnhancer : Enhancer {
             val sigX = max(2.0, 0.012 * sw)
             val sigY = max(4.0, 0.040 * sh)
             Imgproc.GaussianBlur(lCleanBg, bAniso, Size(0.0, 0.0), sigX, sigY)
-            fastGuidedFilter(lCleanBg, bAniso, bS, radius = 10, eps = 0.025 * 0.025)
+            fastGuidedFilter(lCleanBg, bAniso, illumBS, radius = 10, eps = 0.025 * 0.025)
 
             val bSArr = FloatArray(nSmall)
-            bS.get(0, 0, bSArr)
+            illumBS.get(0, 0, bSArr)
             val p90B = percentileOfFloat(bSArr, 0.90)
             val bFloor = max(0.24f, 0.36f * p90B)
-            Core.max(bS, Scalar(bFloor.toDouble()), bS)
-            Imgproc.resize(bS, bL, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            Core.max(illumBS, Scalar(bFloor.toDouble()), illumBS)
+            Imgproc.resize(illumBS, bL, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
 
             // Spatially varying paper tint (Ba, Bb) estimated strictly on verified paper pixels.
             val sigC = max(4.0, 0.06 * min(sw, sh))
@@ -295,7 +303,6 @@ class ClassicalEnhancer : Enhancer {
 
             // Feathered photo mask for gentle blending on embedded figures.
             val invPaperArr = FloatArray(nSmall) { i -> 1f - paperArr[i] }
-            val mNonPaperFull = Mat()
             mNonPaperFull.create(sh, sw, CvType.CV_32FC1)
             mNonPaperFull.put(0, 0, invPaperArr)
             Imgproc.resize(mNonPaperFull, mPh, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
@@ -314,24 +321,23 @@ class ClassicalEnhancer : Enhancer {
             lFullMat.get(0, 0, lArr)
             aFullMat.get(0, 0, aArr)
             bFullMat.get(0, 0, bArr)
-            bL.get(0, 0, bLArr)
-            ba.get(0, 0, baArr)
-            bb.get(0, 0, bbArr)
-            mPaperFull.get(0, 0, mpFullArr)
-            mPh.get(0, 0, mPhArr)
+            bL.get(0, 0, bLArr); bL.release()
+            ba.get(0, 0, baArr); ba.release()
+            bb.get(0, 0, bbArr); bb.release()
+            mPaperFull.get(0, 0, mpFullArr); mPaperFull.release()
+            mPh.get(0, 0, mPhArr); mPh.release()
 
-            // Stage 2 & 3: Gain-bounded shadow-ratio division + chroma-protected Magic Color WB.
-            val lDivArr = FloatArray(nFull)
+            // Stage 2 & 3 (in-place): Gain-bounded shadow-ratio division + chroma-protected Magic Color WB.
+            // Store per-pixel lDiv in a compact reuse array only until Stage 4 finishes.
             val gArr = FloatArray(nFull)
             val wNeuArr = FloatArray(nFull)
-            val aOutArr = FloatArray(nFull)
-            val bOutArr = FloatArray(nFull)
+            val lOrigArr = lArr.copyOf()
 
             for (i in 0 until nFull) {
                 val g = min(2.8f, 0.97f / (bLArr[i] + 0.015f))
-                val lDiv = (lArr[i] * g).coerceIn(0f, 1f)
+                val lDiv = (lOrigArr[i] * g).coerceIn(0f, 1f)
                 gArr[i] = g
-                lDivArr[i] = lDiv
+                lArr[i] = lDiv
 
                 val mp = mpFullArr[i]
                 val wBg = smoothstep(0.82f, 0.93f, lDiv) * mp
@@ -344,23 +350,24 @@ class ClassicalEnhancer : Enhancer {
                 val b1 = bArr[i] - alphaWb * bbArr[i]
                 val c1 = hypot(a1.toDouble(), b1.toDouble()).toFloat()
                 val beta = (1f - 0.85f * wNeu) * (1f + MAGIC_COLOR_SAT_BOOST * mp * smoothstep(10f, 26f, c1))
-                aOutArr[i] = (128f + beta * a1).coerceIn(0f, 255f)
-                bOutArr[i] = (128f + beta * b1).coerceIn(0f, 255f)
+                aArr[i] = (128f + beta * a1).coerceIn(0f, 255f)
+                bArr[i] = (128f + beta * b1).coerceIn(0f, 255f)
             }
 
-            // Stage 4: Photo-protected tone curve with smooth shadow-grain white snap.
-            val pLo = min(0.18f, percentileOfFloatStrided(lDivArr, 0.015, step = 4))
-            val paperSample = ArrayList<Float>(nFull / 8)
+            // Stage 4 (in-place on lArr): Photo-protected tone curve with smooth shadow-grain white snap.
+            val pLo = min(0.18f, percentileOfFloatStrided(lArr, 0.015, step = 4))
+            val paperSample = FloatArray(nFull / 8 + 16)
+            var sampleCount = 0
             var idx = 0
-            while (idx < nFull) {
-                if (mpFullArr[idx] > 0.5f) paperSample.add(lDivArr[idx])
+            while (idx < nFull && sampleCount < paperSample.size) {
+                if (mpFullArr[idx] > 0.5f) paperSample[sampleCount++] = lArr[idx]
                 idx += 8
             }
-            val pHiRaw = if (paperSample.size > 100) {
-                paperSample.sort()
-                paperSample[((paperSample.size - 1) * 0.88).toInt().coerceIn(0, paperSample.lastIndex)]
+            val pHiRaw = if (sampleCount > 100) {
+                java.util.Arrays.sort(paperSample, 0, sampleCount)
+                paperSample[((sampleCount - 1) * 0.88).toInt().coerceIn(0, sampleCount - 1)]
             } else {
-                percentileOfFloatStrided(lDivArr, 0.90, step = 4)
+                percentileOfFloatStrided(lArr, 0.90, step = 4)
             }
             val pHi = (pHiRaw - 0.025f).coerceIn(0.84f, 0.94f)
             val span = max(0.05f, pHi - pLo)
@@ -368,9 +375,8 @@ class ClassicalEnhancer : Enhancer {
             val invGamma = if (settings.gamma != 1f) 1.0 / settings.gamma.toDouble().coerceAtLeast(1e-3) else 1.0
             val cScale = settings.contrast
 
-            val lToneArr = FloatArray(nFull)
             for (i in 0 until nFull) {
-                val lDiv = lDivArr[i]
+                val lDiv = lArr[i]
                 val t = ((lDiv - pLo) / span).coerceIn(0f, 1f)
                 val tGamma = t.toDouble().pow(ENHANCED_GAMMA_CURVE).toFloat()
                 val snapW = smoothstep(0.85f, 0.96f, t) * wNeuArr[i]
@@ -383,25 +389,25 @@ class ClassicalEnhancer : Enhancer {
                 if (invGamma != 1.0) {
                     lt = lt.toDouble().pow(invGamma).toFloat().coerceIn(0f, 1f)
                 }
-                lToneArr[i] = lt
+                lArr[i] = lt
             }
 
-            // Stage 5: Gain-damped, edge-gated L*-only unsharp mask.
+            // Stage 5 (in-place on lArr): Gain-damped, edge-gated L*-only unsharp mask.
             val lToneMat = lFullMat
-            lToneMat.put(0, 0, lToneArr)
+            lToneMat.put(0, 0, lArr)
             Imgproc.GaussianBlur(lToneMat, lBlur, Size(0.0, 0.0), MAGIC_SHARPEN_SIGMA)
-            val lBlurArr = FloatArray(nFull)
+            val lBlurArr = lOrigArr // reuse buffer safely (no longer needed)
             lBlur.get(0, 0, lBlurArr)
 
             for (i in 0 until nFull) {
                 val wSharp = (1f - wNeuArr[i]) * min(1f, 1.4f / max(gArr[i], 1e-4f))
-                lToneArr[i] = ((lToneArr[i] + MAGIC_SHARPEN_AMOUNT * wSharp * (lToneArr[i] - lBlurArr[i])) * 255f)
+                lArr[i] = ((lArr[i] + MAGIC_SHARPEN_AMOUNT * wSharp * (lArr[i] - lBlurArr[i])) * 255f)
                     .coerceIn(0f, 255f)
             }
 
-            lFullMat.put(0, 0, lToneArr)
-            aFullMat.put(0, 0, aOutArr)
-            bFullMat.put(0, 0, bOutArr)
+            lFullMat.put(0, 0, lArr)
+            aFullMat.put(0, 0, aArr)
+            bFullMat.put(0, 0, bArr)
             Core.merge(labCh, labF)
             labF.convertTo(labU8, CvType.CV_8UC3)
             Imgproc.cvtColor(labU8, bgr, Imgproc.COLOR_Lab2BGR)
@@ -413,8 +419,8 @@ class ClassicalEnhancer : Enhancer {
             labSCh.forEach { runCatching { it.release() } }
             releaseAll(
                 labU8, labF, labS, lClose, aMed, bMed, meanL, sqL, sqMeanL, varL, stdL,
-                mPaperS, mPaperFull, numF, denF, bFill, lCleanBg, bAniso, bS, bL,
-                baS, bbS, ba, bb, denC, numA, numB, mPh, lBlur, kTxtMat, kDil, mNonPaperU8, mNonPaperDil
+                mPaperS, mPaperFull, numF, denF, bFill, lCleanBg, bAniso, illumBS, bL,
+                baS, bbS, ba, bb, denC, numA, numB, mPh, mNonPaperFull, lBlur, kTxtMat, kDil, mNonPaperU8, mNonPaperDil
             )
         }
     }

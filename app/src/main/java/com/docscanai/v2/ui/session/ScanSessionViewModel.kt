@@ -276,15 +276,30 @@ class ScanSessionViewModel(
     ): ScannedPage? {
         val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
         val rawPath = page.rawFile ?: page.imageFile
+        val origBounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(rawPath, origBounds)
         val bitmap = withContext(Dispatchers.IO) {
             BitmapUtils.decodeBoundedFile(rawPath, maxLongEdge = 4096)
         } ?: return null
+        val origW = if (origBounds.outWidth > 0) origBounds.outWidth else bitmap.width
+        val origH = if (origBounds.outHeight > 0) origBounds.outHeight else bitmap.height
+        val downscaled = bitmap.width != origW || bitmap.height != origH
+        val toWorkX = if (downscaled) bitmap.width.toFloat() / origW.toFloat() else 1f
+        val toWorkY = if (downscaled) bitmap.height.toFloat() / origH.toFloat() else 1f
+        val scaledOverride = quadOverride?.let { q ->
+            if (!downscaled) q else Quad(
+                topLeft = com.docscanai.v2.data.Point(q.topLeft.x * toWorkX, q.topLeft.y * toWorkY),
+                topRight = com.docscanai.v2.data.Point(q.topRight.x * toWorkX, q.topRight.y * toWorkY),
+                bottomRight = com.docscanai.v2.data.Point(q.bottomRight.x * toWorkX, q.bottomRight.y * toWorkY),
+                bottomLeft = com.docscanai.v2.data.Point(q.bottomLeft.x * toWorkX, q.bottomLeft.y * toWorkY)
+            )
+        }
         return try {
             val session = repository.document.value
             val reprocessed = pipeline.process(
                 sessionId = session.sessionId,
                 source = bitmap,
-                manualQuadOverride = quadOverride,
+                manualQuadOverride = scaledOverride,
                 enhancement = page.enhancement.copy(mode = targetMode),
                 saveRaw = false
             )
@@ -307,12 +322,24 @@ class ScanSessionViewModel(
             }
             val oldImageFile = page.imageFile
             val oldThumbFile = page.thumbnailFile
+            val restoredCorners = if (updateCornersFromResult) {
+                reprocessed.corners?.let { c ->
+                    if (!downscaled) c else Quad(
+                        topLeft = com.docscanai.v2.data.Point(c.topLeft.x / toWorkX, c.topLeft.y / toWorkY),
+                        topRight = com.docscanai.v2.data.Point(c.topRight.x / toWorkX, c.topRight.y / toWorkY),
+                        bottomRight = com.docscanai.v2.data.Point(c.bottomRight.x / toWorkX, c.bottomRight.y / toWorkY),
+                        bottomLeft = com.docscanai.v2.data.Point(c.bottomLeft.x / toWorkX, c.bottomLeft.y / toWorkY)
+                    )
+                }
+            } else {
+                quadOverride ?: page.corners
+            }
             repository.updatePage(pageId) { current ->
                 current.copy(
                     imageFile = reprocessed.imageFile,
                     thumbnailFile = reprocessed.thumbnailFile,
                     enhancement = reprocessed.enhancement,
-                    corners = if (updateCornersFromResult) reprocessed.corners else (quadOverride ?: current.corners)
+                    corners = restoredCorners
                 )
             }
             repository.persist()

@@ -9,6 +9,10 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <!-- WorkManager pulls FOREGROUND_SERVICE unused by ModelDownloadWorker; strip for Play API 35. -->
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE"
+        tools:node="remove" />
 
     <uses-feature
         android:name="android.hardware.camera"

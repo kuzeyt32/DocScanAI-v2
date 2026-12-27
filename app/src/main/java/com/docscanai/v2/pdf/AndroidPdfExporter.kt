@@ -298,7 +298,9 @@ class AndroidPdfExporter(
 
                 clearPending(resolver, uri)
                 val size = queryFileSize(resolver, uri)
-                Log.i(TAG, "Published PDF to $relativePath/$fileName ($size bytes)")
+                if (com.docscanai.v2.BuildConfig.DEBUG) {
+                    Log.i(TAG, "Published PDF to $relativePath/$fileName ($size bytes)")
+                }
                 return PdfExportResult.Success(
                     uri = uri,
                     displayPath = "$relativePath/$fileName",
@@ -428,7 +430,9 @@ class AndroidPdfExporter(
             }
             val uri = fileProviderUri(file)
                 ?: throw IOException("Could not obtain a content Uri for ${file.absolutePath}")
-            Log.i(TAG, "Published PDF to app-specific dir ${file.absolutePath}")
+            if (com.docscanai.v2.BuildConfig.DEBUG) {
+                Log.i(TAG, "Published PDF to app-specific dir ${file.absolutePath}")
+            }
             PdfExportResult.Success(
                 uri = uri,
                 displayPath = file.absolutePath,

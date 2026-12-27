@@ -105,4 +105,38 @@ class WarpPolicyTest {
         assertTrue("Expected top clamp >= -0.055, got $minV", minV >= -0.055f)
         assertTrue("Expected bottom clamp <= 1.055, got $maxV", maxV <= 1.055f)
     }
+
+    @Test
+    fun tinyNoiseSagitta_staysInFlatMode() {
+        val (u, v) = identityGrid()
+        val noise = PageSagitta(left = 0.005, right = 0.004, top = 0.002, bottom = 0.003)
+        for (r in 0 until gh) {
+            val v0 = r.toDouble() / (gh - 1)
+            for (c in 0 until gw) {
+                val u0 = c.toDouble() / (gw - 1)
+                val k = r * gw + c
+                val arch = 0.06 * sin(Math.PI * u0) * (if (v0 < 0.5) -1.0 else 1.0)
+                v[k] = (v0 + arch).toFloat()
+            }
+        }
+        val refined = WarpPolicy.refineGrid(u, v, gw, gh, noise)
+        val minV = refined.v.minOrNull() ?: 0f
+        val maxV = refined.v.maxOrNull() ?: 0f
+        assertTrue("Flat mode must keep minV >= 0.0, got $minV", minV >= 0f)
+        assertTrue("Flat mode must keep maxV <= 1.0, got $maxV", maxV <= 1f)
+    }
+
+    @Test
+    fun malformedSagitta_sanitizedWithoutThrowing() {
+        val (u, v) = identityGrid()
+        val bad = PageSagitta(
+            left = -2.0,
+            right = Double.NaN,
+            top = 0.9,
+            bottom = Double.POSITIVE_INFINITY
+        )
+        val refined = WarpPolicy.refineGrid(u, v, gw, gh, bad)
+        assertTrue(refined.u.all { it.isFinite() })
+        assertTrue(refined.v.all { it.isFinite() })
+    }
 }

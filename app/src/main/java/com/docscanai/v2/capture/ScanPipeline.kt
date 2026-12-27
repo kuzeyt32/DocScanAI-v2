@@ -115,7 +115,8 @@ class ScanPipeline(
                         runContentAnalysis = false
                     )
                 }
-                val passed = detectedRaw != null && (gate == null || gate.passed)
+                val docProbReject = detection?.docProb?.let { it < FrameAnalyzer.LIVE_DOC_PROB_THRESHOLD } == true
+                val passed = detectedRaw != null && !docProbReject && (gate == null || gate.passed)
                 detectedOk = passed
                 effectiveQuad = if (passed) detectedRaw!! else BitmapUtils.fullFrameQuad(source.width, source.height)
                 if (passed) effectiveSagitta = detection?.sagitta ?: PageSagitta.ZERO

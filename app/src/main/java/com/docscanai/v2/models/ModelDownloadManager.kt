@@ -81,12 +81,20 @@ class ModelDownloadManager(
                 return null
             }
             val dest = File(destDir, fileName)
+            val stampFile = File(destDir, "$fileName.stamp")
             val expectedSize = try {
                 context.assets.openFd(assetPath).use { it.length }
             } catch (_: Throwable) {
                 -1L
             }
-            if (dest.isFile && dest.length() > 0L && (expectedSize <= 0L || dest.length() == expectedSize)) {
+            val pkgLastUpdate = try {
+                context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+            } catch (_: Throwable) {
+                0L
+            }
+            val expectedStamp = "$pkgLastUpdate:$expectedSize"
+            val stampMatches = runCatching { stampFile.isFile && stampFile.readText() == expectedStamp }.getOrDefault(false)
+            if (dest.isFile && dest.length() > 0L && (expectedSize <= 0L || dest.length() == expectedSize) && stampMatches) {
                 return dest
             }
             val part = File(destDir, "$fileName.part")
@@ -113,6 +121,7 @@ class ModelDownloadManager(
                     part.copyTo(dest, overwrite = true)
                     part.delete()
                 }
+                runCatching { stampFile.writeText(expectedStamp) }
                 Diag.log(TAG, "extracted bundled model $assetPath -> ${dest.absolutePath} (${dest.length()} bytes)")
                 dest
             } catch (t: Throwable) {

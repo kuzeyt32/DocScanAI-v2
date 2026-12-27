@@ -26,6 +26,7 @@ object WarpPolicy {
     const val P90_FULL = 0.070
     const val MAX_DISP = 0.075
     const val MAX_DISP_PADDED = 0.14
+    private const val PADDED_SAGITTA_MIN = 0.015
     const val MAX_OOB_FRACTION = 0.25
 
     private const val OOB_MARGIN = 0.04
@@ -68,15 +69,20 @@ object WarpPolicy {
         require(gw >= 3 && gh >= 3) { "grid must be at least 3x3" }
         require(uGrid.size >= count && vGrid.size >= count) { "grid arrays must hold at least $count nodes" }
 
-        val padded = sagitta.max > 0.0
-        val uMinBound = if (padded) -sagitta.left - SAGITTA_BOUND_EXTRA else 0.0
-        val uMaxBound = if (padded) 1.0 + sagitta.right + SAGITTA_BOUND_EXTRA else 1.0
-        val vMinBound = if (padded) -sagitta.top - SAGITTA_BOUND_EXTRA else 0.0
-        val vMaxBound = if (padded) 1.0 + sagitta.bottom + SAGITTA_BOUND_EXTRA else 1.0
-        val oobLoU = if (padded) -sagitta.left - OOB_MARGIN_PADDED else -OOB_MARGIN
-        val oobHiU = if (padded) 1.0 + sagitta.right + OOB_MARGIN_PADDED else 1.0 + OOB_MARGIN
-        val oobLoV = if (padded) -sagitta.top - OOB_MARGIN_PADDED else -OOB_MARGIN
-        val oobHiV = if (padded) 1.0 + sagitta.bottom + OOB_MARGIN_PADDED else 1.0 + OOB_MARGIN
+        fun Double.cleanSagitta(): Double = if (isFinite()) coerceIn(0.0, 0.18) else 0.0
+        val sLeft = sagitta.left.cleanSagitta()
+        val sRight = sagitta.right.cleanSagitta()
+        val sTop = sagitta.top.cleanSagitta()
+        val sBottom = sagitta.bottom.cleanSagitta()
+        val padded = maxOf(sLeft, sRight, sTop, sBottom) >= PADDED_SAGITTA_MIN
+        val uMinBound = if (padded) -sLeft - SAGITTA_BOUND_EXTRA else 0.0
+        val uMaxBound = if (padded) 1.0 + sRight + SAGITTA_BOUND_EXTRA else 1.0
+        val vMinBound = if (padded) -sTop - SAGITTA_BOUND_EXTRA else 0.0
+        val vMaxBound = if (padded) 1.0 + sBottom + SAGITTA_BOUND_EXTRA else 1.0
+        val oobLoU = if (padded) -sLeft - OOB_MARGIN_PADDED else -OOB_MARGIN
+        val oobHiU = if (padded) 1.0 + sRight + OOB_MARGIN_PADDED else 1.0 + OOB_MARGIN
+        val oobLoV = if (padded) -sTop - OOB_MARGIN_PADDED else -OOB_MARGIN
+        val oobHiV = if (padded) 1.0 + sBottom + OOB_MARGIN_PADDED else 1.0 + OOB_MARGIN
         val maxDisp = if (padded) MAX_DISP_PADDED else MAX_DISP
         val cornerRadius = if (padded) CORNER_RADIUS_PADDED else CORNER_RADIUS
         val cornerMinWeight = if (padded) CORNER_MIN_WEIGHT_PADDED else CORNER_MIN_WEIGHT

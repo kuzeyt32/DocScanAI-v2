@@ -66,11 +66,22 @@ class OrtSessionFactory(
     private fun sessionFor(env: OrtEnvironment, file: File): OrtSession? {
         var options: OrtSession.SessionOptions? = null
         return try {
-            options = buildOptions()
+            options = buildOptions(useXnnpack = allowXnnpack)
             env.createSession(file.absolutePath, options)
         } catch (t: Throwable) {
-            Diag.warn(TAG, "createSession failed (file=${file.name}): ${t.message}")
-            null
+            Diag.warn(TAG, "createSession failed (file=${file.name}, xnnpack=$allowXnnpack): ${t.message}")
+            if (!allowXnnpack) return null
+            // Retry once with plain CPU EP if XNNPACK failed at session-creation time.
+            runCatching { options?.close() }
+            options = null
+            try {
+                options = buildOptions(useXnnpack = false)
+                Diag.warn(TAG, "retrying ${file.name} with plain CPU EP (allowXnnpack=false)")
+                env.createSession(file.absolutePath, options)
+            } catch (t2: Throwable) {
+                Diag.warn(TAG, "plain CPU EP fallback failed (file=${file.name}): ${t2.message}")
+                null
+            }
         } finally {
             // SessionOptions are only consumed while the session is being built; releasing them
             // afterwards avoids leaking the native OrtSessionOptions handle.
@@ -78,7 +89,7 @@ class OrtSessionFactory(
         }
     }
 
-    private fun buildOptions(): OrtSession.SessionOptions {
+    private fun buildOptions(useXnnpack: Boolean): OrtSession.SessionOptions {
         val options = OrtSession.SessionOptions()
         options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         options.setMemoryPatternOptimization(true)
@@ -91,7 +102,7 @@ class OrtSessionFactory(
                 Diag.warn(TAG, "setDeterministicCompute unavailable: ${t.message}")
             }
         }
-        if (allowXnnpack) {
+        if (useXnnpack) {
             try {
                 options.addXnnpack(mapOf("intra_op_num_threads" to intraOpThreads.coerceAtLeast(1).toString()))
                 Diag.log(TAG, "XNNPACK enabled threads=${intraOpThreads.coerceAtLeast(1)}")

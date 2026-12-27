@@ -132,18 +132,18 @@ class FrameAnalyzer(
                             )
                         }
                         synchronized(stateLock) {
-                            if (trackingGeneration == gen) kalman.reset()
-                        }
-                        if (isCurrentGeneration(gen)) {
-                            publish(
-                                quad = null,
-                                gatePass = false,
-                                gateScore = 0.0,
-                                autoCaptureEligible = false,
-                                signature = signature,
-                                timestampMs = timestampMs,
-                                aspectRatio = aspectRatio
-                            )
+                            if (trackingGeneration == gen) {
+                                kalman.reset()
+                                publish(
+                                    quad = null,
+                                    gatePass = false,
+                                    gateScore = 0.0,
+                                    autoCaptureEligible = false,
+                                    signature = signature,
+                                    timestampMs = timestampMs,
+                                    aspectRatio = aspectRatio
+                                )
+                            }
                         }
                         return@launch
                     }
@@ -249,16 +249,18 @@ class FrameAnalyzer(
                         .toFloat()
                         .coerceIn(0.3f, 1.0f)
                     val filtered = updateTrackingIfCurrent(gen, normalized, timestampMs, confidence) ?: return@launch
-                    if (isCurrentGeneration(gen)) {
-                        publish(
-                            quad = filtered.quad,
-                            gatePass = accepted != null,
-                            gateScore = gateScore,
-                            autoCaptureEligible = autoEligible && accepted != null && imuMotionMonitor.isStill,
-                            signature = signature,
-                            timestampMs = timestampMs,
-                            aspectRatio = aspectRatio
-                        )
+                    synchronized(stateLock) {
+                        if (trackingGeneration == gen) {
+                            publish(
+                                quad = filtered.quad,
+                                gatePass = accepted != null,
+                                gateScore = gateScore,
+                                autoCaptureEligible = autoEligible && accepted != null && imuMotionMonitor.isStill,
+                                signature = signature,
+                                timestampMs = timestampMs,
+                                aspectRatio = aspectRatio
+                            )
+                        }
                     }
                 } finally {
                     runCatching { if (!working.isRecycled) working.recycle() }
@@ -279,13 +281,13 @@ class FrameAnalyzer(
             lastDocGateScore = null
             lastDocGateAtMs = 0L
             lastDocGateSig = null
+            _snapshot.value = _snapshot.value.copy(
+                quad = null,
+                gatePass = false,
+                gateScore = 0.0,
+                autoCaptureEligible = false
+            )
         }
-        _snapshot.value = _snapshot.value.copy(
-            quad = null,
-            gatePass = false,
-            gateScore = 0.0,
-            autoCaptureEligible = false
-        )
     }
 
     fun release() {

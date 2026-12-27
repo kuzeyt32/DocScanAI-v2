@@ -116,7 +116,8 @@ object MaskQuadExtractor {
             }
 
             if (bestQuadMask == null) {
-                val contour = biggestContour(probU8)
+                Imgproc.threshold(probSmooth, binU8, 0.50 * 255.0, 255.0, Imgproc.THRESH_BINARY)
+                val contour = biggestContour(binU8)
                 if (contour != null && contour.size >= 3) {
                     bestQuadMask = minAreaRectClamped(contour, mw, mh)
                     bestContourMask = contour
@@ -125,7 +126,6 @@ object MaskQuadExtractor {
 
             val finalMask = bestQuadMask?.let { clampNearBounds(it, mw, mh, BOUNDS_MARGIN_FRAC) } ?: return null
             val orderedMask = QuadGeometry.orderQuadCw(finalMask)
-            val sagitta = bestContourMask?.let { computeSagitta(it, orderedMask) } ?: PageSagitta.ZERO
 
             val scaleX = origW.toDouble() / mw.toDouble()
             val scaleY = origH.toDouble() / mh.toDouble()
@@ -137,6 +137,8 @@ object MaskQuadExtractor {
             ) {
                 return null
             }
+
+            val sagitta = bestContourMask?.let { computeSagitta(it, orderedMask) } ?: PageSagitta.ZERO
 
             val (insideMean, outsideMean) = computeMaskStats(orderedMask, probs, mw, mh)
             return ExtractedQuad(
@@ -292,10 +294,12 @@ object MaskQuadExtractor {
         if (contour.size < 4 || quadCw.size != 4) return PageSagitta.ZERO
         val srcM = MatOfPoint2f(*Array(4) { i -> CvPoint(quadCw[i].x, quadCw[i].y) })
         val dstM = MatOfPoint2f(CvPoint(0.0, 0.0), CvPoint(1.0, 0.0), CvPoint(1.0, 1.0), CvPoint(0.0, 1.0))
-        val hMat = Imgproc.getPerspectiveTransform(srcM, dstM)
+        var hMat: Mat? = null
         return try {
+            val hTransform = Imgproc.getPerspectiveTransform(srcM, dstM)
+            hMat = hTransform
             val h = DoubleArray(9)
-            hMat.get(0, 0, h)
+            hTransform.get(0, 0, h)
             var minU = 0.0; var maxU = 1.0; var minV = 0.0; var maxV = 1.0
             for (p in contour) {
                 val w = h[6] * p.x + h[7] * p.y + h[8]
@@ -317,7 +321,7 @@ object MaskQuadExtractor {
         } catch (_: Throwable) {
             PageSagitta.ZERO
         } finally {
-            hMat.release(); srcM.release(); dstM.release()
+            hMat?.release(); srcM.release(); dstM.release()
         }
     }
 }

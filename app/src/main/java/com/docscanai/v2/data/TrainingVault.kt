@@ -46,7 +46,17 @@ class TrainingVault(private val context: Context) {
                 val dir = vaultDir() ?: return
                 val jpgFile = File(dir, "$pageId.jpg")
                 val tmpJpg = File(dir, "$pageId.jpg.tmp")
-                val scaled = BitmapUtils.downscaleToLongEdge(rawBitmap, MAX_LONG_EDGE)
+                val origW = rawBitmap.width
+                val origH = rawBitmap.height
+                val longEdge = maxOf(origW, origH)
+                val scaled = if (longEdge > MAX_LONG_EDGE) {
+                    val scale = MAX_LONG_EDGE.toFloat() / longEdge.toFloat()
+                    val nw = (origW * scale).toInt().coerceAtLeast(1)
+                    val nh = (origH * scale).toInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(rawBitmap, nw, nh, true)
+                } else {
+                    rawBitmap
+                }
                 try {
                     FileOutputStream(tmpJpg).use { out ->
                         scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
@@ -61,15 +71,15 @@ class TrainingVault(private val context: Context) {
                     }
                 }
 
-                val w = rawBitmap.width.coerceAtLeast(1).toFloat()
-                val h = rawBitmap.height.coerceAtLeast(1).toFloat()
+                val w = origW.coerceAtLeast(1).toFloat()
+                val h = origH.coerceAtLeast(1).toFloat()
                 val quadNorm = quadToNormJson(modelQuad, w, h)
                 val obj = JSONObject()
                     .put("page_id", pageId)
                     .put("session_id", sessionId)
                     .put("captured_at_ms", System.currentTimeMillis())
-                    .put("orig_width", rawBitmap.width)
-                    .put("orig_height", rawBitmap.height)
+                    .put("orig_width", origW)
+                    .put("orig_height", origH)
                     .put("enhancement_mode", enhancementMode)
                     .put("mask_score", maskScore)
                     .put("outside_mean", outsideMean)
