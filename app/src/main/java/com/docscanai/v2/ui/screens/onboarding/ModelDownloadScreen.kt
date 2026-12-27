@@ -57,7 +57,7 @@ import kotlinx.coroutines.launch
 /**
  * First-launch setup screen for DocScan AI v2.
  *
- * FairScan v1.2.0 FP32 ONNX page detection is **bundled inside the APK** and ready offline out
+ * Dual-Head Live Student 256 + Stage-2 640 ONNX page detection is **bundled inside the APK** and ready offline out
  * of the box. Only **UVDoc 45x31 grid** (~31 MB) is offered as an optional one-time download for
  * curved book-page flattening.
  */
@@ -136,17 +136,17 @@ fun ModelDownloadScreen(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "FairScan v1.2.0 (FP32 ONNX) is bundled directly inside the app and works " +
-                    "100% offline with no download needed. Optionally download the UVDoc 45x31 " +
-                    "grid (~${formatSize(totalBytes)}) to enable curved book-page flattening.",
+                text = "Dual-Head Live Student 256 + Stage-2 640 (ONNX, Apache-2.0) are bundled directly " +
+                    "inside the app and work 100% offline with no download needed. Optionally download " +
+                    "the UVDoc 45x31 grid (~${formatSize(totalBytes)}) to enable curved book-page flattening.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             InfoCard(
                 icon = { Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-                title = "Bundled: FairScan v1.2.0 FP32",
-                body = "Zero-quantization segmentation detector ready offline right now."
+                title = "Bundled: Dual-Head Live 256 + Stage-2 640",
+                body = "Fast Apache-2.0 live detector + high-res capture refinement ready offline right now."
             )
 
             if (!online) {

@@ -34,6 +34,16 @@ CATEGORIES = [
     "Category:Spiral_notebooks",
     "Category:Textbooks",
     "Category:Handwritten_notes",
+    "Category:Book_pages",
+    "Category:Printed_documents",
+    "Category:Receipts",
+    "Category:Books_on_tables",
+    "Category:Pages_of_books",
+    "Category:Diaries",
+    "Category:Manuscripts",
+    "Category:Worksheets",
+    "Category:Exam_papers",
+    "Category:Paper_documents",
 ]
 
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
