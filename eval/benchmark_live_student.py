@@ -29,6 +29,8 @@ import onnxruntime as ort
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FAIRSCAN_ONNX = REPO_ROOT / "app" / "src" / "main" / "assets" / "models" / "fairscan_v1.2.0_fp32.onnx"
+if not FAIRSCAN_ONNX.is_file():
+    FAIRSCAN_ONNX = Path(r"E:\DocScanAI-cache\v2_bench_models\fairscan_v1.2.0_fp32.onnx")
 STAGE2_ONNX = Path(r"E:\DocScanAI-cache\v2_bench_models\stage2_convnext_small_640_w16_final.onnx")
 DEFAULT_STUDENT = Path(r"E:\DocScanAI-cache\v2_bench_models\live_student_256_mnv4_distill_hybrid_w16.onnx")
 CLIP_DIR = Path(r"E:\DocScanAI-cache\v2_bench_models\mobileclip2_s0")
