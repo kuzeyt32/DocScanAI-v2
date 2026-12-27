@@ -11,6 +11,7 @@ Welcome to the engineering knowledge base for **DocScan AI v2**. Every document 
 5. **[`04_MODEL_TRAINING_AND_COLAB_PLAYBOOK.md`](04_MODEL_TRAINING_AND_COLAB_PLAYBOOK.md)** — Optional v2.1 fine-tuning playbook starting from FairScan v1.2.0 `.pt` weights (plus historical 3-class custom training design).
 6. **[`05_EVALUATION_AND_AGENT_PROTOCOL.md`](05_EVALUATION_AND_AGENT_PROTOCOL.md)** — Ship gates, harness requirements, rotation invariance protocol, and updated roadmap.
 7. **[`06_COMMERCIAL_DATA_AND_LIVE_STUDENT.md`](06_COMMERCIAL_DATA_AND_LIVE_STUDENT.md)** — 158-photo `corpus_owner` visual X-ray, verified commercial-safe license registry, 5 targeted CPU synthesis recipes, and drop-in `256×256` Dual-Head Live Student ONNX contract.
+8. **[`07_REAL_COMMERCIAL_DATA_FACTORY.md`](07_REAL_COMMERCIAL_DATA_FACTORY.md)** — Audited real-photo commercial dataset registry (DIW/Inv3D/Doc3D-RGB traps excluded!), OpenImages V7 5-stage `Book` funnel + 21-MID zero-leak hard negatives, 4-stage Apache-2.0 VLM + SAM 2.1 auto-labeler spec, and Play Store pre-launch checklist.
 
 ## Quick Lookup ("I am working on X → read Y")
 
@@ -24,3 +25,4 @@ Welcome to the engineering knowledge base for **DocScan AI v2**. Every document 
 | Checking if an external library/model license is safe | [`01_INDUSTRY_RESEARCH.md`](01_INDUSTRY_RESEARCH.md) §3 |
 | Remembering why an idea was already rejected | [`02_V1_POSTMORTEM_AND_GRAVEYARD.md`](02_V1_POSTMORTEM_AND_GRAVEYARD.md) §3 |
 | Building a commercial-safe dataset or replacing FairScan/MobileCLIP2 with the `256×256` Dual-Head Student | [`06_COMMERCIAL_DATA_AND_LIVE_STUDENT.md`](06_COMMERCIAL_DATA_AND_LIVE_STUDENT.md) |
+| Building the **real-photo** commercial dataset (`OpenImages V7`, `Arabic OCR CC0`, `VLM + SAM 2.1`) or Play Store launch checklist | [`07_REAL_COMMERCIAL_DATA_FACTORY.md`](07_REAL_COMMERCIAL_DATA_FACTORY.md) |
