@@ -46,6 +46,12 @@ CATEGORIES = [
     "Category:Paper_documents",
 ]
 
+NON_DOC_TITLE_TOKENS = (
+    "laptop", "computer", "monitor", "screen", "tablet", "ipad", "iphone",
+    "smartphone", "television", "display", "keyboard", "screenshot",
+    "macbook", "thinkpad", "chromebook",
+)
+
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
 
@@ -120,6 +126,9 @@ def main():
             if title in seen_titles:
                 continue
             seen_titles.add(title)
+            title_low = title.lower()
+            if any(tok in title_low for tok in NON_DOC_TITLE_TOKENS):
+                continue
             ii = (pg.get("imageinfo") or [{}])[0]
             mime = ii.get("mime", "")
             if mime not in ("image/jpeg", "image/png"):
