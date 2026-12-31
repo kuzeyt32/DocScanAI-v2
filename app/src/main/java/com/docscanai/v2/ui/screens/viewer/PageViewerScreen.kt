@@ -341,6 +341,7 @@ private fun PageViewerPage(
                 return@LaunchedEffect
             }
             if (detailState.value != null) {
+                ok?.let { if (!it.isRecycled) it.recycle() }
                 return@LaunchedEffect
             }
             if (ok != null) {

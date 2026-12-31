@@ -75,7 +75,13 @@ class ModelDownloadManager(
      */
     fun ensureBundledModel(assetPath: String, destDirName: String, fileName: String): File? =
         synchronized(bundledLock) {
-            val destDir = File(File(context.filesDir, MODELS_DIR), destDirName)
+            // Prune obsolete extracted directories from older app versions.
+            val modelsRoot = File(context.filesDir, MODELS_DIR)
+            for (obsolete in listOf("fairscan_v12_fp32", "mobileclip2_s0_w16")) {
+                val oldDir = File(modelsRoot, obsolete)
+                if (oldDir.exists()) runCatching { oldDir.deleteRecursively() }
+            }
+            val destDir = File(modelsRoot, destDirName)
             if (!destDir.exists() && !destDir.mkdirs()) {
                 Diag.warn(TAG, "failed to create bundled model dir: ${destDir.absolutePath}")
                 return null
@@ -149,6 +155,10 @@ class ModelDownloadManager(
 
         val policy = if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
         WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, policy, request)
+    }
+
+    fun cancelDownload() {
+        WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
     }
 
     fun modelDir(spec: ModelSpec): File =

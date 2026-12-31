@@ -135,10 +135,44 @@ class QuadKalmanFilter(
             return validMeasured
         }
 
+        // Match cyclic corner permutation to prevent quad twist/collapse near ~45-deg tilt.
+        val predPts = predicted.points
+        var bestShift = 0
+        var bestDist2 = Float.POSITIVE_INFINITY
+        for (shift in 0 until 4) {
+            var d2 = 0f
+            for (i in 0 until 4) {
+                val m = pts[(i + shift) % 4]
+                val p = predPts[i]
+                val dx = m.x - p.x
+                val dy = m.y - p.y
+                d2 += dx * dx + dy * dy
+            }
+            if (d2 < bestDist2) {
+                bestDist2 = d2
+                bestShift = shift
+            }
+        }
+        var maxCornerJump2 = 0f
+        for (i in 0 until 4) {
+            val m = pts[(i + bestShift) % 4]
+            val p = predPts[i]
+            val dx = m.x - p.x
+            val dy = m.y - p.y
+            val j2 = dx * dx + dy * dy
+            if (j2 > maxCornerJump2) maxCornerJump2 = j2
+        }
+        if (maxCornerJump2 > 0.25f * 0.25f) {
+            corners = Array(4) { i -> CornerFilter(pts[i].x, pts[i].y) }
+            lastTimestampMs = timestampMs
+            return validMeasured
+        }
+
         val confScale = 1f / confidence.coerceIn(0.3f, 1.0f)
         val adaptiveR = measurementNoise * confScale * confScale
         for (i in 0 until 4) {
-            active[i].update(pts[i].x, pts[i].y, adaptiveR, dt)
+            val m = pts[(i + bestShift) % 4]
+            active[i].update(m.x, m.y, adaptiveR, dt)
         }
         lastTimestampMs = timestampMs
         return quadOf(active)

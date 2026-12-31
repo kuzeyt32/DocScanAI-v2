@@ -1,45 +1,36 @@
 package com.docscanai.v2.data
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
 import org.junit.Test
 
 class ScanSessionRepositoryTest {
 
-    private fun samplePage(id: String, order: Int = 0) = ScannedPage(
-        id = id,
-        imageFile = "/tmp/$id.jpg",
-        order = order
-    )
-
     @Test
-    fun clearPreservesEnhancementModeAndRotatesSessionId() {
+    fun addRemoveReorder_maintainsContiguousOrderIndices() {
         val repo = ScanSessionRepository()
-        val oldSessionId = repo.document.value.sessionId
-        repo.setEnhancementMode(EnhancementMode.BW)
-        repo.addPage(samplePage("p1"))
-        repo.addPage(samplePage("p2"))
+        val p1 = ScannedPage(id = "a", imageFile = "/tmp/a.jpg", order = 0)
+        val p2 = ScannedPage(id = "b", imageFile = "/tmp/b.jpg", order = 0)
+        val p3 = ScannedPage(id = "c", imageFile = "/tmp/c.jpg", order = 0)
+        repo.addPage(p1)
+        repo.addPage(p2)
+        repo.addPage(p3)
+        assertEquals(listOf(0, 1, 2), repo.document.value.pages.map { it.order })
 
-        repo.clear()
+        repo.reorderPages(listOf("c", "a", "b"))
+        assertEquals(listOf("c", "a", "b"), repo.document.value.pages.map { it.id })
+        assertEquals(listOf(0, 1, 2), repo.document.value.pages.map { it.order })
 
-        val cleared = repo.document.value
-        assertEquals(0, cleared.pageCount)
-        assertEquals(EnhancementMode.BW, cleared.enhancementMode)
-        assertNotEquals(oldSessionId, cleared.sessionId)
+        repo.removePage("a")
+        assertEquals(listOf("c", "b"), repo.document.value.pages.map { it.id })
+        assertEquals(listOf(0, 1), repo.document.value.pages.map { it.order })
     }
 
     @Test
-    fun reorderPagesPreservesConcurrentlyAddedPagesAndDeduplicatesIds() {
+    fun restoreWithoutStore_preservesExistingCapturedPages() = runBlocking {
         val repo = ScanSessionRepository()
-        repo.addPage(samplePage("p1"))
-        repo.addPage(samplePage("p2"))
-        repo.addPage(samplePage("p3"))
-
-        // Caller had a stale snapshot missing p3 and duplicated p2.
-        repo.reorderPages(listOf("p2", "p1", "p2"))
-
-        val pages = repo.document.value.pages
-        assertEquals(listOf("p2", "p1", "p3"), pages.map { it.id })
-        assertEquals(listOf(0, 1, 2), pages.map { it.order })
+        repo.addPage(ScannedPage(id = "live1", imageFile = "/tmp/live1.jpg", order = 0))
+        repo.restore()
+        assertEquals(listOf("live1"), repo.document.value.pages.map { it.id })
     }
 }

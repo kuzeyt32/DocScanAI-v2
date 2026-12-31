@@ -89,6 +89,7 @@ fun ExportPdfScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val document by viewModel.document.collectAsStateWithLifecycle()
+    val pendingCount by viewModel.pendingCount.collectAsStateWithLifecycle()
 
     var fileName by rememberSaveable { mutableStateOf(defaultExportFileName()) }
     var pageSize by rememberSaveable { mutableStateOf(PageSize.A4) }
@@ -304,10 +305,14 @@ fun ExportPdfScreen(
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
                 } else {
-                    Button(onClick = { startExport() }, modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { startExport() },
+                        enabled = document.pages.isNotEmpty() && pendingCount == 0,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Icon(Icons.Filled.PictureAsPdf, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Export PDF")
+                        Text(if (pendingCount > 0) "Processing $pendingCount page(s)…" else "Export PDF")
                     }
                 }
 

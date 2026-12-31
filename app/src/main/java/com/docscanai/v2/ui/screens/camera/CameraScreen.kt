@@ -189,6 +189,8 @@ private fun CameraContent(
     val indicator by stateMachine.indicator.collectAsStateWithLifecycle()
     val pendingCount by viewModel.pendingCount.collectAsStateWithLifecycle()
     val processingError by viewModel.processingError.collectAsStateWithLifecycle()
+    val previewAspect by controller.previewAspect.collectAsStateWithLifecycle()
+    var cameraBindError by remember { mutableStateOf<String?>(null) }
     val autoCapture by ServiceLocator.settingsRepository.autoCaptureEnabled
         .collectAsStateWithLifecycle(initialValue = true)
     val aiEnabled by ServiceLocator.settingsRepository.neuralProcessingEnabled
@@ -259,7 +261,9 @@ private fun CameraContent(
             )
         }
     }
-    LaunchedEffect(autoCapture) { stateMachine.autoCaptureEnabled = autoCapture }
+    LaunchedEffect(autoCapture, pendingCount, importBusy) {
+        stateMachine.autoCaptureEnabled = autoCapture && pendingCount < MAX_PENDING_CAPTURES && !importBusy
+    }
 
     DisposableEffect(lifecycleOwner) {
         controller.analyzer = analyzer
@@ -267,7 +271,13 @@ private fun CameraContent(
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     imuMonitor.start()
-                    controller.bind(lifecycleOwner) { stateMachine.onCameraBound() }
+                    controller.bind(
+                        lifecycleOwner,
+                        onError = { t -> cameraBindError = t.message ?: "Camera unavailable" }
+                    ) {
+                        cameraBindError = null
+                        stateMachine.onCameraBound()
+                    }
                 }
                 Lifecycle.Event.ON_STOP -> {
                     torchOn = false
@@ -279,10 +289,6 @@ private fun CameraContent(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            imuMonitor.start()
-            controller.bind(lifecycleOwner) { stateMachine.onCameraBound() }
-        }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             imuMonitor.stop()
@@ -315,10 +321,15 @@ private fun CameraContent(
             factory = { previewView },
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
+                .pointerInput(previewAspect) {
                     detectTapGestures { offset ->
-                        focusPoint = offset
-                        controller.focusAt(offset.x, offset.y)
+                        val fit = PreviewFrameMapping.fitCenter(size.width.toFloat(), size.height.toFloat(), previewAspect)
+                        if (offset.x in fit.left..(fit.left + fit.width) &&
+                            offset.y in fit.top..(fit.top + fit.height)
+                        ) {
+                            focusPoint = offset
+                            controller.focusAt(offset.x, offset.y)
+                        }
                     }
                 }
         )
@@ -327,7 +338,7 @@ private fun CameraContent(
         CaptureOverlay(
             quad = if (showOverlay) frame.quad else null,
             frameAspectRatio = frame.frameAspectRatio,
-            previewAspect = PreviewFrameMapping.PREVIEW_ASPECT,
+            previewAspect = previewAspect,
             active = captureState == CaptureState.LOCKED,
             modifier = Modifier.fillMaxSize()
         )
@@ -377,11 +388,14 @@ private fun CameraContent(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                processingError?.let { msg ->
+                (cameraBindError ?: processingError)?.let { msg ->
                     Surface(
                         color = Color(0xFF7A1F1F).copy(alpha = 0.92f),
                         shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.clickable { viewModel.clearProcessingError() }
+                        modifier = Modifier.clickable {
+                            cameraBindError = null
+                            viewModel.clearProcessingError()
+                        }
                     ) {
                         Text(
                             text = msg,
@@ -391,7 +405,9 @@ private fun CameraContent(
                         )
                     }
                 }
-                CaptureHint(indicator = indicator)
+                CaptureHint(
+                    indicator = if (showOverlay && frame.clippedAtBorder) CaptureIndicator.MOVE_BACK else indicator
+                )
             }
 
             CameraControls(
@@ -409,7 +425,7 @@ private fun CameraContent(
                 shutterEnabled = (captureState == CaptureState.DETECTING ||
                     captureState == CaptureState.LOCKED ||
                     captureState == CaptureState.THUMBNAIL_1S) &&
-                    pendingCount < MAX_PENDING_CAPTURES,
+                    pendingCount < MAX_PENDING_CAPTURES && !importBusy,
                 onShutter = { stateMachine.requestManualCapture() },
                 pages = document.pages,
                 onOpenReview = onOpenReview,
@@ -499,11 +515,13 @@ private fun CaptureHint(indicator: CaptureIndicator, modifier: Modifier = Modifi
     val text = when (indicator) {
         CaptureIndicator.HOLD_STEADY -> "Hold steady — capturing"
         CaptureIndicator.DOCUMENT_DETECTED -> "Document detected"
+        CaptureIndicator.MOVE_BACK -> "Move back — keep all 4 corners inside"
         CaptureIndicator.NONE -> ""
     }
     val accent = when (indicator) {
         CaptureIndicator.HOLD_STEADY -> Color(0xFF66E08A)
         CaptureIndicator.DOCUMENT_DETECTED -> Color(0xFF8AB4F8)
+        CaptureIndicator.MOVE_BACK -> Color(0xFFFFC107)
         CaptureIndicator.NONE -> Color.Transparent
     }
     AnimatedVisibility(
@@ -541,7 +559,8 @@ private fun CaptureOverlay(
         val mapped = q.points.map {
             val (x, y) = PreviewFrameMapping.toCanvas(
                 it, size.width, size.height,
-                if (frameAspectRatio > 0f) frameAspectRatio else previewAspect
+                if (frameAspectRatio > 0f) frameAspectRatio else previewAspect,
+                previewAspect = previewAspect
             )
             Offset(x, y)
         }
@@ -584,17 +603,19 @@ private fun TopControls(
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = if (vaultEnabled) Color(0xFF1F6E43).copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.45f),
-                modifier = Modifier.clickable { onToggleVault() }
-            ) {
-                Text(
-                    text = if (vaultEnabled) "Vault: On" else "Vault: Off",
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                )
+            if (com.docscanai.v2.BuildConfig.DEBUG) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = if (vaultEnabled) Color(0xFF1F6E43).copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.45f),
+                    modifier = Modifier.clickable { onToggleVault() }
+                ) {
+                    Text(
+                        text = if (vaultEnabled) "Vault: On" else "Vault: Off",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
             }
             Surface(
                 shape = RoundedCornerShape(20.dp),
@@ -749,5 +770,5 @@ private fun nextMode(mode: EnhancementMode): EnhancementMode = when (mode) {
 }
 
 private const val MAX_IMPORT_ITEMS = 20
-private const val MAX_PENDING_CAPTURES = 4
+private const val MAX_PENDING_CAPTURES = 2
 private const val THUMB_TOAST_MS = 1200L

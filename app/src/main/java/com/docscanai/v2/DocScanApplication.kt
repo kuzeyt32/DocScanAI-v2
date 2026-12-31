@@ -30,5 +30,21 @@ class DocScanApplication : Application() {
                 }
             }.onFailure { Diag.warn("Settings", "neuralProcessingEnabled mirror failed", it) }
         }
+        appScope.launch {
+            runCatching {
+                ServiceLocator.settingsRepository.trainingVaultEnabled.collect { enabled ->
+                    ServiceLocator.trainingVaultEnabled = BuildConfig.DEBUG && enabled
+                    Diag.log("Settings", "trainingVaultEnabled=${ServiceLocator.trainingVaultEnabled}")
+                }
+            }.onFailure { Diag.warn("Settings", "trainingVaultEnabled mirror failed", it) }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            ServiceLocator.releaseHeavyModels()
+        }
     }
 }

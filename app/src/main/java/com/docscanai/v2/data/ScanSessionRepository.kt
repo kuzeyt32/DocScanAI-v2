@@ -2,10 +2,14 @@ package com.docscanai.v2.data
 
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Session-scoped holder for the current [ScanDocument], mirrored to [SessionStore] so captured
@@ -18,6 +22,7 @@ class ScanSessionRepository(
     private val _document = MutableStateFlow(ScanDocument())
     val document: StateFlow<ScanDocument> = _document.asStateFlow()
     private val restored = AtomicBoolean(false)
+    private val persistMutex = Mutex()
 
     fun addPage(page: ScannedPage) {
         _document.update { doc ->
@@ -68,14 +73,21 @@ class ScanSessionRepository(
         if (!restored.compareAndSet(false, true)) return
         val store = sessionStore ?: return
         store.load()?.let { loaded ->
-            val existingPages = loaded.pages.filter { File(it.imageFile).isFile }.reindex()
-            _document.value = loaded.copy(pages = existingPages)
+            val existingPages = withContext(Dispatchers.IO) {
+                loaded.pages.filter { File(it.imageFile).isFile }.reindex()
+            }
+            _document.update { current ->
+                if (current.pages.isNotEmpty()) current else loaded.copy(pages = existingPages)
+            }
         }
     }
 
-    /** Persists the current [ScanDocument] metadata via [SessionStore]. */
+    /** Persists the current [ScanDocument] metadata via [SessionStore] serially. */
     suspend fun persist() {
-        sessionStore?.save(_document.value)
+        val store = sessionStore ?: return
+        persistMutex.withLock {
+            store.save(_document.value)
+        }
     }
 
     private fun List<ScannedPage>.reindex(): List<ScannedPage> =

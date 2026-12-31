@@ -39,7 +39,12 @@ object BitmapUtils {
             ImageFormat.JPEG -> decodeJpeg(proxy)
             else -> decodeRgba(proxy)
         } ?: return null
-        return rotate(decoded, proxy.imageInfo.rotationDegrees)
+        return try {
+            rotate(decoded, proxy.imageInfo.rotationDegrees)
+        } catch (t: Throwable) {
+            if (!decoded.isRecycled) runCatching { decoded.recycle() }
+            throw t
+        }
     }
 
     /** Rotates [source] by [degrees]; recycles the input when a new bitmap is allocated. */
@@ -182,12 +187,21 @@ object BitmapUtils {
         bottomLeft = Point(0f, height.toFloat())
     )
 
-    private fun decodeJpeg(proxy: ImageProxy): Bitmap? {
+    private fun decodeJpeg(proxy: ImageProxy, maxLongEdge: Int = 4096): Bitmap? {
         val buffer = proxy.planes.firstOrNull()?.buffer ?: return null
         buffer.rewind()
         val bytes = ByteArray(buffer.remaining())
         buffer.get(bytes)
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            var sample = 1
+            val longEdge = max(bounds.outWidth, bounds.outHeight)
+            while (longEdge > 0 && longEdge / (sample * 2) >= maxLongEdge) sample *= 2
+            inSampleSize = sample
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
 
     private fun decodeRgba(proxy: ImageProxy): Bitmap? {

@@ -112,7 +112,8 @@ class ScanPipeline(
                         "still",
                         detection,
                         requireLineProof = false,
-                        runContentAnalysis = false
+                        // Run lightweight content analysis whenever detector lacks built-in doc_prob (e.g. Stage-2).
+                        runContentAnalysis = (detection.docProb == null)
                     )
                 }
                 val docProbReject = detection?.docProb?.let { it < FrameAnalyzer.LIVE_DOC_PROB_THRESHOLD } == true
@@ -196,8 +197,8 @@ class ScanPipeline(
                 false
             }
             val pageSaved = runCatching { BitmapUtils.saveJpeg(enhanced, pageFile, PAGE_JPEG_QUALITY) }.getOrDefault(false)
-            if (!saveRaw && !pageSaved) {
-                throw IOException("Failed to save reprocessed page")
+            if ((!saveRaw && !pageSaved) || (saveRaw && !pageSaved && !rawSaved)) {
+                throw IOException("Failed to save captured page (storage full or I/O error)")
             }
             val thumbPath: String? = try {
                 val thumb = BitmapUtils.createThumbnail(enhanced, THUMB_LONG_EDGE)
@@ -228,7 +229,8 @@ class ScanPipeline(
             Diag.logThrowable("Pipeline", t)
             report(PipelineStage.FAILED, onStage)
             if (!saveRaw) throw t
-            runCatching { BitmapUtils.saveJpeg(source, rawFile, PAGE_JPEG_QUALITY) }
+            val fallbackSaved = runCatching { BitmapUtils.saveJpeg(source, rawFile, PAGE_JPEG_QUALITY) }.getOrDefault(false)
+            if (!fallbackSaved) throw t
             ScannedPage(
                 id = pageId,
                 imageFile = rawFile.absolutePath,

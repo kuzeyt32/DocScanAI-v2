@@ -36,6 +36,8 @@ class SessionStore(private val context: Context) {
     suspend fun save(document: ScanDocument) {
         runCatching {
             context.sessionDataStore.edit { prefs -> prefs[documentKey] = encode(document) }
+        }.onFailure { t ->
+            com.docscanai.v2.core.util.Diag.warn("SessionStore", "save failed: ${t.message}")
         }
     }
 
@@ -79,8 +81,8 @@ class SessionStore(private val context: Context) {
         val pagesArray = root.optJSONArray("pages") ?: JSONArray()
         val pages = ArrayList<ScannedPage>(pagesArray.length())
         for (i in 0 until pagesArray.length()) {
-            val p = pagesArray.getJSONObject(i)
-            pages.add(
+            val page = runCatching {
+                val p = pagesArray.getJSONObject(i)
                 ScannedPage(
                     id = p.getString("id"),
                     imageFile = p.getString("imageFile"),
@@ -95,7 +97,10 @@ class SessionStore(private val context: Context) {
                         PageEnhanceSettings()
                     }
                 )
-            )
+            }.onFailure { t ->
+                com.docscanai.v2.core.util.Diag.warn("SessionStore", "skipping corrupt page[$i]: ${t.message}")
+            }.getOrNull()
+            if (page != null) pages.add(page)
         }
         return ScanDocument(
             sessionId = root.optString("sessionId").ifBlank { UUID.randomUUID().toString() },

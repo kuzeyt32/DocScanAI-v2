@@ -34,6 +34,7 @@ data class FrameSnapshot(
     val gatePass: Boolean = false,
     val gateScore: Double = 0.0,
     val autoCaptureEligible: Boolean = false,
+    val clippedAtBorder: Boolean = false,
     val frameSignature: ByteArray? = null,
     val frameTimestampMs: Long = 0L,
     val frameAspectRatio: Float = PreviewFrameMapping.PREVIEW_ASPECT
@@ -157,6 +158,7 @@ class FrameAnalyzer(
 
                     var accepted: Quad? = null
                     var autoEligible = false
+                    var clippedAtBorder = false
                     var gateScore = 0.0
 
                     if (rawQuad != null) {
@@ -174,7 +176,8 @@ class FrameAnalyzer(
                                 val (liveOk, autoOk) = evaluateDualHeadGate(builtInDocProb, detection.maskScore)
                                 if (liveOk) {
                                     accepted = rawQuad
-                                    autoEligible = autoOk
+                                    clippedAtBorder = PagePlausibility.isQuadClippedAtBorder(rawQuad, working.width, working.height)
+                                    autoEligible = autoOk && !clippedAtBorder
                                 }
                             }
                         } else if (documentPresenceGate == null || detection.provenance != QuadProvenance.SEGMENTATION_MODEL) {
@@ -256,6 +259,7 @@ class FrameAnalyzer(
                                 gatePass = accepted != null,
                                 gateScore = gateScore,
                                 autoCaptureEligible = autoEligible && accepted != null && imuMotionMonitor.isStill,
+                                clippedAtBorder = clippedAtBorder && accepted != null,
                                 signature = signature,
                                 timestampMs = timestampMs,
                                 aspectRatio = aspectRatio
@@ -303,6 +307,7 @@ class FrameAnalyzer(
         gatePass: Boolean,
         gateScore: Double,
         autoCaptureEligible: Boolean,
+        clippedAtBorder: Boolean = false,
         signature: ByteArray?,
         timestampMs: Long,
         aspectRatio: Float
@@ -312,6 +317,7 @@ class FrameAnalyzer(
             gatePass = gatePass,
             gateScore = gateScore,
             autoCaptureEligible = autoCaptureEligible,
+            clippedAtBorder = clippedAtBorder,
             frameSignature = signature,
             frameTimestampMs = timestampMs,
             frameAspectRatio = aspectRatio

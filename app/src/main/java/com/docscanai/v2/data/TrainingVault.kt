@@ -59,13 +59,22 @@ class TrainingVault(private val context: Context) {
                 }
                 try {
                     FileOutputStream(tmpJpg).use { out ->
-                        scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                        val ok = scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                        if (!ok) {
+                            tmpJpg.delete()
+                            return
+                        }
+                    }
+                    if (tmpJpg.length() <= 0L) {
+                        tmpJpg.delete()
+                        return
                     }
                     if (!tmpJpg.renameTo(jpgFile)) {
                         tmpJpg.copyTo(jpgFile, overwrite = true)
                         tmpJpg.delete()
                     }
                 } finally {
+                    if (tmpJpg.exists()) runCatching { tmpJpg.delete() }
                     if (scaled !== rawBitmap && !scaled.isRecycled) {
                         runCatching { scaled.recycle() }
                     }
@@ -157,15 +166,20 @@ class TrainingVault(private val context: Context) {
     }
 
     private fun pruneIfNeeded(dir: File) {
+        // Always sweep stale .tmp files from interrupted writes.
+        dir.listFiles { f -> f.isFile && f.name.endsWith(".tmp") }?.forEach {
+            runCatching { it.delete() }
+        }
         val jsons = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return
-        if (jsons.size <= MAX_VAULT_ITEMS) return
-        val sorted = jsons.sortedBy { it.lastModified() }
-        val dropCount = sorted.size - MAX_VAULT_ITEMS
-        for (i in 0 until dropCount) {
-            val jf = sorted[i]
+        val sorted = jsons.sortedBy { it.lastModified() }.toMutableList()
+        var totalBytes = dir.listFiles { f -> f.isFile }?.sumOf { it.length() } ?: 0L
+        while (sorted.size > MAX_VAULT_ITEMS || (totalBytes > MAX_VAULT_BYTES && sorted.isNotEmpty())) {
+            val jf = sorted.removeAt(0)
             val stem = jf.name.removeSuffix(".json")
+            val jpg = File(dir, "$stem.jpg")
+            totalBytes -= jf.length() + (if (jpg.isFile) jpg.length() else 0L)
             runCatching { jf.delete() }
-            runCatching { File(dir, "$stem.jpg").delete() }
+            runCatching { jpg.delete() }
         }
     }
 
@@ -186,5 +200,6 @@ class TrainingVault(private val context: Context) {
         private const val MAX_LONG_EDGE = 2048
         private const val JPEG_QUALITY = 92
         private const val MAX_VAULT_ITEMS = 1000
+        private const val MAX_VAULT_BYTES = 300L * 1024L * 1024L
     }
 }

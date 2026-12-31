@@ -551,6 +551,28 @@ object PagePlausibility {
     private const val CORR_HI = 0.60
     private const val EDGE_MIN_LO = 0.005
     private const val EDGE_MIN_HI = 0.030
+    /**
+     * Returns true when `>= 2` corners of [quad] lie within [marginFrac] of the frame border
+     * (indicating the document edge is clipped by the camera frame so auto-capture should wait).
+     */
+    internal fun isQuadClippedAtBorder(
+        quad: Quad,
+        width: Int,
+        height: Int,
+        marginFrac: Float = 0.015f
+    ): Boolean {
+        if (width <= 0 || height <= 0) return false
+        val mx = width * marginFrac
+        val my = height * marginFrac
+        var borderCorners = 0
+        for (p in quad.points) {
+            if (p.x <= mx || p.x >= width - mx || p.y <= my || p.y >= height - my) {
+                borderCorners++
+            }
+        }
+        return borderCorners >= 2
+    }
+
     private const val EDGE_MAX_LO = 0.160
     private const val EDGE_MAX_HI = 0.350
 }

@@ -214,7 +214,9 @@ class ScanSessionViewModel(
         return reprocessPage(
             pageId = pageId,
             targetMode = mode,
-            quadOverride = page.corners,
+            // Avoid double-cropping when rawFile is absent and page.imageFile is already cropped.
+            quadOverride = if (page.rawFile != null) page.corners else null,
+            useFullFrameWhenNull = (page.rawFile == null && mode != EnhancementMode.UNCUT),
             updateCornersFromResult = false,
             errorPrefix = "Mode change failed."
         )
@@ -272,21 +274,42 @@ class ScanSessionViewModel(
         targetMode: EnhancementMode,
         quadOverride: Quad?,
         updateCornersFromResult: Boolean,
-        errorPrefix: String
+        errorPrefix: String,
+        useFullFrameWhenNull: Boolean = false
     ): ScannedPage? {
         val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
         val rawPath = page.rawFile ?: page.imageFile
-        val origBounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        android.graphics.BitmapFactory.decodeFile(rawPath, origBounds)
-        val bitmap = withContext(Dispatchers.IO) {
-            BitmapUtils.decodeBoundedFile(rawPath, maxLongEdge = 4096)
+        val decodedInfo = withContext(Dispatchers.IO) {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(rawPath, bounds)
+            val exifOrient = runCatching {
+                androidx.exifinterface.media.ExifInterface(rawPath)
+                    .getAttributeInt(
+                        androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                        androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+                    )
+            }.getOrDefault(androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL)
+            val swap = exifOrient == androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90 ||
+                exifOrient == androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270 ||
+                exifOrient == androidx.exifinterface.media.ExifInterface.ORIENTATION_TRANSPOSE ||
+                exifOrient == androidx.exifinterface.media.ExifInterface.ORIENTATION_TRANSVERSE
+            val rawW = if (swap) bounds.outHeight else bounds.outWidth
+            val rawH = if (swap) bounds.outWidth else bounds.outHeight
+            val bmp = BitmapUtils.decodeBoundedFile(rawPath, maxLongEdge = 4096) ?: return@withContext null
+            Triple(bmp, rawW, rawH)
         } ?: return null
-        val origW = if (origBounds.outWidth > 0) origBounds.outWidth else bitmap.width
-        val origH = if (origBounds.outHeight > 0) origBounds.outHeight else bitmap.height
+        val bitmap = decodedInfo.first
+        val origW = if (decodedInfo.second > 0) decodedInfo.second else bitmap.width
+        val origH = if (decodedInfo.third > 0) decodedInfo.third else bitmap.height
         val downscaled = bitmap.width != origW || bitmap.height != origH
         val toWorkX = if (downscaled) bitmap.width.toFloat() / origW.toFloat() else 1f
         val toWorkY = if (downscaled) bitmap.height.toFloat() / origH.toFloat() else 1f
-        val scaledOverride = quadOverride?.let { q ->
+        val effectiveOverride = quadOverride ?: if (useFullFrameWhenNull) {
+            BitmapUtils.fullFrameQuad(origW, origH)
+        } else {
+            null
+        }
+        val scaledOverride = effectiveOverride?.let { q ->
             if (!downscaled) q else Quad(
                 topLeft = com.docscanai.v2.data.Point(q.topLeft.x * toWorkX, q.topLeft.y * toWorkY),
                 topRight = com.docscanai.v2.data.Point(q.topRight.x * toWorkX, q.topRight.y * toWorkY),
@@ -344,7 +367,7 @@ class ScanSessionViewModel(
             }
             repository.persist()
             withContext(Dispatchers.IO) {
-                if (oldImageFile != page.rawFile && oldImageFile != reprocessed.imageFile) {
+                if (page.rawFile != null && oldImageFile != page.rawFile && oldImageFile != reprocessed.imageFile) {
                     runCatching { File(oldImageFile).delete() }
                 }
                 if (oldThumbFile != null && oldThumbFile != reprocessed.thumbnailFile) {

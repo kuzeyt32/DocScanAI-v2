@@ -55,11 +55,12 @@ object PreviewFrameMapping {
         point: Point,
         canvasWidth: Float,
         canvasHeight: Float,
-        analysisAspect: Float
+        analysisAspect: Float,
+        previewAspect: Float = PREVIEW_ASPECT
     ): Pair<Float, Float> {
         if (canvasWidth <= 0f || canvasHeight <= 0f) return 0f to 0f
-        val (u, v) = analysisToStillNormalized(point, analysisAspect)
-        val fit = fitCenter(canvasWidth, canvasHeight, PREVIEW_ASPECT)
+        val (u, v) = analysisToStillNormalized(point, analysisAspect, previewAspect)
+        val fit = fitCenter(canvasWidth, canvasHeight, previewAspect)
         return (fit.left + u * fit.width) to (fit.top + v * fit.height)
     }
 
@@ -67,9 +68,10 @@ object PreviewFrameMapping {
         x: Float,
         y: Float,
         canvasWidth: Float,
-        canvasHeight: Float
+        canvasHeight: Float,
+        previewAspect: Float = PREVIEW_ASPECT
     ): Pair<Float, Float> {
-        val fit = fitCenter(canvasWidth, canvasHeight, PREVIEW_ASPECT)
+        val fit = fitCenter(canvasWidth, canvasHeight, previewAspect)
         if (fit.width <= 0f || fit.height <= 0f) return 0f to 0f
         return ((x - fit.left) / fit.width) to ((y - fit.top) / fit.height)
     }

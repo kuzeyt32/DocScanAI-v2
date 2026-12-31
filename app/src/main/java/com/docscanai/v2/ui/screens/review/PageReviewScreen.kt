@@ -77,6 +77,7 @@ fun PageReviewScreen(
     onAddMore: () -> Unit
 ) {
     val document by viewModel.document.collectAsStateWithLifecycle()
+    val pendingCount by viewModel.pendingCount.collectAsStateWithLifecycle()
     var pendingDeleteId by remember { mutableStateOf<String?>(null) }
     var confirmDeleteAll by remember { mutableStateOf(false) }
 
@@ -112,8 +113,13 @@ fun PageReviewScreen(
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
             Text(
-                text = if (document.pageCount == 1) "1 page captured"
-                else "${document.pageCount} pages captured",
+                text = if (pendingCount > 0) {
+                    "${document.pageCount} saved  •  Processing $pendingCount…"
+                } else if (document.pageCount == 1) {
+                    "1 page captured"
+                } else {
+                    "${document.pageCount} pages captured"
+                },
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.padding(vertical = 8.dp)
@@ -186,10 +192,10 @@ fun PageReviewScreen(
                 }
                 Button(
                     onClick = onExport,
-                    enabled = document.pages.isNotEmpty(),
+                    enabled = document.pages.isNotEmpty() && pendingCount == 0,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Export PDF")
+                    Text(if (pendingCount > 0) "Processing…" else "Export PDF")
                 }
             }
         }

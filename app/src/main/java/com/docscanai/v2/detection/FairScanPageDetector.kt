@@ -144,6 +144,10 @@ class FairScanPageDetector(
                 docProb = null
             }
 
+            if (fastLive && docProb != null && docProb < com.docscanai.v2.capture.FrameAnalyzer.LIVE_DOC_PROB_THRESHOLD) {
+                return null
+            }
+
             val plane = inputSize * inputSize
             if (probs.size != plane) {
                 Diag.warn(TAG, "unexpected $label output length=${probs.size}, expected=$plane")

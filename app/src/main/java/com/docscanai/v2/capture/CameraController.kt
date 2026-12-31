@@ -26,6 +26,9 @@ import com.docscanai.v2.core.util.Diag
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * CameraX wrapper with **3-stream 4:3 parity**:
@@ -48,7 +51,15 @@ class CameraController(
     @Volatile private var bindGeneration = 0
     @Volatile private var released = false
 
-    fun bind(lifecycleOwner: LifecycleOwner, onReady: () -> Unit = {}) {
+    private val _previewAspect = MutableStateFlow(PreviewFrameMapping.PREVIEW_ASPECT)
+    /** Actual upright `width / height` ratio reported by CameraX after binding. */
+    val previewAspect: StateFlow<Float> = _previewAspect.asStateFlow()
+
+    fun bind(
+        lifecycleOwner: LifecycleOwner,
+        onError: (Throwable) -> Unit = {},
+        onReady: () -> Unit = {}
+    ) {
         val myGen = ++bindGeneration
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
@@ -100,6 +111,12 @@ class CameraController(
                     .setResolutionSelector(
                         ResolutionSelector.Builder()
                             .setAspectRatioStrategy(aspect43)
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    Size(4032, 3024),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                                )
+                            )
                             .build()
                     )
                     .build()
@@ -112,12 +129,21 @@ class CameraController(
                     analysis,
                     capture
                 )
+                preview.resolutionInfo?.let { info ->
+                    val r = info.resolution
+                    val uprightW = if (info.rotationDegrees % 180 == 90) r.height else r.width
+                    val uprightH = if (info.rotationDegrees % 180 == 90) r.width else r.height
+                    if (uprightW > 0 && uprightH > 0) {
+                        _previewAspect.value = uprightW.toFloat() / uprightH.toFloat()
+                    }
+                }
                 imageAnalysis = analysis
                 imageCapture = capture
                 onReady()
             } catch (t: Throwable) {
                 runCatching { pendingAnalysis?.clearAnalyzer() }
                 Log.e(TAG, "Failed to bind camera use cases", t)
+                onError(t)
             }
         }, ContextCompat.getMainExecutor(context))
     }

@@ -111,6 +111,7 @@ fun ModelDownloadScreen(
     fun skip() {
         if (navigated) return
         navigated = true
+        manager.cancelDownload()
         scope.launch {
             settings.setFirstLaunchCompleted(true)
             onContinue()
@@ -181,7 +182,7 @@ fun ModelDownloadScreen(
 
             Button(
                 onClick = { startDownload() },
-                enabled = !anyActive && !allReady,
+                enabled = online && !anyActive && !allReady,
                 modifier = Modifier.fillMaxWidth().height(52.dp)
             ) {
                 Icon(Icons.Filled.CloudDownload, contentDescription = null)
@@ -251,6 +252,7 @@ private fun ModelRow(
                 Text(
                     text = when {
                         isReady -> "Ready"
+                        status?.state == ModelState.DOWNLOADING && status.error != null -> "Retrying… (${status.error})"
                         status?.state == ModelState.DOWNLOADING -> "Downloading…"
                         status?.state == ModelState.VERIFYING -> "Verifying…"
                         isError -> "Download failed"
@@ -258,7 +260,9 @@ private fun ModelRow(
                     },
                     style = MaterialTheme.typography.labelLarge
                 )
-                if (isError) TextButton(onClick = onRetry) { Text("Retry") }
+                if (isError || (status?.state == ModelState.DOWNLOADING && status.error != null)) {
+                    TextButton(onClick = onRetry) { Text("Retry") }
+                }
             }
             if (active) {
                 LinearProgressIndicator(progress = { status?.progress ?: 0f }, modifier = Modifier.fillMaxWidth())

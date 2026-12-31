@@ -91,4 +91,30 @@ class QuadKalmanFilterTest {
         assertNotNull(out)
         assertTrue(out!!.points.all { it.x.isFinite() && it.y.isFinite() })
     }
+
+    @Test
+    fun cyclicCornerIndexFlip_near45Deg_doesNotTwistOrCollapseQuad() {
+        val kf = QuadKalmanFilter()
+        // Near-square diamond rotated ~45 deg inside [0, 1]
+        val base = Quad(
+            topLeft = Point(0.50f, 0.20f),
+            topRight = Point(0.80f, 0.50f),
+            bottomRight = Point(0.50f, 0.80f),
+            bottomLeft = Point(0.20f, 0.50f)
+        )
+        kf.update(base, timestampMs = 0L)
+        // Simulate 1-step cyclic index shift from orderQuadCw jitter (same polygon!)
+        val shifted = Quad(
+            topLeft = Point(0.20f, 0.50f),
+            topRight = Point(0.50f, 0.20f),
+            bottomRight = Point(0.80f, 0.50f),
+            bottomLeft = Point(0.50f, 0.80f)
+        )
+        val out = kf.update(shifted, timestampMs = 33L)!!
+        // Corner 0 must stay near (0.50, 0.20), NOT jump toward (0.20, 0.50) midpoint!
+        assertEquals(0.50f, out.topLeft.x, 0.02f)
+        assertEquals(0.20f, out.topLeft.y, 0.02f)
+        assertEquals(0.80f, out.topRight.x, 0.02f)
+        assertEquals(0.50f, out.topRight.y, 0.02f)
+    }
 }

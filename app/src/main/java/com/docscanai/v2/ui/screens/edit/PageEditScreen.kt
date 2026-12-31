@@ -307,6 +307,11 @@ fun PageEditScreen(
                                 cropError = "Corners must form a convex quadrilateral."
                                 return@Button
                             }
+                            val sz = rawSize
+                            if (sz != null && QuadGeometry.polygonArea(ordered) < 0.02 * sz.first.toDouble() * sz.second.toDouble()) {
+                                cropError = "Selected area is too small."
+                                return@Button
+                            }
                             val q = Quad(
                                 topLeft = Point(ordered[0].x.toFloat(), ordered[0].y.toFloat()),
                                 topRight = Point(ordered[1].x.toFloat(), ordered[1].y.toFloat()),

@@ -47,7 +47,13 @@ class SettingsRepository(private val context: Context) {
         prefsFlow.map { it[Keys.NEURAL_PROCESSING_ENABLED] ?: true }
 
     val trainingVaultEnabled: Flow<Boolean> =
-        prefsFlow.map { it[Keys.TRAINING_VAULT_ENABLED] ?: true }
+        prefsFlow.map {
+            if (com.docscanai.v2.BuildConfig.DEBUG) {
+                it[Keys.TRAINING_VAULT_ENABLED] ?: true
+            } else {
+                false
+            }
+        }
 
     suspend fun setFirstLaunchCompleted(completed: Boolean) {
         context.docScanV2DataStore.edit { it[Keys.FIRST_LAUNCH_COMPLETED] = completed }

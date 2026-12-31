@@ -47,7 +47,7 @@ object ServiceLocator {
     var neuralProcessingEnabled: Boolean = true
 
     @Volatile
-    var trainingVaultEnabled: Boolean = true
+    var trainingVaultEnabled: Boolean = com.docscanai.v2.BuildConfig.DEBUG
 
     fun init(context: Context) {
         applicationContext = context.applicationContext
@@ -104,10 +104,22 @@ object ServiceLocator {
     @Volatile private var cachedStage2Model: OnnxModel? = null
     @Volatile private var cachedDewarpGridModel: OnnxModel? = null
     @Volatile private var cachedDocGateModel: OnnxModel? = null
+    private val liveModelFailed = AtomicBoolean(false)
+    private val stage2ModelFailed = AtomicBoolean(false)
+    private val docGateModelFailed = AtomicBoolean(false)
 
     val fairScanModel: OnnxModel?
-        get() = cachedFairScanModel ?: synchronized(modelLock) {
-            cachedFairScanModel ?: createFairScanModel()?.also { cachedFairScanModel = it }
+        get() {
+            cachedFairScanModel?.let { return it }
+            if (liveModelFailed.get()) return null
+            return synchronized(modelLock) {
+                cachedFairScanModel ?: if (liveModelFailed.get()) {
+                    null
+                } else {
+                    createFairScanModel()?.also { cachedFairScanModel = it }
+                        ?: run { liveModelFailed.set(true); null }
+                }
+            }
         }
 
     private fun createFairScanModel(): OnnxModel? {
@@ -116,25 +128,10 @@ object ServiceLocator {
             assetPath = ModelRegistry.BUNDLED_LIVE_STUDENT_ASSET_PATH,
             destDirName = ModelRegistry.BUNDLED_LIVE_STUDENT_DIR,
             fileName = ModelRegistry.BUNDLED_LIVE_STUDENT_FILE_NAME
-        )
-        if (liveFile != null) {
-            return try {
-                OnnxModel.load(staticFastCpuFactory, liveFile)?.also {
-                    Diag.log(TAG, "LiveStudent 256 W16 ONNX loaded bytes=${liveFile.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
-                }
-            } catch (t: Throwable) {
-                Diag.logThrowable(TAG, t)
-                null
-            }
-        }
-        val file = modelDownloadManager.ensureBundledModel(
-            assetPath = ModelRegistry.BUNDLED_FAIRSCAN_ASSET_PATH,
-            destDirName = ModelRegistry.BUNDLED_FAIRSCAN_DIR,
-            fileName = ModelRegistry.BUNDLED_FAIRSCAN_FILE_NAME
         ) ?: return null
         return try {
-            OnnxModel.load(staticFastCpuFactory, file)?.also {
-                Diag.log(TAG, "FairScan FP32 ONNX loaded bytes=${file.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
+            OnnxModel.load(staticFastCpuFactory, liveFile)?.also {
+                Diag.log(TAG, "LiveStudent 256 W16 ONNX loaded bytes=${liveFile.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
             }
         } catch (t: Throwable) {
             Diag.logThrowable(TAG, t)
@@ -143,8 +140,17 @@ object ServiceLocator {
     }
 
     val stage2Model: OnnxModel?
-        get() = cachedStage2Model ?: synchronized(modelLock) {
-            cachedStage2Model ?: createStage2Model()?.also { cachedStage2Model = it }
+        get() {
+            cachedStage2Model?.let { return it }
+            if (stage2ModelFailed.get()) return null
+            return synchronized(modelLock) {
+                cachedStage2Model ?: if (stage2ModelFailed.get()) {
+                    null
+                } else {
+                    createStage2Model()?.also { cachedStage2Model = it }
+                        ?: run { stage2ModelFailed.set(true); null }
+                }
+            }
         }
 
     private fun createStage2Model(): OnnxModel? {
@@ -183,8 +189,17 @@ object ServiceLocator {
     }
 
     val docGateModel: OnnxModel?
-        get() = cachedDocGateModel ?: synchronized(modelLock) {
-            cachedDocGateModel ?: createDocGateModel()?.also { cachedDocGateModel = it }
+        get() {
+            cachedDocGateModel?.let { return it }
+            if (docGateModelFailed.get()) return null
+            return synchronized(modelLock) {
+                cachedDocGateModel ?: if (docGateModelFailed.get()) {
+                    null
+                } else {
+                    createDocGateModel()?.also { cachedDocGateModel = it }
+                        ?: run { docGateModelFailed.set(true); null }
+                }
+            }
         }
 
     private fun createDocGateModel(): OnnxModel? {
@@ -257,10 +272,21 @@ object ServiceLocator {
         ScanPipeline(requireContext(), pageDetector, dewarpProcessor, enhancer)
     }
 
+    /** Frees heavy post-capture ONNX sessions under memory pressure. */
+    fun releaseHeavyModels() {
+        synchronized(modelLock) {
+            cachedStage2Model?.let { runCatching { it.close() } }
+            cachedStage2Model = null
+            cachedDewarpGridModel?.let { runCatching { it.close() } }
+            cachedDewarpGridModel = null
+        }
+        Diag.log(TAG, "Released heavy models (stage2, uvdoc) under memory pressure")
+    }
+
     fun modelPresenceSummary(): String = runCatching {
-        "fairScanBundled=true " +
-            "stage2Bundled=true " +
-            "docGateBundled=true " +
+        "liveStudentLoaded=${cachedFairScanModel != null} " +
+            "liveStudentFailed=${liveModelFailed.get()} " +
+            "stage2Loaded=${cachedStage2Model != null} " +
             "uvDocGridDownloaded=${modelDownloadManager.isModelAvailable(ModelRegistry.ID_M2_DEWARP_GRID)} " +
             "neuralEnabled=$neuralProcessingEnabled"
     }.getOrElse { "modelPresence=<error>" }

@@ -5,6 +5,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import com.docscanai.v2.core.util.Diag
 import java.util.concurrent.atomic.AtomicLong
@@ -31,6 +33,8 @@ class ImuMotionMonitor(
     private val lastMotionAtMs = AtomicLong(0L)
     private val lastUnsteadyAtMs = AtomicLong(0L)
     @Volatile private var started = false
+    private var sensorThread: HandlerThread? = null
+    private var sensorHandler: Handler? = null
 
     val isMoving: Boolean
         get() {
@@ -52,15 +56,26 @@ class ImuMotionMonitor(
         started = true
         lastMotionAtMs.set(0L)
         lastUnsteadyAtMs.set(0L)
-        val okGyro = gyroSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) } ?: false
-        val okAccel = accelSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) } ?: false
-        Diag.log(TAG, "IMU started gyro=$okGyro accel=$okAccel")
+        val thread = HandlerThread("docscan-imu").apply { start() }
+        val handler = Handler(thread.looper)
+        sensorThread = thread
+        sensorHandler = handler
+        val okGyro = gyroSensor?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+        } ?: false
+        val okAccel = accelSensor?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+        } ?: false
+        Diag.log(TAG, "IMU started gyro=$okGyro accel=$okAccel (bg thread)")
     }
 
     fun stop() {
         if (!started) return
         started = false
         runCatching { sensorManager?.unregisterListener(this) }
+        sensorThread?.let { runCatching { it.quitSafely() } }
+        sensorThread = null
+        sensorHandler = null
         lastMotionAtMs.set(0L)
         lastUnsteadyAtMs.set(0L)
     }

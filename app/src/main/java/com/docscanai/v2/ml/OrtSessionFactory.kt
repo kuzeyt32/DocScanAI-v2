@@ -104,8 +104,9 @@ class OrtSessionFactory(
         }
         if (useXnnpack) {
             try {
+                runCatching { options.addConfigEntry("session.intra_op.allow_spinning", "0") }
                 options.addXnnpack(mapOf("intra_op_num_threads" to intraOpThreads.coerceAtLeast(1).toString()))
-                Diag.log(TAG, "XNNPACK enabled threads=${intraOpThreads.coerceAtLeast(1)}")
+                Diag.log(TAG, "XNNPACK enabled threads=${intraOpThreads.coerceAtLeast(1)} allow_spinning=0")
             } catch (t: Throwable) {
                 Diag.warn(TAG, "addXnnpack unavailable, using plain CPU EP: ${t.message}")
             }
