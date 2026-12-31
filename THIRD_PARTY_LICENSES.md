@@ -1,24 +1,20 @@
 # Third-Party Licenses — DocScan AI v2
 
-DocScan AI v2 includes or optionally downloads the following third-party models and libraries:
+DocScan AI v2 (`v2.1.0`, `com.docscanai.v2`) includes or optionally downloads the following third-party models and libraries:
 
-## 1. FairScan Segmentation Model v1.2.0 & Quad Extractor (`GPL-3.0`)
-- **Upstream:** `https://github.com/pynicolas/fairscan-segmentation-model` (release `v1.2.0`) and `pynicolas/fairscan` (`ContourOrientation` contour-to-quad algorithm)
-- **Author:** Pierre-Yves Nicolas
-- **License:** GNU General Public License v3.0 (GPL-3.0)
-- **Full license text:** Bundled at `app/src/main/assets/licenses/FAIRSCAN_GPL3_LICENSE.txt`
-- **Local asset:** `app/src/main/assets/models/fairscan_v1.2.0_fp32.onnx` (exported reproducibly from `fairscan-segmentation-model.pt` via `tools/export_fairscan_onnx.py`)
-- **SHA-256 (exported FP32 ONNX):** `423e1bb875c1c22ea3e0207bf1b6143a77212ff41253ba002e59dc4f1fed45d2`
-- **Note:** Because FairScan components are GPL-3.0, any redistribution of DocScan AI v2 must comply with GPL-3.0 terms. DocScan AI v2 is developed primarily for personal use.
+## 1. Clean-Room Mask-to-Quad Extractor (`Apache-2.0`)
+- **Files:** `MaskQuadExtractor.kt` and `QuadGeometry.kt` (greedy minimum-area circumscribing quad + IRLS Huber outer refit + asymmetric soft-IoU).
+- **License:** Apache License 2.0 (original clean-room implementation).
+- **Note:** Legacy FairScan `GPL-3.0` extractor (`FairScanMaskQuadExtractor.kt`), `FAIRSCAN_GPL3_LICENSE.txt`, and `MobileCLIP2-S0` (`apple-amlr`) assets have been removed from the repository and APK.
 
-## 2. MobileCLIP2-S0 Vision Encoder (`MIT` ONNX export / `apple-amlr` upstream weights)
-- **ONNX export:** `https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx` (`MIT` license)
-- **Upstream architecture & weights:** Apple `MobileCLIP2-S0` (`apple-amlr` — Apple Machine Learning Research License; personal/research use)
-- **Local assets:** `app/src/main/assets/models/mobileclip2_s0_vision_w16.onnx` (weight-only FP16 static `[1,3,256,256]->[1,512]`) and `app/src/main/assets/models/doc_gate_prompts_v1.bin` (precomputed L2-normalized prompt embeddings), generated reproducibly via `tools/export_doc_gate_onnx.py`
+## 2. Bundled On-Device Detection Models (Personal-Use Pre-Launch State)
+- **`live_student_256_w16.onnx` (`2.97 MB`, `256×256` dual-head):** `MobileNetV4-Conv-Small` (`Apache-2.0` backbone via `timm`) + pure-XNNPACK `LiteBNFPN` (`probs` + `doc_prob`).
+- **`stage2_convnext_small_640_w16.onnx` (`103.35 MB`, `640×640`):** `ConvNeXt-Small` (`MIT` / `Apache-2.0` backbone via `timm` / `smp`) + `FPN`.
+- **Pre-launch provenance note:** Current personal-use weights bundled locally were trained/distilled using FairScan/DocCorner data. Prior to any public Play Store / ad-supported release, both `.onnx` weights will be replaced by `commercial_clean` weights trained strictly on owned real-photo data ([`docs/08_OWNED_DATA_COLLECTION_PROTOCOL.md`](docs/08_OWNED_DATA_COLLECTION_PROTOCOL.md)) and permissive commercial-safe packs.
 
 ## 3. UVDoc 45×31 Grid Dewarp (`Apache-2.0`)
 - **Upstream:** `https://huggingface.co/fredcallagan/uvdoc-grid-onnx` (derived from `PaddlePaddle/UVDoc_onnx` / UVDoc)
-- **License:** Apache License 2.0 (optional one-time in-app download; not bundled inside APK)
+- **License:** Apache License 2.0 (optional one-time in-app download; not bundled inside APK).
 
 ## 4. Core Android & CV Dependencies
 - **OpenCV for Android (`org.opencv:opencv:4.12.0`):** Apache License 2.0

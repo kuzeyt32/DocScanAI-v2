@@ -593,7 +593,7 @@ def main() -> int:
         img_path = VAULT_DIR / case["file"]
         expect = case["expect"]
         failures: list[str] = []
-        bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+        bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
         if bgr is None:
             failures.append(f"unreadable image: {img_path}")
             all_ok = False

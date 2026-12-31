@@ -39,8 +39,8 @@ Measured on all **158** real photos in `C:\Users\Kuzey\Desktop\DocScanAI\corpus_
 |---|---|---|---|
 | **Owner `TrainingVault` / `corpus_owner`** | Real target books, spirals, white desks, phone optics | **100% Owner Copyright** | Highest real-world value; keep private |
 | **`SmartDoc-2015` (Challenge 1)** | Real smartphone video frames + 4-corner GT | **CC-BY-4.0** | `dronefreak/SmartDoc2015-Page-Detection` (clip-strided) or `jchazalon/smartdoc15-ch1-dataset` releases. *(Do NOT use SmartDoc-2017 — it is CC-BY-SA-4.0.)* |
-| **`UVDoc-Dataset`** | 20K real-paper warped geometries + masks/UV grids | **CC-BY-4.0** (data) / **MIT** (code) | Direct link: `https://igl.ethz.ch/projects/uvdoc/UVDoc_final.zip` (`29.54 GB`, no HF gating) |
-| **`Doc3D`** (`StonyBrook-CVLab/doc3D-dataset`) | 100K Blender-rendered 3D curved/folded docs + exact masks/UV | **MIT** | Gated HF repo — requires free HF account access approval + `HF_TOKEN` |
+| **`UVDoc_raw.zip` (`samples/` ONLY)** | 1,008 real 3D physical curved paper geometries | **MIT** | Safe **only** for raw physical geometries; **DO NOT use `UVDoc_final.zip`** (bundles DTD + DeepFloyd IF NC + ACM TOG — see [`07_REAL_COMMERCIAL_DATA_FACTORY.md`](07_REAL_COMMERCIAL_DATA_FACTORY.md)) |
+| **`Doc3D` raw RGB** | *BLOCKED for commercial builds* | **BLOCKED (NC textures)** | Raw RGB contains *Yes! Magazine* CC-NC textures — do **not** use for Play Store builds (see [`07_REAL_COMMERCIAL_DATA_FACTORY.md`](07_REAL_COMMERCIAL_DATA_FACTORY.md)) |
 | **`DocLayNet`** (`docling-project/DocLayNet-v1.1`) | ~80K diverse PDF page foreground textures | **CDLA-Permissive-1.0** | Streamable via Hugging Face `datasets` |
 | **`PubLayNet`** | ~360K two-column academic page textures | **CDLA-Permissive-1.0** | IBM / HF mirror (subsample 3–5K) |
 | **`DocBank`** | Academic equations/tables/dense text textures | **Apache-2.0** | GitHub / HF (subsample 2–4K) |
