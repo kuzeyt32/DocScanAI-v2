@@ -48,7 +48,7 @@ class SettingsRepository(private val context: Context) {
 
     val trainingVaultEnabled: Flow<Boolean> =
         prefsFlow.map {
-            if (com.docscanai.v2.BuildConfig.DEBUG) {
+            if (com.docscanai.v2.BuildConfig.ALLOW_TRAINING_VAULT) {
                 it[Keys.TRAINING_VAULT_ENABLED] ?: true
             } else {
                 false

@@ -603,7 +603,7 @@ private fun TopControls(
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (com.docscanai.v2.BuildConfig.DEBUG) {
+            if (com.docscanai.v2.BuildConfig.ALLOW_TRAINING_VAULT) {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = if (vaultEnabled) Color(0xFF1F6E43).copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.45f),

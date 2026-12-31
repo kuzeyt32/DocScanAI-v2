@@ -12,8 +12,8 @@ android {
         applicationId = "com.docscanai.v2"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.1.0"
+        versionCode = 4
+        versionName = "2.1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -35,8 +35,11 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+            buildConfigField("boolean", "ALLOW_TRAINING_VAULT", "true")
         }
         release {
+            val allowVault = project.findProperty("enableTrainingVault")?.toString()?.toBoolean() == true
+            buildConfigField("boolean", "ALLOW_TRAINING_VAULT", allowVault.toString())
             // Debug keystore enables in-place personal-device installs over existing debug builds.
             signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true

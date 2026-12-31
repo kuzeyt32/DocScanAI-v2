@@ -47,7 +47,7 @@ object ServiceLocator {
     var neuralProcessingEnabled: Boolean = true
 
     @Volatile
-    var trainingVaultEnabled: Boolean = com.docscanai.v2.BuildConfig.DEBUG
+    var trainingVaultEnabled: Boolean = com.docscanai.v2.BuildConfig.ALLOW_TRAINING_VAULT
 
     fun init(context: Context) {
         applicationContext = context.applicationContext

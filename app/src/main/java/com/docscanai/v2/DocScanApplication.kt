@@ -33,7 +33,7 @@ class DocScanApplication : Application() {
         appScope.launch {
             runCatching {
                 ServiceLocator.settingsRepository.trainingVaultEnabled.collect { enabled ->
-                    ServiceLocator.trainingVaultEnabled = BuildConfig.DEBUG && enabled
+                    ServiceLocator.trainingVaultEnabled = BuildConfig.ALLOW_TRAINING_VAULT && enabled
                     Diag.log("Settings", "trainingVaultEnabled=${ServiceLocator.trainingVaultEnabled}")
                 }
             }.onFailure { Diag.warn("Settings", "trainingVaultEnabled mirror failed", it) }

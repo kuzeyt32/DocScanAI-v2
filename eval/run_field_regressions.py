@@ -410,6 +410,33 @@ def _min_area_rect_clamped(contour: np.ndarray, mw: int, mh: int) -> list[tuple[
     return [(min(max_x, max(0.0, float(p[0]))), min(max_y, max(0.0, float(p[1])))) for p in box]
 
 
+def _binary_iou(a: np.ndarray, b: np.ndarray) -> float:
+    inter = int(np.logical_and(a, b).sum())
+    union = int(np.logical_or(a, b).sum())
+    return float(inter) / float(union) if union > 0 else 0.0
+
+
+def eval_vs_gt_mask(crop_report: dict[str, Any], gt_bool: np.ndarray) -> dict[str, float]:
+    """Compare model probability mask (>0.5) and extracted quad polygon against a GT binary mask."""
+    gh, gw = gt_bool.shape[:2]
+    probs_c = crop_report.get("_probs_c")
+    mask_gt_iou = 0.0
+    if probs_c is not None:
+        pred_full = cv2.resize(probs_c.astype(np.float32), (gw, gh), interpolation=cv2.INTER_LINEAR) > 0.5
+        mask_gt_iou = _binary_iou(pred_full, gt_bool)
+    quad_gt_iou = 0.0
+    qn = crop_report.get("quad_norm")
+    if qn and len(qn) == 4:
+        poly = np.zeros((gh, gw), dtype=np.uint8)
+        pts = np.round(np.array([[p[0] * gw, p[1] * gh] for p in qn])).astype(np.int32)
+        cv2.fillPoly(poly, [pts], 1)
+        quad_gt_iou = _binary_iou(poly > 0, gt_bool)
+    return {
+        "mask_gt_iou": round(mask_gt_iou, 4),
+        "quad_gt_iou": round(quad_gt_iou, 4),
+    }
+
+
 def eval_mask_crop(
     sess: ort.InferenceSession,
     in_name: str,
@@ -501,6 +528,7 @@ def eval_mask_crop(
         "mask_iou": round(mask_iou, 4),
         "soft_iou": round(best_score, 4),
         "quad_norm": [[round(p[0] / mw, 3), round(p[1] / mh, 3)] for p in ordered_final],
+        "_probs_c": probs_c,
     }
 
 
@@ -618,19 +646,41 @@ def main() -> int:
 
         crop_report: dict[str, Any] | None = None
         s2_crop_report: dict[str, Any] | None = None
+        gt_report: dict[str, Any] | None = None
         if case.get("kind") == "positive_crop":
             crop_report = eval_fairscan_crop(fs_sess, fs_in, fs_out, bgr, img_size=256)
             if not crop_report["found"] or not crop_report["convex"]:
-                failures.append(f"invalid crop quad: {crop_report}")
+                failures.append(f"invalid crop quad: { {k: v for k, v in crop_report.items() if k != '_probs_c'} }")
             min_iou = float(expect.get("min_mask_iou", 0.0))
             if crop_report["mask_iou"] < min_iou:
                 failures.append(f"mask_iou={crop_report['mask_iou']:.4f} < min={min_iou:.4f}")
             if s2_sess is not None:
                 s2_crop_report = eval_fairscan_crop(s2_sess, s2_in, s2_out, bgr, img_size=s2_size)
                 if not s2_crop_report["found"] or not s2_crop_report["convex"]:
-                    failures.append(f"stage2 invalid crop quad: {s2_crop_report}")
+                    failures.append(f"stage2 invalid crop quad: { {k: v for k, v in s2_crop_report.items() if k != '_probs_c'} }")
                 if s2_crop_report["mask_iou"] < min_iou:
                     failures.append(f"stage2 mask_iou={s2_crop_report['mask_iou']:.4f} < min={min_iou:.4f}")
+            gt_rel = case.get("gt_mask")
+            if gt_rel:
+                gt_path = VAULT_DIR / gt_rel
+                gt_u8 = cv2.imread(str(gt_path), cv2.IMREAD_GRAYSCALE)
+                if gt_u8 is None:
+                    failures.append(f"unreadable gt_mask: {gt_path}")
+                else:
+                    gt_bool = gt_u8 > 127
+                    gt_report = {"live": eval_vs_gt_mask(crop_report, gt_bool)}
+                    if s2_crop_report is not None:
+                        gt_report["stage2"] = eval_vs_gt_mask(s2_crop_report, gt_bool)
+                    min_gt = expect.get("min_gt_iou")
+                    if min_gt is not None:
+                        min_gt_f = float(min_gt)
+                        if gt_report["live"]["mask_gt_iou"] < min_gt_f:
+                            failures.append(f"live mask_gt_iou={gt_report['live']['mask_gt_iou']:.4f} < min={min_gt_f:.4f}")
+                        if "stage2" in gt_report and gt_report["stage2"]["mask_gt_iou"] < min_gt_f:
+                            failures.append(f"stage2 mask_gt_iou={gt_report['stage2']['mask_gt_iou']:.4f} < min={min_gt_f:.4f}")
+            crop_report.pop("_probs_c", None)
+            if s2_crop_report is not None:
+                s2_crop_report.pop("_probs_c", None)
 
         passed = len(failures) == 0
         if not passed:
@@ -644,6 +694,11 @@ def main() -> int:
         crop_str = f" maskIoU={crop_report['mask_iou']:.4f} softIoU={crop_report['soft_iou']:.4f}" if crop_report else ""
         if s2_crop_report:
             crop_str += f" | s2_{s2_size} maskIoU={s2_crop_report['mask_iou']:.4f} softIoU={s2_crop_report['soft_iou']:.4f}"
+        if gt_report:
+            gt_s = f" | gtIoU live={gt_report['live']['mask_gt_iou']:.4f}(q={gt_report['live']['quad_gt_iou']:.4f})"
+            if "stage2" in gt_report:
+                gt_s += f" s2={gt_report['stage2']['mask_gt_iou']:.4f}(q={gt_report['stage2']['quad_gt_iou']:.4f})"
+            crop_str += gt_s
         status = "PASS" if passed else "FAIL"
         print(f"[{status}] {cid:30s} {score_label}{crop_str}")
         for f in failures:
@@ -656,6 +711,7 @@ def main() -> int:
             "rotations": rot_reports,
             "crop_0deg": crop_report,
             "stage2_crop_0deg": s2_crop_report,
+            "gt_iou_0deg": gt_report,
             "failures": failures,
         })
 
