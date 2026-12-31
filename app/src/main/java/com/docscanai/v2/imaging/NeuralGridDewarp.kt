@@ -135,6 +135,7 @@ class NeuralGridDewarp(
         val upU = Mat()
         val upV = Mat()
         val hInv = Mat()
+        val warpM = Mat(2, 3, CvType.CV_64FC1)
         val mapXMat = Mat()
         val mapYMat = Mat()
         val dst = Mat()
@@ -147,8 +148,8 @@ class NeuralGridDewarp(
         val syScale = 1.0 + mT + mB
         return try {
             // Mask-aware padded homography preserves outward bowed book edges for UVDoc.
-            val sx = (renderW - 1).toDouble() / (sxScale * pageW.toDouble())
-            val sy = (renderH - 1).toDouble() / (syScale * pageH.toDouble())
+            val sx = (renderW - 1).toDouble() / (sxScale * (pageW - 1).coerceAtLeast(1).toDouble())
+            val sy = (renderH - 1).toDouble() / (syScale * (pageH - 1).coerceAtLeast(1).toDouble())
             val tx = mL * (renderW - 1).toDouble() / sxScale
             val ty = mT * (renderH - 1).toDouble() / syScale
             scaleM.put(
@@ -195,6 +196,9 @@ class NeuralGridDewarp(
                 longArrayOf(1L, 3L, inH.toLong(), inW.toLong()),
                 outputName = model.outputNames.firstOrNull()
             ) ?: return null
+            // Release model render buffers early to reduce peak native memory.
+            rendered.release()
+            modelInput.release()
 
             val expected = 2L * gh.toLong() * gw.toLong()
             if (out.size.toLong() != expected) {
@@ -239,16 +243,9 @@ class NeuralGridDewarp(
             if (isLandscape) {
                 gridRows = gw
                 gridCols = gh
-                uGrid = FloatArray(count)
-                vGrid = FloatArray(count)
-                for (r in 0 until gridRows) {
-                    for (c in 0 until gridCols) {
-                        val srcIdx = c * gw + (gw - 1 - r)
-                        val dstIdx = r * gridCols + c
-                        uGrid[dstIdx] = vPort[srcIdx]
-                        vGrid[dstIdx] = 1f - uPort[srcIdx]
-                    }
-                }
+                val rotated = rotateGridCcw90(uPort, vPort, gw, gh)
+                uGrid = rotated.first
+                vGrid = rotated.second
             } else {
                 gridRows = gh
                 gridCols = gw
@@ -294,17 +291,23 @@ class NeuralGridDewarp(
             smallV.create(gridRows, gridCols, CvType.CV_32FC1)
             smallU.put(0, 0, xPadSmall)
             smallV.put(0, 0, yPadSmall)
-            Imgproc.resize(smallU, upU, Size(pageW.toDouble(), pageH.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
-            Imgproc.resize(smallV, upV, Size(pageW.toDouble(), pageH.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
+            // Exact align_corners=true bicubic upsampling (avoids OpenCV resize +0.5/-0.5 edge smear).
+            val invArr = alignCornersInverseMatrix(gridCols, gridRows, pageW, pageH)
+            warpM.put(0, 0, *invArr)
+            val warpFlags = Imgproc.INTER_CUBIC or Imgproc.WARP_INVERSE_MAP
+            Imgproc.warpAffine(smallU, upU, warpM, Size(pageW.toDouble(), pageH.toDouble()), warpFlags, Core.BORDER_REPLICATE)
+            Imgproc.warpAffine(smallV, upV, warpM, Size(pageW.toDouble(), pageH.toDouble()), warpFlags, Core.BORDER_REPLICATE)
+            smallU.release()
+            smallV.release()
 
             val nPix = pagePixels.toInt()
             val pxArr = FloatArray(nPix)
             val pyArr = FloatArray(nPix)
             upU.get(0, 0, pxArr)
             upV.get(0, 0, pyArr)
+            upU.release()
+            upV.release()
 
-            val origX = FloatArray(nPix)
-            val origY = FloatArray(nPix)
             for (i in 0 until nPix) {
                 val px = pxArr[i].toDouble()
                 val py = pyArr[i].toDouble()
@@ -319,11 +322,11 @@ class NeuralGridDewarp(
                     Diag.warn("Dewarp", "non-finite composed sample; fallback")
                     return null
                 }
-                origX[i] = ox.toFloat()
-                origY[i] = oy.toFloat()
+                pxArr[i] = ox.toFloat()
+                pyArr[i] = oy.toFloat()
             }
 
-            val minJac = WarpPolicy.minJacobian(origX, origY, pageW, pageH)
+            val minJac = WarpPolicy.minJacobian(pxArr, pyArr, pageW, pageH)
             Diag.log("Warp", "uv=grid out=${pageW}x$pageH minJacobian=${fmt4(minJac)}")
             if (!minJac.isFinite() || minJac <= 0.0) {
                 Diag.warn("Dewarp", "composed map folds (minJacobian=$minJac); fallback")
@@ -332,8 +335,8 @@ class NeuralGridDewarp(
 
             mapXMat.create(pageH, pageW, CvType.CV_32FC1)
             mapYMat.create(pageH, pageW, CvType.CV_32FC1)
-            mapXMat.put(0, 0, origX)
-            mapYMat.put(0, 0, origY)
+            mapXMat.put(0, 0, pxArr)
+            mapYMat.put(0, 0, pyArr)
 
             Imgproc.remap(original, dst, mapXMat, mapYMat, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
             ok = true
@@ -352,6 +355,7 @@ class NeuralGridDewarp(
             upU.release()
             upV.release()
             hInv.release()
+            warpM.release()
             mapXMat.release()
             mapYMat.release()
             if (!ok) dst.release()
@@ -373,5 +377,47 @@ class NeuralGridDewarp(
         private const val MIN_GRID_SPAN = 0.10f
         private const val LANDSCAPE_RATIO_THRESHOLD = 1.15
         private const val CONTEXT_PAD = 0.05
+
+        /**
+         * Returns the 2x3 inverse affine matrix mapping destination pixel `(x, y)` in
+         * `[0, pageW-1] x [0, pageH-1]` directly to grid coordinates `[0, gridCols-1] x [0, gridRows-1]`
+         * with exact `align_corners = true` semantics.
+         */
+        internal fun alignCornersInverseMatrix(
+            gridCols: Int,
+            gridRows: Int,
+            pageW: Int,
+            pageH: Int
+        ): DoubleArray {
+            val sx = (gridCols - 1).coerceAtLeast(1).toDouble() / (pageW - 1).coerceAtLeast(1).toDouble()
+            val sy = (gridRows - 1).coerceAtLeast(1).toDouble() / (pageH - 1).coerceAtLeast(1).toDouble()
+            return doubleArrayOf(
+                sx, 0.0, 0.0,
+                0.0, sy, 0.0
+            )
+        }
+
+        /** Rotates a portrait `(gh x gw)` normalized UV grid 90 degrees CCW back to `(gw x gh)` landscape. */
+        internal fun rotateGridCcw90(
+            uPort: FloatArray,
+            vPort: FloatArray,
+            gw: Int,
+            gh: Int
+        ): Pair<FloatArray, FloatArray> {
+            val count = gw * gh
+            val gridRows = gw
+            val gridCols = gh
+            val uGrid = FloatArray(count)
+            val vGrid = FloatArray(count)
+            for (r in 0 until gridRows) {
+                for (c in 0 until gridCols) {
+                    val srcIdx = c * gw + (gw - 1 - r)
+                    val dstIdx = r * gridCols + c
+                    uGrid[dstIdx] = vPort[srcIdx]
+                    vGrid[dstIdx] = 1f - uPort[srcIdx]
+                }
+            }
+            return uGrid to vGrid
+        }
     }
 }

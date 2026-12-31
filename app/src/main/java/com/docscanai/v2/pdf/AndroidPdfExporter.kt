@@ -127,12 +127,12 @@ class AndroidPdfExporter(
         options: PdfExportOptions,
         output: OutputStream,
         onCheckActive: () -> Unit = {}
-    ) {
+    ): Long {
         require(pages.isNotEmpty()) { "Cannot write a PDF with no pages" }
         val maxLongEdge = PdfCompressionProfile.maxLongEdgePx(options.quality)
         val jpegQ = PdfCompressionProfile.jpegQuality(options.quality)
 
-        PdfJpegWriter.writePdf(output, pages.size) { index ->
+        return PdfJpegWriter.writePdf(output, pages.size) { index ->
             onCheckActive()
             val page = pages[index]
             val enc = encodePageJpeg(page, maxLongEdge, jpegQ)
@@ -190,7 +190,7 @@ class AndroidPdfExporter(
     ): EncodedJpeg? {
         val bitmap = decodePageBitmap(page.imageFile, maxLongEdge, page.rotationDegrees) ?: return null
         return try {
-            val out = ByteArrayOutputStream()
+            val out = ByteArrayOutputStream(256 * 1024)
             bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
             EncodedJpeg(bitmap.width, bitmap.height, out.toByteArray())
         } finally {
@@ -199,20 +199,20 @@ class AndroidPdfExporter(
     }
 
     /**
-     * Resolves the PDF page size in points (1 pt = 1/72").
-     * - A4 → 595×842 pt
-     * - Letter → 612×792 pt
-     * - AUTO ("Fit") → preserves image aspect ratio with long edge normalized to A4 height (842 pt)
-     *   so physical page dimensions stay consistent across quality settings.
+     * Resolves the PDF page size in points (1 pt = 1/72"), auto-orienting A4/Letter to landscape
+     * when `imgWidthPx > imgHeightPx` so open book spreads fill the page cleanly.
      */
-    private fun resolvePageSize(size: PageSize, imgWidthPx: Int, imgHeightPx: Int): Pair<Int, Int> = when (size) {
-        PageSize.A4 -> A4_WIDTH_PT to A4_HEIGHT_PT
-        PageSize.LETTER -> LETTER_WIDTH_PT to LETTER_HEIGHT_PT
-        PageSize.AUTO -> {
-            val longEdge = max(imgWidthPx, imgHeightPx).coerceAtLeast(1)
-            val scale = A4_HEIGHT_PT.toFloat() / longEdge.toFloat()
-            (imgWidthPx * scale).roundToInt().coerceAtLeast(1) to
-                (imgHeightPx * scale).roundToInt().coerceAtLeast(1)
+    internal fun resolvePageSize(size: PageSize, imgWidthPx: Int, imgHeightPx: Int): Pair<Int, Int> {
+        val landscape = imgWidthPx > imgHeightPx
+        return when (size) {
+            PageSize.A4 -> if (landscape) A4_HEIGHT_PT to A4_WIDTH_PT else A4_WIDTH_PT to A4_HEIGHT_PT
+            PageSize.LETTER -> if (landscape) LETTER_HEIGHT_PT to LETTER_WIDTH_PT else LETTER_WIDTH_PT to LETTER_HEIGHT_PT
+            PageSize.AUTO -> {
+                val longEdge = max(imgWidthPx, imgHeightPx).coerceAtLeast(1)
+                val scale = A4_HEIGHT_PT.toFloat() / longEdge.toFloat()
+                (imgWidthPx * scale).roundToInt().coerceAtLeast(1) to
+                    (imgHeightPx * scale).roundToInt().coerceAtLeast(1)
+            }
         }
     }
 
@@ -233,26 +233,30 @@ class AndroidPdfExporter(
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         var bitmap = BitmapFactory.decodeFile(path, decodeOptions) ?: return null
-
-        // inSampleSize only halves; refine to the exact cap so file size stays predictable.
-        val longEdge = max(bitmap.width, bitmap.height)
-        if (longEdge > maxLongEdge && longEdge > 0) {
-            val ratio = maxLongEdge.toFloat() / longEdge.toFloat()
-            val w = (bitmap.width * ratio).toInt().coerceAtLeast(1)
-            val h = (bitmap.height * ratio).toInt().coerceAtLeast(1)
-            val scaled = Bitmap.createScaledBitmap(bitmap, w, h, true)
-            if (scaled !== bitmap) bitmap.recycle()
-            bitmap = scaled
-        }
-        val exifDeg = runCatching {
-            when (ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                else -> 0
+        return try {
+            // inSampleSize only halves; refine to the exact cap so file size stays predictable.
+            val longEdge = max(bitmap.width, bitmap.height)
+            if (longEdge > maxLongEdge && longEdge > 0) {
+                val ratio = maxLongEdge.toFloat() / longEdge.toFloat()
+                val w = (bitmap.width * ratio).toInt().coerceAtLeast(1)
+                val h = (bitmap.height * ratio).toInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(bitmap, w, h, true)
+                if (scaled !== bitmap) bitmap.recycle()
+                bitmap = scaled
             }
-        }.getOrDefault(0)
-        return applyRotation(bitmap, rotationDegrees + exifDeg)
+            val exifDeg = runCatching {
+                when (ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                    else -> 0
+                }
+            }.getOrDefault(0)
+            applyRotation(bitmap, rotationDegrees + exifDeg)
+        } catch (t: Throwable) {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            throw t
+        }
     }
 
     /** Applies a clockwise rotation, recycling the source when a new bitmap is produced. */
@@ -265,7 +269,7 @@ class AndroidPdfExporter(
         return rotated
     }
 
-    private fun calculateInSampleSize(width: Int, height: Int, maxLongEdge: Int): Int {
+    internal fun calculateInSampleSize(width: Int, height: Int, maxLongEdge: Int): Int {
         var sample = 1
         var longEdge = max(width, height)
         while (maxLongEdge > 0 && longEdge / 2 >= maxLongEdge) {
@@ -292,12 +296,12 @@ class AndroidPdfExporter(
             val relativePath = "$directory/$SUBFOLDER"
             val uri = insertPendingRow(resolver, directory, relativePath, fileName) ?: continue
             try {
-                resolver.openOutputStream(uri)?.use { out ->
+                val writtenBytes = resolver.openOutputStream(uri)?.use { out ->
                     renderToStream(pages, options, out) { ctx.ensureActive() }
                 } ?: throw IOException("Could not open output stream for $uri")
 
                 clearPending(resolver, uri)
-                val size = queryFileSize(resolver, uri)
+                val size = if (writtenBytes > 0L) writtenBytes else queryFileSize(resolver, uri)
                 if (com.docscanai.v2.BuildConfig.DEBUG) {
                     Log.i(TAG, "Published PDF to $relativePath/$fileName ($size bytes)")
                 }
@@ -474,7 +478,7 @@ class AndroidPdfExporter(
             .replace(Regex("""(?i)\.pdf$"""), "")
             .replace(Regex("""[\\/:*?"<>|\u0000-\u001F]"""), "_")
             .trim('.', ' ')
-        val stem = stripped.ifBlank { "Scan_$stamp" }
+        val stem = stripped.take(180).trim('.', ' ').ifBlank { "Scan_$stamp" }
         return "$stem.pdf"
     }
 
@@ -493,11 +497,10 @@ class AndroidPdfExporter(
         private const val LETTER_WIDTH_PT = 612
         private const val LETTER_HEIGHT_PT = 792
 
-        /** Fallback chain for the API 29+ MediaStore path (TECHNICAL_SPEC.md §8.1). */
+        /** Fallback chain for the API 29+ MediaStore path (DCIM rejects application/pdf on Android 10+). */
         private val MEDIASTORE_DIRECTORIES = listOf(
             Environment.DIRECTORY_DOCUMENTS,
-            Environment.DIRECTORY_DOWNLOADS,
-            Environment.DIRECTORY_DCIM
+            Environment.DIRECTORY_DOWNLOADS
         )
     }
 }

@@ -59,6 +59,8 @@ import com.docscanai.v2.ui.components.PdfIntents
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.core.content.FileProvider
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -252,7 +254,7 @@ private fun queryExportedPdfs(context: Context): List<ExportedPdf> {
     val selection: String
     val args: Array<String>
     if (isQ) {
-        selection = "${MediaStore.MediaColumns.MIME_TYPE}=? AND (" +
+        selection = "${MediaStore.MediaColumns.MIME_TYPE}=? AND ${MediaStore.MediaColumns.IS_PENDING}=0 AND (" +
             "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? OR " +
             "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? OR " +
             "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?)"
@@ -293,7 +295,28 @@ private fun queryExportedPdfs(context: Context): List<ExportedPdf> {
             }
         }
     }.onFailure { Diag.warn("Library", "Failed to query exported PDFs: ${it.message}") }
-    return out
+
+    // Also include app-private fallback PDFs saved by AndroidPdfExporter.publishToAppDir().
+    runCatching {
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir
+        val privateDir = File(base, AndroidPdfExporter.SUBFOLDER)
+        val authority = "${context.packageName}.fileprovider"
+        privateDir.listFiles { f -> f.isFile && f.extension.equals("pdf", ignoreCase = true) && f.length() > 0L }
+            ?.forEach { file ->
+                val uri = runCatching { FileProvider.getUriForFile(context, authority, file) }.getOrNull()
+                    ?: Uri.fromFile(file)
+                out.add(
+                    ExportedPdf(
+                        uri = uri,
+                        name = file.name,
+                        sizeBytes = file.length(),
+                        dateMillis = file.lastModified()
+                    )
+                )
+            }
+    }.onFailure { Diag.warn("Library", "Failed to list app-private PDFs: ${it.message}") }
+
+    return out.sortedByDescending { it.dateMillis }
 }
 
 /** Deletes the MediaStore row/file backing [item] off the main thread. */

@@ -100,8 +100,9 @@ object PdfJpegWriter {
     /**
      * Streams a valid multi-page PDF 1.4 document to [output] without closing [output].
      * Requests each page lazily via [nextPage] so callers can recycle bitmaps immediately.
+     * Returns the exact number of bytes written.
      */
-    fun writePdf(output: OutputStream, pageCount: Int, nextPage: (Int) -> JpegPage) {
+    fun writePdf(output: OutputStream, pageCount: Int, nextPage: (Int) -> JpegPage): Long {
         require(pageCount > 0) { "Cannot write a PDF with no pages" }
 
         val counting = CountingOutputStream(BufferedOutputStream(output, 32 * 1024))
@@ -147,6 +148,14 @@ object PdfJpegWriter {
                 page.imgWidthPx > 0 && page.imgHeightPx > 0
 
             if (hasImage) {
+                require(
+                    page.drawWidthPt.isFinite() && page.drawHeightPt.isFinite() &&
+                        page.drawLeftPt.isFinite() && page.drawBottomPt.isFinite() &&
+                        page.drawWidthPt > 0f && page.drawHeightPt > 0f
+                ) {
+                    "Invalid PDF draw rect for page $i: " +
+                        "(${page.drawLeftPt}, ${page.drawBottomPt}, ${page.drawWidthPt}, ${page.drawHeightPt})"
+                }
                 writeObj(
                     pageObjId,
                     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $wPt $hPt] " +
@@ -196,6 +205,7 @@ object PdfJpegWriter {
                 "startxref\n$xrefOffset\n%%EOF\n"
         )
         counting.flush()
+        return counting.bytesWritten
     }
 
     private fun fmt(value: Float): String = String.format(Locale.US, "%.3f", value)

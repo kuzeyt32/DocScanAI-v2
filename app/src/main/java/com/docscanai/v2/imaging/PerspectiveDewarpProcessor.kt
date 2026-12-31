@@ -49,10 +49,16 @@ class PerspectiveDewarpProcessor(
         Diag.stageEnter("Warp", "${Diag.describe(source)} corners=${corners.points.size} sag=${String.format(java.util.Locale.US, "%.3f", sagitta.max)}")
 
         val rgba = Mat()
+        var workingSource = source
+        var ownedCopy: Bitmap? = null
         var geometry: PerspectiveGeometry? = null
         var stage: Mat? = null
         try {
-            Utils.bitmapToMat(source, rgba)
+            if (source.config != Bitmap.Config.ARGB_8888 && source.config != Bitmap.Config.RGB_565) {
+                ownedCopy = source.copy(Bitmap.Config.ARGB_8888, false)
+                if (ownedCopy != null) workingSource = ownedCopy
+            }
+            Utils.bitmapToMat(workingSource, rgba)
 
             geometry = computePerspective(rgba, corners)
             if (geometry == null) {
@@ -87,6 +93,7 @@ class PerspectiveDewarpProcessor(
             stage?.release()
             geometry?.transform?.release()
             rgba.release()
+            ownedCopy?.let { if (!it.isRecycled) runCatching { it.recycle() } }
         }
     }
 

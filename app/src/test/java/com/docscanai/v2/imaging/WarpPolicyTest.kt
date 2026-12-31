@@ -139,4 +139,59 @@ class WarpPolicyTest {
         assertTrue(refined.u.all { it.isFinite() })
         assertTrue(refined.v.all { it.isFinite() })
     }
+
+    @Test
+    fun minJacobian_detectsIdentityScaleFoldMirrorAndInvalid() {
+        val w = 200
+        val h = 200
+        val idX = FloatArray(w * h) { i -> (i % w).toFloat() }
+        val idY = FloatArray(w * h) { i -> (i / w).toFloat() }
+        assertEquals(1.0, WarpPolicy.minJacobian(idX, idY, w, h), 1e-4)
+
+        val scX = FloatArray(w * h) { i -> (i % w) * 1.5f }
+        val scY = FloatArray(w * h) { i -> (i / w) * 1.5f }
+        assertEquals(2.25, WarpPolicy.minJacobian(scX, scY, w, h), 1e-3)
+
+        val mirX = FloatArray(w * h) { i -> (w - 1 - (i % w)).toFloat() }
+        assertTrue(WarpPolicy.minJacobian(mirX, idY, w, h) < 0.0)
+
+        val foldY = idY.copyOf()
+        for (y in 96..104) {
+            for (x in 0 until w) {
+                foldY[y * w + x] = (200 - y).toFloat()
+            }
+        }
+        assertTrue(WarpPolicy.minJacobian(idX, foldY, w, h) <= 0.0)
+
+        assertTrue(WarpPolicy.minJacobian(FloatArray(4), FloatArray(4), w, h).isNaN())
+        assertEquals(1.0, WarpPolicy.minJacobian(idX, idY, 2, 2), 1e-6)
+    }
+
+    @Test
+    fun alignCornersInverseMatrix_mapsExactPageCorners() {
+        val gridCols = 31
+        val gridRows = 45
+        val pageW = 1800
+        val pageH = 2600
+        val m = NeuralGridDewarp.alignCornersInverseMatrix(gridCols, gridRows, pageW, pageH)
+        assertEquals(0.0, m[0] * 0 + m[1] * 0 + m[2], 1e-9)
+        assertEquals(0.0, m[3] * 0 + m[4] * 0 + m[5], 1e-9)
+        assertEquals((gridCols - 1).toDouble(), m[0] * (pageW - 1) + m[2], 1e-6)
+        assertEquals((gridRows - 1).toDouble(), m[4] * (pageH - 1) + m[5], 1e-6)
+    }
+
+    @Test
+    fun rotateGridCcw90_mapsPortraitCornersToLandscape() {
+        val gw = 3
+        val gh = 4
+        val uPort = FloatArray(gw * gh) { idx -> (idx % gw).toFloat() / (gw - 1) }
+        val vPort = FloatArray(gw * gh) { idx -> (idx / gw).toFloat() / (gh - 1) }
+        val (uLand, vLand) = NeuralGridDewarp.rotateGridCcw90(uPort, vPort, gw, gh)
+        // Top-left (0, 0) in landscape corresponds to top-right (gw-1, 0) in CW-rotated portrait.
+        assertEquals(0f, uLand[0], 1e-6f)
+        assertEquals(0f, vLand[0], 1e-6f)
+        // Bottom-right (gridCols-1, gridRows-1) -> (1, 1).
+        assertEquals(1f, uLand[gw * gh - 1], 1e-6f)
+        assertEquals(1f, vLand[gw * gh - 1], 1e-6f)
+    }
 }

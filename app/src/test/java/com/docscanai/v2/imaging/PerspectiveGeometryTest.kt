@@ -42,4 +42,35 @@ class PerspectiveGeometryTest {
             recoveredRatio > naiveRatio + 0.15
         )
     }
+
+    @Test
+    fun asymmetricTwoAxisTilt_recoversReasonableDimensionsWithoutNaN() {
+        val quad = Quad(
+            topLeft = Point(600f, 700f),
+            topRight = Point(2250f, 520f),
+            bottomRight = Point(2680f, 2750f),
+            bottomLeft = Point(380f, 2400f)
+        )
+        val (w, h) = PerspectiveDewarpProcessor.estimateRectDimensions(quad, srcW = 3000, srcH = 4000)
+        assertTrue("Expected positive finite width, got $w", w >= 32)
+        assertTrue("Expected positive finite height, got $h", h >= 32)
+        assertTrue("Expected max edge <= 2600, got ${w}x$h", maxOf(w, h) <= 2600)
+        val ratio = h.toDouble() / w.toDouble()
+        assertTrue("Expected ratio within sane bounds, got $ratio", ratio in 0.35..2.85)
+    }
+
+    @Test
+    fun landscapeSpread_preservesLandscapeOrientationAndCapsLongEdge() {
+        val quad = Quad(
+            topLeft = Point(200f, 600f),
+            topRight = Point(3800f, 600f),
+            bottomRight = Point(3800f, 2900f),
+            bottomLeft = Point(200f, 2900f)
+        )
+        val (w, h) = PerspectiveDewarpProcessor.estimateRectDimensions(quad, srcW = 4000, srcH = 3000, maxLongEdge = 2400)
+        assertTrue("Expected landscape w > h, got ${w}x$h", w > h)
+        assertTrue("Expected capped long edge <= 2400, got $w", w <= 2400)
+        val ratio = w.toDouble() / h.toDouble()
+        assertTrue("Expected ratio ~1.565, got $ratio", abs(ratio - (3600.0 / 2300.0)) < 0.05)
+    }
 }
