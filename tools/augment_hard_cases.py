@@ -25,7 +25,7 @@ from PIL import Image, ImageOps
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# Vivid header / rule colors (BGR) matching real textbooks & workbooks.
+# Vivid header / footer / rule colors (BGR) matching real color & B&W textbooks.
 HEADER_COLORS_BGR = [
     (38, 42, 210),    # bright red
     (52, 32, 165),    # crimson
@@ -35,6 +35,9 @@ HEADER_COLORS_BGR = [
     (28, 130, 232),   # orange
     (42, 185, 224),   # ochre/yellow
     (138, 48, 128),   # purple
+    (28, 28, 28),     # crisp black (B&W textbook rule)
+    (65, 65, 65),     # charcoal grey
+    (105, 105, 105),  # dark grey
 ]
 
 
@@ -210,31 +213,48 @@ def inject_colored_header_stripe(
     tl, tr = top_pair[0], top_pair[1]
     bl, br = bot_pair[0], bot_pair[1]
 
-    # Top stripe band between fractional depths [f0, f1] along page height.
-    mode = rng.choice(("banner", "rule_pair", "thick_header"))
-    f0 = rng.uniform(0.025, 0.065)
-    if mode == "thick_header":
-        f1 = f0 + rng.uniform(0.055, 0.085)
-    elif mode == "banner":
-        f1 = f0 + rng.uniform(0.032, 0.058)
-    else:
-        f1 = f0 + rng.uniform(0.012, 0.024)
+    # Support top header, bottom footer, or BOTH top + bottom rules/bars.
+    placement = rng.choice(("top", "bottom", "both"))
+    mode = rng.choice(("banner", "rule_pair", "thick_header", "thin_rule"))
 
     def lerp(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
         return a * (1.0 - t) + b * t
 
-    p0 = lerp(tl, bl, f0)
-    p1 = lerp(tr, br, f0)
-    p2 = lerp(tr, br, f1)
-    p3 = lerp(tl, bl, f1)
-    stripe_mask = np.zeros((h, w), dtype=np.uint8)
-    cv2.fillConvexPoly(stripe_mask, np.round([p0, p1, p2, p3]).astype(np.int32), 255)
+    def add_band(stripe_mask: np.ndarray, f_start: float, f_end: float) -> None:
+        p0, p1 = lerp(tl, bl, f_start), lerp(tr, br, f_start)
+        p2, p3 = lerp(tr, br, f_end), lerp(tl, bl, f_end)
+        cv2.fillConvexPoly(stripe_mask, np.round([p0, p1, p2, p3]).astype(np.int32), 255)
 
-    if mode == "rule_pair":
-        f2 = f1 + rng.uniform(0.014, 0.028)
-        f3 = f2 + rng.uniform(0.008, 0.016)
-        q0, q1, q2, q3 = lerp(tl, bl, f2), lerp(tr, br, f2), lerp(tr, br, f3), lerp(tl, bl, f3)
-        cv2.fillConvexPoly(stripe_mask, np.round([q0, q1, q2, q3]).astype(np.int32), 255)
+    stripe_mask = np.zeros((h, w), dtype=np.uint8)
+    if placement in ("top", "both"):
+        f0 = rng.uniform(0.025, 0.065)
+        if mode == "thick_header":
+            f1 = f0 + rng.uniform(0.055, 0.085)
+        elif mode == "banner":
+            f1 = f0 + rng.uniform(0.030, 0.055)
+        elif mode == "thin_rule":
+            f1 = f0 + rng.uniform(0.005, 0.012)
+        else:
+            f1 = f0 + rng.uniform(0.010, 0.020)
+        add_band(stripe_mask, f0, f1)
+        if mode == "rule_pair":
+            f2 = f1 + rng.uniform(0.014, 0.026)
+            add_band(stripe_mask, f2, f2 + rng.uniform(0.006, 0.014))
+
+    if placement in ("bottom", "both"):
+        fb1 = 1.0 - rng.uniform(0.028, 0.072)
+        if mode == "thick_header":
+            fb0 = fb1 - rng.uniform(0.035, 0.060)
+        elif mode == "banner":
+            fb0 = fb1 - rng.uniform(0.020, 0.042)
+        elif mode == "thin_rule":
+            fb0 = fb1 - rng.uniform(0.005, 0.012)
+        else:
+            fb0 = fb1 - rng.uniform(0.010, 0.018)
+        add_band(stripe_mask, fb0, fb1)
+        if mode == "rule_pair":
+            fb2 = fb0 - rng.uniform(0.012, 0.024)
+            add_band(stripe_mask, fb2 - rng.uniform(0.006, 0.012), fb2)
 
     # Strictly clamp stripe inside the GT page mask (erode 1px so edges stay clean).
     eroded = cv2.erode(fg_bin, np.ones((3, 3), np.uint8), iterations=1)
@@ -275,12 +295,14 @@ def run_demo(out_path: Path, seed: int = 42) -> None:
         raise RuntimeError(f"No verified SAM-GT demo pairs found in {pos_dir}")
 
     tex_paths: list[Path] = []
-    for sub in ("ambientcg", "polyhaven"):
-        d = REPO_ROOT / "eval_out" / "dataset_qc_20270101" / sub
+    for preferred, fallback in (("ambientcg_flat", "ambientcg"), ("polyhaven_flat", "polyhaven")):
+        d = REPO_ROOT / "eval_out" / "dataset_qc_20270101" / preferred
+        if not d.is_dir() or not any(d.glob("*.jpg")):
+            d = REPO_ROOT / "eval_out" / "dataset_qc_20270101" / fallback
         if d.is_dir():
             tex_paths.extend(sorted(d.glob("*.jpg")))
     if not tex_paths:
-        raise RuntimeError("No CC0 textures found under eval_out/dataset_qc_20270101/{ambientcg,polyhaven}/")
+        raise RuntimeError("No CC0 textures found under eval_out/dataset_qc_20270101/{ambientcg_flat,polyhaven_flat}/")
 
     rng.shuffle(tex_paths)
     tiles = []
