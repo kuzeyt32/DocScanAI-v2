@@ -23,6 +23,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import com.docscanai.v2.core.util.BitmapUtils
 import com.docscanai.v2.core.util.Diag
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -209,6 +210,53 @@ class CameraController(
         } catch (t: Throwable) {
             Diag.logThrowable("Camera.capture", t)
             safeResult(onResult, null)
+        }
+    }
+
+    /** Saves a captured JPEG straight to [outputFile] without decoding it into RAM. */
+    fun captureToFile(outputFile: File, onResult: (File?) -> Unit) {
+        val capture = imageCapture
+        if (released || capture == null) {
+            Diag.warn("Camera", "captureToFile() called before use cases bound or after release")
+            safeFileResult(onResult, null)
+            return
+        }
+        val start = System.currentTimeMillis()
+        Diag.stageEnter("Camera.captureToFile")
+        try {
+            outputFile.parentFile?.mkdirs()
+            val options = ImageCapture.OutputFileOptions.Builder(outputFile).build()
+            capture.takePicture(options, captureExecutor, object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                    val ok = outputFile.isFile && outputFile.length() > 0L
+                    if (ok) {
+                        Diag.stageExit("Camera.captureToFile", System.currentTimeMillis() - start, "bytes=${outputFile.length()}")
+                        safeFileResult(onResult, outputFile)
+                    } else {
+                        runCatching { outputFile.delete() }
+                        Diag.warn("Camera.captureToFile", "saved file missing or empty")
+                        safeFileResult(onResult, null)
+                    }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    runCatching { outputFile.delete() }
+                    Diag.error("Camera.captureToFile", "ImageCapture error: ${exception.message}", exception)
+                    safeFileResult(onResult, null)
+                }
+            })
+        } catch (t: Throwable) {
+            runCatching { outputFile.delete() }
+            Diag.logThrowable("Camera.captureToFile", t)
+            safeFileResult(onResult, null)
+        }
+    }
+
+    private fun safeFileResult(onResult: (File?) -> Unit, file: File?) {
+        try {
+            onResult(file)
+        } catch (t: Throwable) {
+            Diag.logThrowable("Camera.captureToFile", t)
         }
     }
 

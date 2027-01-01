@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -114,7 +115,8 @@ import kotlinx.coroutines.withContext
 fun CameraScreen(
     viewModel: ScanSessionViewModel,
     onOpenReview: () -> Unit,
-    onOpenLibrary: () -> Unit
+    onOpenLibrary: () -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -145,7 +147,12 @@ fun CameraScreen(
     }
 
     if (permissionGranted) {
-        CameraContent(viewModel = viewModel, onOpenReview = onOpenReview, onOpenLibrary = onOpenLibrary)
+        CameraContent(
+            viewModel = viewModel,
+            onOpenReview = onOpenReview,
+            onOpenLibrary = onOpenLibrary,
+            onOpenSettings = onOpenSettings
+        )
     } else {
         CameraPermissionDenied(
             onRequest = { permissionLauncher.launch(Manifest.permission.CAMERA) },
@@ -158,7 +165,8 @@ fun CameraScreen(
 private fun CameraContent(
     viewModel: ScanSessionViewModel,
     onOpenReview: () -> Unit,
-    onOpenLibrary: () -> Unit
+    onOpenLibrary: () -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -197,6 +205,9 @@ private fun CameraContent(
         .collectAsStateWithLifecycle(initialValue = true)
     val vaultEnabled by ServiceLocator.settingsRepository.trainingVaultEnabled
         .collectAsStateWithLifecycle(initialValue = true)
+    val alphaDiagEnabled by ServiceLocator.settingsRepository.alphaDiagnosticsEnabled
+        .collectAsStateWithLifecycle(initialValue = false)
+    val lastTiming by Diag.lastPipelineSummary.collectAsStateWithLifecycle()
 
     LaunchedEffect(aiEnabled) {
         if (aiEnabled) ServiceLocator.warmFairScanModel()
@@ -251,8 +262,10 @@ private fun CameraContent(
         }
     }
 
-    LaunchedEffect(frame) {
-        if (frame.frameTimestampMs > 0L) {
+    LaunchedEffect(frame, pendingCount) {
+        if (pendingCount >= MAX_PENDING_CAPTURES) {
+            stateMachine.onQuadUpdate(null, 0.0, frame.frameSignature, frame.frameTimestampMs.takeIf { it > 0L })
+        } else if (frame.frameTimestampMs > 0L) {
             stateMachine.onQuadUpdate(
                 if (frame.gatePass && frame.autoCaptureEligible) frame.quad else null,
                 frame.gateScore,
@@ -299,16 +312,17 @@ private fun CameraContent(
 
     LaunchedEffect(Unit) {
         stateMachine.captureRequests.collect {
-            controller.capture { bitmap ->
+            val spoolFile = ScanSessionViewModel.createCaptureSpoolFile(context)
+            controller.captureToFile(spoolFile) { saved ->
                 scope.launch(start = CoroutineStart.ATOMIC) {
-                    if (!isActive || bitmap == null) {
-                        bitmap?.let { runCatching { if (!it.isRecycled) it.recycle() } }
-                        if (bitmap == null) stateMachine.onCaptureFailed()
+                    if (!isActive || saved == null) {
+                        runCatching { spoolFile.delete() }
+                        if (saved == null) stateMachine.onCaptureFailed()
                         return@launch
                     }
-                    // Immediately return the camera to DETECTING while processing runs in background.
+                    // Immediately return the camera to DETECTING while disk-spooled processing runs in background.
                     stateMachine.onCaptureDispatched()
-                    viewModel.enqueueCapture(bitmap, manualQuadOverride = null) { page ->
+                    viewModel.enqueueCaptureFile(saved, manualQuadOverride = null) { page ->
                         page?.thumbnailFile?.let { lastThumbPath = it }
                     }
                 }
@@ -357,6 +371,7 @@ private fun CameraContent(
         TopControls(
             pageCount = document.pageCount,
             onOpenLibrary = onOpenLibrary,
+            onOpenSettings = onOpenSettings,
             aiEnabled = aiEnabled,
             onToggleAi = {
                 val next = !aiEnabled
@@ -406,7 +421,11 @@ private fun CameraContent(
                     }
                 }
                 CaptureHint(
-                    indicator = if (showOverlay && frame.clippedAtBorder) CaptureIndicator.MOVE_BACK else indicator
+                    indicator = when {
+                        pendingCount >= MAX_PENDING_CAPTURES -> CaptureIndicator.QUEUE_FULL
+                        showOverlay && frame.clippedAtBorder -> CaptureIndicator.MOVE_BACK
+                        else -> indicator
+                    }
                 )
             }
 
@@ -488,6 +507,35 @@ private fun CameraContent(
             }
         }
 
+        if (alphaDiagEnabled) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(start = 16.dp, top = if (pendingCount > 0 && !importBusy) 96.dp else 60.dp)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                    val pStr = frame.docProb?.let { String.format(java.util.Locale.US, "%.2f", it) } ?: "--"
+                    Text(
+                        text = "Live ${frame.liveInferMs}ms · p=$pStr · q=$pendingCount",
+                        color = Color(0xFF9EE6B8),
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    lastTiming?.let { t ->
+                        Text(
+                            text = "Last: $t",
+                            color = Color.White.copy(alpha = 0.9f),
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+        }
+
         val statusText = when {
             importBusy -> "Importing…"
             captureState == CaptureState.CAPTURING -> "Capturing…"
@@ -516,12 +564,14 @@ private fun CaptureHint(indicator: CaptureIndicator, modifier: Modifier = Modifi
         CaptureIndicator.HOLD_STEADY -> "Hold steady — capturing"
         CaptureIndicator.DOCUMENT_DETECTED -> "Document detected"
         CaptureIndicator.MOVE_BACK -> "Move back — keep all 4 corners inside"
+        CaptureIndicator.QUEUE_FULL -> "Queue full — finishing scans…"
         CaptureIndicator.NONE -> ""
     }
     val accent = when (indicator) {
         CaptureIndicator.HOLD_STEADY -> Color(0xFF66E08A)
         CaptureIndicator.DOCUMENT_DETECTED -> Color(0xFF8AB4F8)
         CaptureIndicator.MOVE_BACK -> Color(0xFFFFC107)
+        CaptureIndicator.QUEUE_FULL -> Color(0xFFFFC107)
         CaptureIndicator.NONE -> Color.Transparent
     }
     AnimatedVisibility(
@@ -583,6 +633,7 @@ private fun CaptureOverlay(
 private fun TopControls(
     pageCount: Int,
     onOpenLibrary: () -> Unit,
+    onOpenSettings: () -> Unit,
     aiEnabled: Boolean,
     onToggleAi: () -> Unit,
     vaultEnabled: Boolean,
@@ -631,6 +682,9 @@ private fun TopControls(
             }
             IconButton(onClick = onOpenLibrary) {
                 Icon(Icons.Filled.Collections, contentDescription = "Library", tint = Color.White)
+            }
+            IconButton(onClick = onOpenSettings) {
+                Icon(Icons.Filled.Settings, contentDescription = "Settings", tint = Color.White)
             }
         }
     }
@@ -770,5 +824,5 @@ private fun nextMode(mode: EnhancementMode): EnhancementMode = when (mode) {
 }
 
 private const val MAX_IMPORT_ITEMS = 20
-private const val MAX_PENDING_CAPTURES = 2
+private const val MAX_PENDING_CAPTURES = 12
 private const val THUMB_TOAST_MS = 1200L

@@ -30,7 +30,12 @@ enum class PipelineStage { IDLE, DETECTING, WARPING, ENHANCING, STORING, DONE, F
 data class CaptureTelemetry(
     val maskScore: Double = 0.0,
     val outsideMean: Double = 0.0,
-    val provenance: String = "UNKNOWN"
+    val provenance: String = "UNKNOWN",
+    val detectMs: Long = 0L,
+    val warpMs: Long = 0L,
+    val enhanceMs: Long = 0L,
+    val storeMs: Long = 0L,
+    val totalMs: Long = 0L
 )
 
 /**
@@ -91,11 +96,14 @@ class ScanPipeline(
             val detectedOk: Boolean
             val effectiveQuad: Quad
             var effectiveSagitta: PageSagitta = PageSagitta.ZERO
+            var detMaskScore = 0.0
+            var detOutsideMean = 0.0
+            var detProvenance = "NONE"
 
             if (manualQuadOverride != null) {
                 detectedOk = true
                 effectiveQuad = manualQuadOverride
-                runCatching { onTelemetry?.invoke(CaptureTelemetry(provenance = "MANUAL")) }
+                detProvenance = "MANUAL"
                 Diag.stageExit("Detect", 0L, "manualQuadOverride=true")
             } else {
                 val detection = try {
@@ -121,21 +129,16 @@ class ScanPipeline(
                 detectedOk = passed
                 effectiveQuad = if (passed) detectedRaw!! else BitmapUtils.fullFrameQuad(source.width, source.height)
                 if (passed) effectiveSagitta = detection?.sagitta ?: PageSagitta.ZERO
-                runCatching {
-                    onTelemetry?.invoke(
-                        CaptureTelemetry(
-                            maskScore = detection?.maskScore ?: 0.0,
-                            outsideMean = detection?.outsideMean ?: 0.0,
-                            provenance = detection?.provenance?.name ?: "NONE"
-                        )
-                    )
-                }
+                detMaskScore = detection?.maskScore ?: 0.0
+                detOutsideMean = detection?.outsideMean ?: 0.0
+                detProvenance = detection?.provenance?.name ?: "NONE"
                 Diag.stageExit(
                     "Detect",
                     System.currentTimeMillis() - detectStart,
-                    "found=$detectedOk prov=${detection?.provenance?.name ?: "NONE"} score=${fmt4(gate?.score ?: -1.0)}"
+                    "found=$detectedOk prov=$detProvenance score=${fmt4(gate?.score ?: -1.0)}"
                 )
             }
+            val detectMs = System.currentTimeMillis() - detectStart
 
             // Pass normal 12 MP captures straight through so crop/dewarp samples full-res pixels once.
             // Only downscale oversized imports (> 4096 px) for memory safety.
@@ -157,6 +160,7 @@ class ScanPipeline(
             }
 
             report(PipelineStage.WARPING, onStage)
+            val warpStart = System.currentTimeMillis()
             val skipWarp = enhancement.mode == EnhancementMode.UNCUT || !detectedOk
             if (skipWarp) {
                 Diag.log("Warp", if (enhancement.mode == EnhancementMode.UNCUT) "skipped (uncut mode)" else "skipped (no confident detection)")
@@ -168,6 +172,7 @@ class ScanPipeline(
                     Diag.logThrowable("Warp", t)
                 }
             }
+            val warpMs = System.currentTimeMillis() - warpStart
 
             // Cap delivered page (including UNCUT / warp fallbacks) at <= 2600 px before enhancement.
             val warpedLong = max(current.width, current.height)
@@ -182,15 +187,18 @@ class ScanPipeline(
             }
 
             report(PipelineStage.ENHANCING, onStage)
+            val enhanceStart = System.currentTimeMillis()
             try {
                 val out = enhancer.enhance(current, enhancement)
                 if (!out.isRecycled) adopt(out)
             } catch (t: Throwable) {
                 Diag.logThrowable("Enhance", t)
             }
+            val enhanceMs = System.currentTimeMillis() - enhanceStart
             val enhanced = current
 
             report(PipelineStage.STORING, onStage)
+            val storeStart = System.currentTimeMillis()
             val rawSaved = if (saveRaw) {
                 runCatching { BitmapUtils.saveJpeg(source, rawFile, PAGE_JPEG_QUALITY) }.getOrDefault(false)
             } else {
@@ -210,9 +218,29 @@ class ScanPipeline(
             } catch (_: Throwable) {
                 null
             }
+            val storeMs = System.currentTimeMillis() - storeStart
+            val totalMs = System.currentTimeMillis() - overallStart
+
+            runCatching {
+                onTelemetry?.invoke(
+                    CaptureTelemetry(
+                        maskScore = detMaskScore,
+                        outsideMean = detOutsideMean,
+                        provenance = detProvenance,
+                        detectMs = detectMs,
+                        warpMs = warpMs,
+                        enhanceMs = enhanceMs,
+                        storeMs = storeMs,
+                        totalMs = totalMs
+                    )
+                )
+            }
+            val summary = "det ${detectMs}ms · wrp ${warpMs}ms · enh ${enhanceMs}ms · str ${storeMs}ms · tot ${totalMs}ms"
+            Diag.reportPipelineSummary(summary)
+            Diag.log("Timing", "page=${pageId.take(8)} $summary")
 
             report(PipelineStage.DONE, onStage)
-            Diag.stageExit("Pipeline", System.currentTimeMillis() - overallStart, "raw=$rawSaved page=$pageSaved ${Diag.memString()}")
+            Diag.stageExit("Pipeline", totalMs, "raw=$rawSaved page=$pageSaved ${Diag.memString()}")
 
             ScannedPage(
                 id = pageId,

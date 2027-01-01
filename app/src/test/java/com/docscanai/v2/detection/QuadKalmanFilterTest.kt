@@ -117,4 +117,37 @@ class QuadKalmanFilterTest {
         assertEquals(0.80f, out.topRight.x, 0.02f)
         assertEquals(0.50f, out.topRight.y, 0.02f)
     }
+
+    @Test
+    fun stationaryQuadWithJitterAndDroppedFrames_doesNotDriftOutward() {
+        val kf = QuadKalmanFilter(lostFrameTolerance = 5)
+        val base = rectQuad(0.15f, 0.20f, 0.85f, 0.80f)
+        var t = 0L
+        var last: Quad? = kf.update(base, timestampMs = t)
+        for (frame in 1..30) {
+            t += 180L
+            val measured = if (frame % 7 == 0 || frame % 7 == 1) {
+                null
+            } else {
+                val sign = if (frame % 2 == 0) 1f else -1f
+                val j = 0.006f * sign
+                rectQuad(
+                    0.15f + j,
+                    0.20f - j,
+                    0.85f + j,
+                    0.80f - j
+                )
+            }
+            last = kf.update(measured, timestampMs = t)
+            assertNotNull("frame $frame should stay tracked", last)
+            for (i in 0 until 4) {
+                val p = last!!.points[i]
+                val b = base.points[i]
+                assertTrue(
+                    "corner $i drifted at frame $frame: got ($p) vs base ($b)",
+                    abs(p.x - b.x) < 0.025f && abs(p.y - b.y) < 0.025f
+                )
+            }
+        }
+    }
 }

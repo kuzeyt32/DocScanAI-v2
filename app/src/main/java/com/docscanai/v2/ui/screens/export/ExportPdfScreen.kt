@@ -93,6 +93,9 @@ fun ExportPdfScreen(
 
     var fileName by rememberSaveable { mutableStateOf(defaultExportFileName()) }
     var pageSize by rememberSaveable { mutableStateOf(PageSize.A4) }
+    var pageSizeInitialized by rememberSaveable { mutableStateOf(false) }
+    val savedPageSize by ServiceLocator.settingsRepository.exportPageSize
+        .collectAsStateWithLifecycle(initialValue = null)
     var marginsEnabled by rememberSaveable { mutableStateOf(true) }
     var quality by rememberSaveable { mutableStateOf(DEFAULT_QUALITY) }
     var sourceTotalBytes by remember { mutableStateOf(0L) }
@@ -100,6 +103,22 @@ fun ExportPdfScreen(
     var estimating by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<PdfExportResult?>(null) }
+
+    LaunchedEffect(savedPageSize) {
+        if (savedPageSize != null && !pageSizeInitialized) {
+            pageSize = savedPageSize!!
+            pageSizeInitialized = true
+        }
+    }
+
+    fun selectPageSize(next: PageSize) {
+        pageSize = next
+        pageSizeInitialized = true
+        result = null
+        scope.launch {
+            runCatching { ServiceLocator.settingsRepository.setExportPageSize(next) }
+        }
+    }
 
     LaunchedEffect(document.pages) {
         sourceTotalBytes = withContext(Dispatchers.IO) {
@@ -177,9 +196,9 @@ fun ExportPdfScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Page size", style = MaterialTheme.typography.titleSmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SelectableChip("A4", pageSize == PageSize.A4) { pageSize = PageSize.A4; result = null }
-                        SelectableChip("Letter", pageSize == PageSize.LETTER) { pageSize = PageSize.LETTER; result = null }
-                        SelectableChip("Fit", pageSize == PageSize.AUTO) { pageSize = PageSize.AUTO; result = null }
+                        SelectableChip("A4", pageSize == PageSize.A4) { selectPageSize(PageSize.A4) }
+                        SelectableChip("Letter", pageSize == PageSize.LETTER) { selectPageSize(PageSize.LETTER) }
+                        SelectableChip("Fit", pageSize == PageSize.AUTO) { selectPageSize(PageSize.AUTO) }
                     }
                 }
 

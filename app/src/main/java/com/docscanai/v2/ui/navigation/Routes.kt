@@ -9,6 +9,7 @@ object Routes {
     const val EDIT = "edit/{pageId}"
     const val EXPORT = "export"
     const val LIBRARY = "library"
+    const val SETTINGS = "settings"
 
     /**
      * Full-screen zoomable page viewer (SUBTASK F). Opened by tapping a captured page on Review.

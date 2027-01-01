@@ -1,5 +1,6 @@
 package com.docscanai.v2.ui.session
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.lifecycle.ViewModel
@@ -18,14 +19,18 @@ import com.docscanai.v2.data.ScanSessionRepository
 import com.docscanai.v2.data.ScannedPage
 import com.docscanai.v2.data.SettingsRepository
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -41,6 +46,7 @@ class ScanSessionViewModel(
     val document: StateFlow<ScanDocument> = repository.document
 
     private val pendingCounter = AtomicInteger(0)
+    private val captureQueueMutex = Mutex()
     private val _pendingCount = MutableStateFlow(0)
     val pendingCount: StateFlow<Int> = _pendingCount.asStateFlow()
 
@@ -71,6 +77,13 @@ class ScanSessionViewModel(
             repository.restore()
             withContext(Dispatchers.IO) {
                 runCatching { pipeline.pruneOrphanSessions(repository.document.value.sessionId) }
+                runCatching {
+                    val spool = ServiceLocator.captureSpoolDir
+                    val cutoff = System.currentTimeMillis() - STALE_SPOOL_AGE_MS
+                    spool.listFiles()?.forEach { f ->
+                        if (f.isFile && f.lastModified() < cutoff) f.delete()
+                    }
+                }
             }
             launch {
                 settingsRepository.trainingVaultEnabled.collect { enabled ->
@@ -87,6 +100,88 @@ class ScanSessionViewModel(
 
     private fun persistNow() {
         viewModelScope.launch { repository.persist() }
+    }
+
+    /**
+     * Queues a disk-spooled JPEG capture on [viewModelScope] so up to many shots can queue up
+     * while decoding **at most one** full-resolution [Bitmap] in RAM at a time. Always deletes
+     * [spoolFile] when finished.
+     */
+    fun enqueueCaptureFile(
+        spoolFile: File,
+        manualQuadOverride: Quad? = null,
+        onComplete: ((ScannedPage?) -> Unit)? = null
+    ) {
+        val session = repository.document.value
+        val settings = PageEnhanceSettings(mode = session.enhancementMode)
+        incrementPending()
+        _processingError.value = null
+        val start = System.currentTimeMillis()
+        runCatching { ServiceLocator.logModelPresence() }
+        viewModelScope.launch(start = CoroutineStart.ATOMIC) {
+            var result: ScannedPage? = null
+            var telemetry = CaptureTelemetry()
+            try {
+                captureQueueMutex.withLock {
+                    val source = withContext(Dispatchers.IO) {
+                        BitmapUtils.decodeBoundedFile(spoolFile.absolutePath, 4096)
+                    }
+                    if (source == null) {
+                        _processingError.value = "Failed to decode captured photo."
+                        return@withLock
+                    }
+                    try {
+                        val page = pipeline.process(
+                            sessionId = session.sessionId,
+                            source = source,
+                            manualQuadOverride = manualQuadOverride,
+                            enhancement = settings,
+                            onTelemetry = { telemetry = it }
+                        )
+                        if (repository.document.value.sessionId != session.sessionId) {
+                            withContext(Dispatchers.IO) {
+                                listOfNotNull(page.imageFile, page.rawFile, page.thumbnailFile).forEach {
+                                    runCatching { File(it).delete() }
+                                }
+                            }
+                        } else {
+                            if (ServiceLocator.trainingVaultEnabled) {
+                                withContext(Dispatchers.IO) {
+                                    ServiceLocator.trainingVault.recordCapture(
+                                        pageId = page.id,
+                                        sessionId = session.sessionId,
+                                        rawBitmap = source,
+                                        enhancementMode = settings.mode.id,
+                                        modelQuad = page.corners ?: BitmapUtils.fullFrameQuad(source.width, source.height),
+                                        maskScore = telemetry.maskScore,
+                                        outsideMean = telemetry.outsideMean,
+                                        provenance = telemetry.provenance,
+                                        telemetry = telemetry
+                                    )
+                                }
+                            }
+                            repository.addPage(page)
+                            repository.persist()
+                            Diag.log("ViewModel", "enqueueCaptureFile done page=${page.id.take(8)} in ${System.currentTimeMillis() - start}ms")
+                            result = page
+                        }
+                    } finally {
+                        runCatching { if (!source.isRecycled) source.recycle() }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Diag.logThrowable("ViewModel", t)
+                _processingError.value = "Processing failed — page kept as raw. [${t.message ?: t.javaClass.simpleName}]"
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { spoolFile.delete() }
+                }
+                decrementPending()
+                onComplete?.invoke(result)
+            }
+        }
     }
 
     /**
@@ -132,7 +227,8 @@ class ScanSessionViewModel(
                                 modelQuad = page.corners ?: BitmapUtils.fullFrameQuad(source.width, source.height),
                                 maskScore = telemetry.maskScore,
                                 outsideMean = telemetry.outsideMean,
-                                provenance = telemetry.provenance
+                                provenance = telemetry.provenance,
+                                telemetry = telemetry
                             )
                         }
                     }
@@ -189,7 +285,8 @@ class ScanSessionViewModel(
                         modelQuad = page.corners ?: BitmapUtils.fullFrameQuad(source.width, source.height),
                         maskScore = telemetry.maskScore,
                         outsideMean = telemetry.outsideMean,
-                        provenance = telemetry.provenance
+                        provenance = telemetry.provenance,
+                        telemetry = telemetry
                     )
                 }
             }
@@ -435,6 +532,15 @@ class ScanSessionViewModel(
     }
 
     companion object {
+        const val CAPTURE_SPOOL_DIR = "capture_spool"
+        private const val STALE_SPOOL_AGE_MS = 10L * 60L * 1000L
+
+        fun createCaptureSpoolFile(context: Context): File {
+            val dir = File(context.cacheDir, CAPTURE_SPOOL_DIR)
+            if (!dir.exists()) dir.mkdirs()
+            return File(dir, "${UUID.randomUUID()}.jpg")
+        }
+
         val Factory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =

@@ -37,7 +37,9 @@ data class FrameSnapshot(
     val clippedAtBorder: Boolean = false,
     val frameSignature: ByteArray? = null,
     val frameTimestampMs: Long = 0L,
-    val frameAspectRatio: Float = PreviewFrameMapping.PREVIEW_ASPECT
+    val frameAspectRatio: Float = PreviewFrameMapping.PREVIEW_ASPECT,
+    val liveInferMs: Long = 0L,
+    val docProb: Float? = null
 )
 
 /** Mean absolute difference in `[0, 1]` between two luma frame signatures, or `null` if incomparable. */
@@ -149,11 +151,13 @@ class FrameAnalyzer(
                         return@launch
                     }
 
+                    val inferStart = SystemClock.elapsedRealtime()
                     val detection = try {
                         pageDetector.detectWithResult(working, fastLive = true)
                     } catch (_: Throwable) {
                         null
                     }
+                    val liveInferMs = SystemClock.elapsedRealtime() - inferStart
                     val rawQuad = detection?.quad
 
                     var accepted: Quad? = null
@@ -262,7 +266,9 @@ class FrameAnalyzer(
                                 clippedAtBorder = clippedAtBorder && accepted != null,
                                 signature = signature,
                                 timestampMs = timestampMs,
-                                aspectRatio = aspectRatio
+                                aspectRatio = aspectRatio,
+                                liveInferMs = liveInferMs,
+                                docProb = detection?.docProb
                             )
                         }
                     }
@@ -310,7 +316,9 @@ class FrameAnalyzer(
         clippedAtBorder: Boolean = false,
         signature: ByteArray?,
         timestampMs: Long,
-        aspectRatio: Float
+        aspectRatio: Float,
+        liveInferMs: Long = 0L,
+        docProb: Float? = null
     ) {
         _snapshot.value = FrameSnapshot(
             quad = quad,
@@ -320,7 +328,9 @@ class FrameAnalyzer(
             clippedAtBorder = clippedAtBorder,
             frameSignature = signature,
             frameTimestampMs = timestampMs,
-            frameAspectRatio = aspectRatio
+            frameAspectRatio = aspectRatio,
+            liveInferMs = liveInferMs,
+            docProb = docProb
         )
     }
 

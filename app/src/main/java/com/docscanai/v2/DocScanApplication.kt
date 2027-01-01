@@ -17,6 +17,7 @@ class DocScanApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         CrashReporter.install(this)
+        Diag.init(this)
         Diag.log("App", "DocScan AI v2 onCreate | ${Diag.memString()}")
 
         ServiceLocator.init(this)
@@ -37,6 +38,16 @@ class DocScanApplication : Application() {
                     Diag.log("Settings", "trainingVaultEnabled=${ServiceLocator.trainingVaultEnabled}")
                 }
             }.onFailure { Diag.warn("Settings", "trainingVaultEnabled mirror failed", it) }
+        }
+        appScope.launch {
+            runCatching {
+                ServiceLocator.settingsRepository.alphaDiagnosticsEnabled.collect { enabled ->
+                    Diag.diagnosticsEnabled = BuildConfig.ALLOW_TRAINING_VAULT && enabled
+                    if (Diag.diagnosticsEnabled) {
+                        Diag.log("Settings", "alphaDiagnosticsEnabled=true | ${Diag.memString()}")
+                    }
+                }
+            }.onFailure { Diag.warn("Settings", "alphaDiagnosticsEnabled mirror failed", it) }
         }
     }
 

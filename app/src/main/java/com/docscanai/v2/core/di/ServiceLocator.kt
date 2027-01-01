@@ -2,6 +2,7 @@ package com.docscanai.v2.core.di
 
 import android.content.Context
 import android.util.Log
+import java.io.File
 import com.docscanai.v2.capture.ScanPipeline
 import com.docscanai.v2.core.util.Diag
 import com.docscanai.v2.data.ScanSessionRepository
@@ -83,10 +84,16 @@ object ServiceLocator {
     val sessionStore: SessionStore by lazy { SessionStore(requireContext()) }
     val scanSessionRepository: ScanSessionRepository by lazy { ScanSessionRepository(sessionStore) }
     val pdfExporter: PdfExporter by lazy { AndroidPdfExporter(requireContext()) }
+    val captureSpoolDir: File get() = File(requireContext().cacheDir, "capture_spool")
 
     /** Deterministic plain CPU EP factory (mandatory for dynamic-shape UVDoc). */
     val deterministicCpuFactory: OrtSessionFactory by lazy {
         OrtSessionFactory(deterministicCompute = true, allowXnnpack = false)
+    }
+
+    /** Fast XNNPACK+CPU EP factory (2 threads) for live 256 segmentation to limit contention with Stage-2. */
+    val liveFastCpuFactory: OrtSessionFactory by lazy {
+        OrtSessionFactory(intraOpThreads = 2, deterministicCompute = false, allowXnnpack = true)
     }
 
     /** Fast XNNPACK+CPU EP factory strictly for static-shape segmentation/gate models. */
@@ -130,7 +137,7 @@ object ServiceLocator {
             fileName = ModelRegistry.BUNDLED_LIVE_STUDENT_FILE_NAME
         ) ?: return null
         return try {
-            OnnxModel.load(staticFastCpuFactory, liveFile)?.also {
+            OnnxModel.load(liveFastCpuFactory, liveFile)?.also {
                 Diag.log(TAG, "LiveStudent 256 W16 ONNX loaded bytes=${liveFile.length()} inputs=${it.inputNames} outputs=${it.outputNames}")
             }
         } catch (t: Throwable) {

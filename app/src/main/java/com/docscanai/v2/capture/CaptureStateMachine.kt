@@ -17,7 +17,7 @@ import kotlinx.coroutines.launch
 
 enum class CaptureState { IDLE, DETECTING, LOCKED, CAPTURING, PROCESSING, THUMBNAIL_1S }
 
-enum class CaptureIndicator { NONE, DOCUMENT_DETECTED, HOLD_STEADY, MOVE_BACK }
+enum class CaptureIndicator { NONE, DOCUMENT_DETECTED, HOLD_STEADY, MOVE_BACK, QUEUE_FULL }
 
 /**
  * Multi-page continuous capture state machine (clean port from v1).

@@ -28,6 +28,8 @@ class SettingsRepository(private val context: Context) {
         val AUTO_CAPTURE_ENABLED = booleanPreferencesKey("auto_capture_enabled")
         val NEURAL_PROCESSING_ENABLED = booleanPreferencesKey("neural_processing_enabled")
         val TRAINING_VAULT_ENABLED = booleanPreferencesKey("training_vault_enabled")
+        val ALPHA_DIAGNOSTICS_ENABLED = booleanPreferencesKey("alpha_diagnostics_enabled")
+        val EXPORT_PAGE_SIZE = stringPreferencesKey("export_page_size")
     }
 
     private val prefsFlow: Flow<Preferences> = context.docScanV2DataStore.data.catch { e ->
@@ -55,6 +57,21 @@ class SettingsRepository(private val context: Context) {
             }
         }
 
+    val alphaDiagnosticsEnabled: Flow<Boolean> =
+        prefsFlow.map {
+            if (com.docscanai.v2.BuildConfig.ALLOW_TRAINING_VAULT) {
+                it[Keys.ALPHA_DIAGNOSTICS_ENABLED] ?: false
+            } else {
+                false
+            }
+        }
+
+    val exportPageSize: Flow<PageSize> =
+        prefsFlow.map { prefs ->
+            val raw = prefs[Keys.EXPORT_PAGE_SIZE]
+            PageSize.entries.firstOrNull { it.name == raw } ?: PageSize.A4
+        }
+
     suspend fun setFirstLaunchCompleted(completed: Boolean) {
         context.docScanV2DataStore.edit { it[Keys.FIRST_LAUNCH_COMPLETED] = completed }
     }
@@ -73,5 +90,20 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setTrainingVaultEnabled(enabled: Boolean) {
         context.docScanV2DataStore.edit { it[Keys.TRAINING_VAULT_ENABLED] = enabled }
+    }
+
+    suspend fun setAlphaDiagnosticsEnabled(enabled: Boolean) {
+        context.docScanV2DataStore.edit { prefs ->
+            prefs[Keys.ALPHA_DIAGNOSTICS_ENABLED] = enabled
+            // Turning ON Alpha Diagnostics automatically enables Training Vault,
+            // while turning it OFF leaves Vault independent so users can still use Vault alone.
+            if (enabled) {
+                prefs[Keys.TRAINING_VAULT_ENABLED] = true
+            }
+        }
+    }
+
+    suspend fun setExportPageSize(pageSize: PageSize) {
+        context.docScanV2DataStore.edit { it[Keys.EXPORT_PAGE_SIZE] = pageSize.name }
     }
 }

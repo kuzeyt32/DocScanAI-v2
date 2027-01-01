@@ -3,6 +3,7 @@ package com.docscanai.v2.detection
 import com.docscanai.v2.capture.AutoCaptureStability
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
+import kotlin.math.hypot
 
 /**
  * Pure-Kotlin 8-state corner tracker (4 independent constant-velocity 2D Kalman filters:
@@ -59,9 +60,12 @@ class QuadKalmanFilter(
             vx += k1 * ix
             vy += k1 * iy
 
-            // Clamp runaway velocity spikes
-            if (dt > 0f) {
-                val maxV = 3f
+            // Clamp runaway velocity spikes and deadband stationary micro-jitter.
+            if (hypot(ix, iy) < STATIONARY_DEADBAND) {
+                vx = 0f
+                vy = 0f
+            } else if (dt > 0f) {
+                val maxV = 0.6f
                 vx = vx.coerceIn(-maxV, maxV)
                 vy = vy.coerceIn(-maxV, maxV)
             }
@@ -109,8 +113,11 @@ class QuadKalmanFilter(
                 return null
             }
             val active = corners ?: return null
-            val dt = computeDtSeconds(timestampMs)
-            active.forEach { it.predict(dt, velocityDecay, processNoisePos, processNoiseVel) }
+            // Hold last position without coasting velocity outward on dropped frames.
+            active.forEach {
+                it.vx = 0f
+                it.vy = 0f
+            }
             lastTimestampMs = timestampMs
             return quadOf(active)
         }
@@ -191,12 +198,13 @@ class QuadKalmanFilter(
     )
 
     companion object {
-        const val DEFAULT_VELOCITY_DECAY = 0.7f
+        const val DEFAULT_VELOCITY_DECAY = 0.45f
         const val DEFAULT_Q_POS = 0.0008f
-        const val DEFAULT_Q_VEL = 0.004f
+        const val DEFAULT_Q_VEL = 0.001f
         const val DEFAULT_R = 0.0025f
         const val DEFAULT_RESET_IOU = 0.50
         const val DEFAULT_LOST_TOLERANCE = 5
+        private const val STATIONARY_DEADBAND = 0.008f
         private const val DEFAULT_DT_S = 0.05f
     }
 }

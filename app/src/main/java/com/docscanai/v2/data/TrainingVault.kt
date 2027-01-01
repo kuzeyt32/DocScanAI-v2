@@ -2,6 +2,8 @@ package com.docscanai.v2.data
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Build
+import com.docscanai.v2.capture.CaptureTelemetry
 import com.docscanai.v2.core.util.BitmapUtils
 import com.docscanai.v2.core.util.Diag
 import java.io.File
@@ -38,7 +40,8 @@ class TrainingVault(private val context: Context) {
         modelQuad: Quad,
         maskScore: Double,
         outsideMean: Double,
-        provenance: String
+        provenance: String,
+        telemetry: CaptureTelemetry? = null
     ) {
         if (rawBitmap.isRecycled || pageId.isBlank()) return
         synchronized(lock) {
@@ -97,6 +100,18 @@ class TrainingVault(private val context: Context) {
                     .put("user_deleted", false)
                     .put("model_quad_norm", quadNorm)
                     .put("final_quad_norm", quadNorm)
+                    .put("device_model", Build.MODEL ?: "")
+                if (telemetry != null && telemetry.totalMs > 0L) {
+                    obj.put(
+                        "timings",
+                        JSONObject()
+                            .put("detect_ms", telemetry.detectMs)
+                            .put("warp_ms", telemetry.warpMs)
+                            .put("enhance_ms", telemetry.enhanceMs)
+                            .put("store_ms", telemetry.storeMs)
+                            .put("total_ms", telemetry.totalMs)
+                    )
+                }
 
                 val jsonFile = File(dir, "$pageId.json")
                 val tmpJson = File(dir, "$pageId.json.tmp")

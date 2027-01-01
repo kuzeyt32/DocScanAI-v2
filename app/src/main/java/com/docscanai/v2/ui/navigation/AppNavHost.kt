@@ -14,6 +14,7 @@ import com.docscanai.v2.ui.screens.export.ExportPdfScreen
 import com.docscanai.v2.ui.screens.library.LibraryScreen
 import com.docscanai.v2.ui.screens.onboarding.ModelDownloadScreen
 import com.docscanai.v2.ui.screens.review.PageReviewScreen
+import com.docscanai.v2.ui.screens.settings.SettingsScreen
 import com.docscanai.v2.ui.screens.splash.SplashScreen
 import com.docscanai.v2.ui.screens.viewer.PageViewerScreen
 import com.docscanai.v2.ui.session.ScanSessionViewModel
@@ -62,7 +63,8 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
             CameraScreen(
                 viewModel = sessionViewModel,
                 onOpenReview = { navController.navigate(Routes.REVIEW) },
-                onOpenLibrary = { navController.navigate(Routes.LIBRARY) }
+                onOpenLibrary = { navController.navigate(Routes.LIBRARY) },
+                onOpenSettings = { navController.navigate(Routes.SETTINGS) }
             )
         }
 
@@ -120,6 +122,10 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
 
         composable(Routes.LIBRARY) {
             LibraryScreen(onBack = { safePopBackStack() })
+        }
+
+        composable(Routes.SETTINGS) {
+            SettingsScreen(onBack = { safePopBackStack() })
         }
     }
 }
