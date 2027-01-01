@@ -168,16 +168,103 @@ class WarpPolicyTest {
     }
 
     @Test
-    fun alignCornersInverseMatrix_mapsExactPageCorners() {
+    fun upsampleGridCatmullRom_preservesLinearGridWithZeroOscillation() {
         val gridCols = 31
         val gridRows = 45
-        val pageW = 1800
-        val pageH = 2600
-        val m = NeuralGridDewarp.alignCornersInverseMatrix(gridCols, gridRows, pageW, pageH)
-        assertEquals(0.0, m[0] * 0 + m[1] * 0 + m[2], 1e-9)
-        assertEquals(0.0, m[3] * 0 + m[4] * 0 + m[5], 1e-9)
-        assertEquals((gridCols - 1).toDouble(), m[0] * (pageW - 1) + m[2], 1e-6)
-        assertEquals((gridRows - 1).toDouble(), m[4] * (pageH - 1) + m[5], 1e-6)
+        val pageW = 341
+        val pageH = 451
+        val uGrid = FloatArray(gridCols * gridRows) { idx ->
+            val c = idx % gridCols
+            (c.toDouble() / (gridCols - 1) * (pageW - 1)).toFloat()
+        }
+        val vGrid = FloatArray(gridCols * gridRows) { idx ->
+            val r = idx / gridCols
+            (r.toDouble() / (gridRows - 1) * (pageH - 1)).toFloat()
+        }
+        val upU = NeuralGridDewarp.upsampleGridCatmullRom(uGrid, gridCols, gridRows, pageW, pageH)
+        val upV = NeuralGridDewarp.upsampleGridCatmullRom(vGrid, gridCols, gridRows, pageW, pageH)
+
+        // Exact corners.
+        assertEquals(0f, upU[0], 1e-4f)
+        assertEquals(0f, upV[0], 1e-4f)
+        assertEquals((pageW - 1).toFloat(), upU[pageW - 1], 1e-4f)
+        assertEquals((pageH - 1).toFloat(), upV[(pageH - 1) * pageW], 1e-4f)
+
+        // Max error across entire map.
+        var maxErr = 0.0
+        for (y in 0 until pageH) {
+            for (x in 0 until pageW) {
+                val i = y * pageW + x
+                val eu = kotlin.math.abs(upU[i].toDouble() - x)
+                val ev = kotlin.math.abs(upV[i].toDouble() - y)
+                if (eu > maxErr) maxErr = eu
+                if (ev > maxErr) maxErr = ev
+            }
+        }
+        assertTrue("Expected max linear error < 1e-3, got $maxErr", maxErr < 1e-3)
+
+        // Adjacent pixel steps must stay in [0.995, 1.005] everywhere (catches OpenCV A=-0.75 wave).
+        for (y in 0 until pageH) {
+            val rowOff = y * pageW
+            for (x in 0 until pageW - 1) {
+                val dx = upU[rowOff + x + 1] - upU[rowOff + x]
+                assertTrue("dx ripple at ($x,$y): $dx", dx in 0.995f..1.005f)
+            }
+        }
+        for (y in 0 until pageH - 1) {
+            val rowOff = y * pageW
+            for (x in 0 until pageW) {
+                val dy = upV[rowOff + pageW + x] - upV[rowOff + x]
+                assertTrue("dy ripple at ($x,$y): $dy", dy in 0.995f..1.005f)
+            }
+        }
+        assertEquals(1.0, WarpPolicy.minJacobian(upU, upV, pageW, pageH), 1e-3)
+    }
+
+    @Test
+    fun upsampleGridCatmullRom_curvedArchIsSmoothAndPositiveJacobian() {
+        val gridCols = 31
+        val gridRows = 45
+        val pageW = 341
+        val pageH = 451
+        val uGrid = FloatArray(gridCols * gridRows)
+        val vGrid = FloatArray(gridCols * gridRows)
+        for (r in 0 until gridRows) {
+            val v0 = r.toDouble() / (gridRows - 1)
+            for (c in 0 until gridCols) {
+                val u0 = c.toDouble() / (gridCols - 1)
+                val k = r * gridCols + c
+                val arch = 0.04 * sin(Math.PI * u0) * (0.4 + 0.6 * sin(Math.PI * v0))
+                uGrid[k] = (u0 * (pageW - 1)).toFloat()
+                vGrid[k] = ((v0 + arch) * (pageH - 1)).toFloat()
+            }
+        }
+        val upU = NeuralGridDewarp.upsampleGridCatmullRom(uGrid, gridCols, gridRows, pageW, pageH)
+        val upV = NeuralGridDewarp.upsampleGridCatmullRom(vGrid, gridCols, gridRows, pageW, pageH)
+        assertTrue(upU.all { it.isFinite() })
+        assertTrue(upV.all { it.isFinite() })
+        val minJac = WarpPolicy.minJacobian(upU, upV, pageW, pageH)
+        assertTrue("Expected minJacobian > 0.75, got $minJac", minJac > 0.75)
+    }
+
+    @Test
+    fun flatPageNoiseCurvature_returnsZeroStrength() {
+        val (u, v) = identityGrid()
+        // Tiny wavy noise typical of UVDoc on a flat page (~0.0022 curvature).
+        for (r in 0 until gh) {
+            val v0 = r.toDouble() / (gh - 1)
+            for (c in 0 until gw) {
+                val u0 = c.toDouble() / (gw - 1)
+                val k = r * gw + c
+                val wobble = 0.002 * sin(Math.PI * u0) * sin(Math.PI * v0) +
+                    if ((r + c) % 2 == 0) 0.00025 else -0.00025
+                v[k] = (v0 + 0.025 * (u0 - 0.5) + wobble).toFloat()
+            }
+        }
+        val refined = WarpPolicy.refineGrid(u, v, gw, gh)
+        assertTrue("Expected noise curvature in (0.0018, 0.0026), got ${refined.stats.curvature}",
+            refined.stats.curvature in 0.0018..WarpPolicy.CURVATURE_FLOOR)
+        assertEquals(0.0, refined.strength, 0.0)
     }
 
     @Test

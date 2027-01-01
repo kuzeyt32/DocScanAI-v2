@@ -15,6 +15,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,6 +50,9 @@ object Diag {
 
     @Volatile
     private var logDir: File? = null
+
+    @Volatile
+    private var maxLogFileBytes: Long = MAX_LOG_FILE_BYTES
 
     private var writer: BufferedWriter? = null
     private var linesSinceFlush: Int = 0
@@ -118,6 +122,25 @@ object Diag {
         _lastPipelineSummary.value = summary
     }
 
+    internal fun initForTesting(dir: File, enabled: Boolean, maxBytes: Long = MAX_LOG_FILE_BYTES) {
+        logExecutor.submit {
+            runCatching { writer?.close() }
+            writer = null
+            linesSinceFlush = 0
+            envHeaderLogged = false
+            logDir = dir
+            maxLogFileBytes = maxBytes
+            diagnosticsEnabled = enabled
+        }.get(5, TimeUnit.SECONDS)
+    }
+
+    internal fun flushAndAwaitForTesting() {
+        logExecutor.submit {
+            runCatching { writer?.flush() }
+            linesSinceFlush = 0
+        }.get(5, TimeUnit.SECONDS)
+    }
+
     fun clearLogs(onDone: (() -> Unit)? = null) {
         val dir = logDir
         logExecutor.execute {
@@ -151,7 +174,7 @@ object Diag {
                 val noMedia = File(dir, ".nomedia")
                 if (!noMedia.exists()) runCatching { noMedia.createNewFile() }
                 val file = File(dir, LOG_FILE_NAME)
-                if (file.isFile && file.length() > MAX_LOG_FILE_BYTES) {
+                if (file.isFile && file.length() > maxLogFileBytes) {
                     runCatching { writer?.close() }
                     writer = null
                     val backup = File(dir, LOG_BACKUP_NAME)
@@ -170,7 +193,8 @@ object Diag {
     }
 
     private fun formatThrowable(t: Throwable): String {
-        val s = runCatching { Log.getStackTraceString(t) }.getOrDefault("${t.javaClass.name}: ${t.message}")
+        val raw = runCatching { Log.getStackTraceString(t) }.getOrDefault("")
+        val s = if (raw.isNotBlank()) raw else t.stackTraceToString()
         return if (s.length > MAX_STACKTRACE_CHARS) s.take(MAX_STACKTRACE_CHARS) + "…(truncated)" else s
     }
 

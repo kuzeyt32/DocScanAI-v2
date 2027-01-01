@@ -130,12 +130,7 @@ class NeuralGridDewarp(
         val modelM = Mat()
         val rendered = Mat()
         val modelInput = Mat()
-        val smallU = Mat()
-        val smallV = Mat()
-        val upU = Mat()
-        val upV = Mat()
         val hInv = Mat()
-        val warpM = Mat(2, 3, CvType.CV_64FC1)
         val mapXMat = Mat()
         val mapYMat = Mat()
         val dst = Mat()
@@ -287,26 +282,12 @@ class NeuralGridDewarp(
             val rhMax = (renderH - 1).toDouble()
             val xPadSmall = FloatArray(count) { i -> (((refined.u[i] + mL) / sxScale) * rwMax).toFloat() }
             val yPadSmall = FloatArray(count) { i -> (((refined.v[i] + mT) / syScale) * rhMax).toFloat() }
-            smallU.create(gridRows, gridCols, CvType.CV_32FC1)
-            smallV.create(gridRows, gridCols, CvType.CV_32FC1)
-            smallU.put(0, 0, xPadSmall)
-            smallV.put(0, 0, yPadSmall)
-            // Exact align_corners=true bicubic upsampling (avoids OpenCV resize +0.5/-0.5 edge smear).
-            val invArr = alignCornersInverseMatrix(gridCols, gridRows, pageW, pageH)
-            warpM.put(0, 0, *invArr)
-            val warpFlags = Imgproc.INTER_CUBIC or Imgproc.WARP_INVERSE_MAP
-            Imgproc.warpAffine(smallU, upU, warpM, Size(pageW.toDouble(), pageH.toDouble()), warpFlags, Core.BORDER_REPLICATE)
-            Imgproc.warpAffine(smallV, upV, warpM, Size(pageW.toDouble(), pageH.toDouble()), warpFlags, Core.BORDER_REPLICATE)
-            smallU.release()
-            smallV.release()
-
+            // Exact align_corners=true separable Catmull-Rom (A = -0.5) upsampling with linear
+            // boundary extrapolation (reproduces linear grids identically, avoiding OpenCV
+            // INTER_CUBIC A = -0.75 sinusoidal derivative oscillation across text).
+            val pxArr = upsampleGridCatmullRom(xPadSmall, gridCols, gridRows, pageW, pageH)
+            val pyArr = upsampleGridCatmullRom(yPadSmall, gridCols, gridRows, pageW, pageH)
             val nPix = pagePixels.toInt()
-            val pxArr = FloatArray(nPix)
-            val pyArr = FloatArray(nPix)
-            upU.get(0, 0, pxArr)
-            upV.get(0, 0, pyArr)
-            upU.release()
-            upV.release()
 
             for (i in 0 until nPix) {
                 val px = pxArr[i].toDouble()
@@ -350,12 +331,7 @@ class NeuralGridDewarp(
             modelM.release()
             rendered.release()
             modelInput.release()
-            smallU.release()
-            smallV.release()
-            upU.release()
-            upV.release()
             hInv.release()
-            warpM.release()
             mapXMat.release()
             mapYMat.release()
             if (!ok) dst.release()
@@ -379,22 +355,120 @@ class NeuralGridDewarp(
         private const val CONTEXT_PAD = 0.05
 
         /**
-         * Returns the 2x3 inverse affine matrix mapping destination pixel `(x, y)` in
-         * `[0, pageW-1] x [0, pageH-1]` directly to grid coordinates `[0, gridCols-1] x [0, gridRows-1]`
-         * with exact `align_corners = true` semantics.
+         * Separable Catmull-Rom (`A = -0.5`) 2D upsampler with exact `align_corners = true`
+         * mapping and linear boundary extrapolation. Unlike OpenCV's `INTER_CUBIC` (`A = -0.75`),
+         * Catmull-Rom reproduces linear coordinate ramps exactly with zero sinusoidal ripple.
          */
-        internal fun alignCornersInverseMatrix(
+        internal fun upsampleGridCatmullRom(
+            grid: FloatArray,
             gridCols: Int,
             gridRows: Int,
             pageW: Int,
             pageH: Int
-        ): DoubleArray {
-            val sx = (gridCols - 1).coerceAtLeast(1).toDouble() / (pageW - 1).coerceAtLeast(1).toDouble()
-            val sy = (gridRows - 1).coerceAtLeast(1).toDouble() / (pageH - 1).coerceAtLeast(1).toDouble()
-            return doubleArrayOf(
-                sx, 0.0, 0.0,
-                0.0, sy, 0.0
-            )
+        ): FloatArray {
+            require(gridCols >= 2 && gridRows >= 2) { "grid must be at least 2x2" }
+            require(pageW >= 1 && pageH >= 1) { "output dimensions must be >= 1" }
+            require(grid.size >= gridCols * gridRows) { "grid array too small for ${gridCols}x$gridRows" }
+
+            val uScale = if (pageW > 1) (gridCols - 1).toDouble() / (pageW - 1).toDouble() else 0.0
+            val vScale = if (pageH > 1) (gridRows - 1).toDouble() / (pageH - 1).toDouble() else 0.0
+
+            // Precompute horizontal indices and Catmull-Rom (A = -0.5) weights per column.
+            val ixArr = IntArray(pageW)
+            val hx0 = FloatArray(pageW)
+            val hx1 = FloatArray(pageW)
+            val hx2 = FloatArray(pageW)
+            val hx3 = FloatArray(pageW)
+            for (x in 0 until pageW) {
+                val u = x * uScale
+                val i1 = u.toInt().coerceIn(0, gridCols - 2)
+                val t = u - i1
+                val t2 = t * t
+                val t3 = t2 * t
+                ixArr[x] = i1
+                hx0[x] = (-0.5 * t3 + t2 - 0.5 * t).toFloat()
+                hx1[x] = (1.5 * t3 - 2.5 * t2 + 1.0).toFloat()
+                hx2[x] = (-1.5 * t3 + 2.0 * t2 + 0.5 * t).toFloat()
+                hx3[x] = (0.5 * t3 - 0.5 * t2).toFloat()
+            }
+
+            // Pass 1: horizontal upsampling (gridRows x gridCols -> gridRows x pageW).
+            val tmp = FloatArray(gridRows * pageW)
+            val lastCol = gridCols - 1
+            for (r in 0 until gridRows) {
+                val srcOff = r * gridCols
+                val dstOff = r * pageW
+                val g0 = grid[srcOff]
+                val g1 = grid[srcOff + 1]
+                val gLast = grid[srcOff + lastCol]
+                val gPrev = grid[srcOff + lastCol - 1]
+                val extLo = 2f * g0 - g1
+                val extHi = 2f * gLast - gPrev
+                for (x in 0 until pageW) {
+                    val i1 = ixArr[x]
+                    val v0 = if (i1 == 0) extLo else grid[srcOff + i1 - 1]
+                    val v1 = grid[srcOff + i1]
+                    val v2 = grid[srcOff + i1 + 1]
+                    val v3 = if (i1 + 2 >= gridCols) extHi else grid[srcOff + i1 + 2]
+                    tmp[dstOff + x] = hx0[x] * v0 + hx1[x] * v1 + hx2[x] * v2 + hx3[x] * v3
+                }
+            }
+
+            // Pass 2: vertical upsampling (gridRows x pageW -> pageH x pageW).
+            val out = FloatArray(pageH * pageW)
+            val lastRowOff = (gridRows - 1) * pageW
+            val prevRowOff = (gridRows - 2) * pageW
+            for (y in 0 until pageH) {
+                val v = y * vScale
+                val r1 = v.toInt().coerceIn(0, gridRows - 2)
+                val t = v - r1
+                val t2 = t * t
+                val t3 = t2 * t
+                val w0 = (-0.5 * t3 + t2 - 0.5 * t).toFloat()
+                val w1 = (1.5 * t3 - 2.5 * t2 + 1.0).toFloat()
+                val w2 = (-1.5 * t3 + 2.0 * t2 + 0.5 * t).toFloat()
+                val w3 = (0.5 * t3 - 0.5 * t2).toFloat()
+
+                val off1 = r1 * pageW
+                val off2 = (r1 + 1) * pageW
+                val outOff = y * pageW
+
+                if (r1 == 0 && r1 + 2 >= gridRows) {
+                    for (x in 0 until pageW) {
+                        val s1 = tmp[off1 + x]
+                        val s2 = tmp[off2 + x]
+                        val s0 = 2f * s1 - s2
+                        val s3 = 2f * s2 - s1
+                        out[outOff + x] = w0 * s0 + w1 * s1 + w2 * s2 + w3 * s3
+                    }
+                } else if (r1 == 0) {
+                    val off3 = (r1 + 2) * pageW
+                    for (x in 0 until pageW) {
+                        val s1 = tmp[off1 + x]
+                        val s2 = tmp[off2 + x]
+                        val s0 = 2f * s1 - s2
+                        val s3 = tmp[off3 + x]
+                        out[outOff + x] = w0 * s0 + w1 * s1 + w2 * s2 + w3 * s3
+                    }
+                } else if (r1 + 2 >= gridRows) {
+                    val off0 = (r1 - 1) * pageW
+                    for (x in 0 until pageW) {
+                        val s0 = tmp[off0 + x]
+                        val s1 = tmp[off1 + x]
+                        val s2 = tmp[lastRowOff + x]
+                        val s3 = 2f * s2 - tmp[prevRowOff + x]
+                        out[outOff + x] = w0 * s0 + w1 * s1 + w2 * s2 + w3 * s3
+                    }
+                } else {
+                    val off0 = (r1 - 1) * pageW
+                    val off3 = (r1 + 2) * pageW
+                    for (x in 0 until pageW) {
+                        out[outOff + x] = w0 * tmp[off0 + x] + w1 * tmp[off1 + x] +
+                            w2 * tmp[off2 + x] + w3 * tmp[off3 + x]
+                    }
+                }
+            }
+            return out
         }
 
         /** Rotates a portrait `(gh x gw)` normalized UV grid 90 degrees CCW back to `(gw x gh)` landscape. */

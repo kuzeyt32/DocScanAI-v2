@@ -20,7 +20,7 @@ import kotlin.math.tanh
  */
 object WarpPolicy {
 
-    const val CURVATURE_FLOOR = 0.0018
+    const val CURVATURE_FLOOR = 0.0026
     const val CURVATURE_FULL = 0.0065
     const val P90_FLAT = 0.018
     const val P90_FULL = 0.070
