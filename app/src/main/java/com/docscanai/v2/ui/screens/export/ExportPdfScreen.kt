@@ -126,9 +126,9 @@ fun ExportPdfScreen(
         }
     }
 
-    LaunchedEffect(document.pages, quality, pageSize) {
-        if (document.pages.isEmpty()) {
-            estimatedBytes = null
+    LaunchedEffect(document.pages, quality, exporting) {
+        if (document.pages.isEmpty() || exporting) {
+            if (document.pages.isEmpty()) estimatedBytes = null
             estimating = false
             return@LaunchedEffect
         }
@@ -142,7 +142,7 @@ fun ExportPdfScreen(
     }
 
     fun startExport() {
-        if (exporting) return
+        if (exporting || pendingCount > 0) return
         val pages = document.pages
         if (pages.isEmpty()) return
         exporting = true
@@ -154,8 +154,11 @@ fun ExportPdfScreen(
             marginPt = if (marginsEnabled && pageSize != PageSize.AUTO) DEFAULT_MARGIN_PT else 0f
         )
         scope.launch {
-            result = ServiceLocator.pdfExporter.exportAndPublish(pages, options)
-            exporting = false
+            try {
+                result = ServiceLocator.pdfExporter.exportAndPublish(pages, options)
+            } finally {
+                exporting = false
+            }
         }
     }
 
@@ -164,7 +167,7 @@ fun ExportPdfScreen(
             TopAppBar(
                 title = { Text("Export PDF") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = onBack, enabled = !exporting) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 }

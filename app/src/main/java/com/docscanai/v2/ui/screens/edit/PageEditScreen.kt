@@ -109,11 +109,12 @@ fun PageEditScreen(
         }
     }
 
-    var draftCorners by remember(pageId, page?.corners, rawSize) {
+    var draftCorners by remember(pageId, page?.corners, page?.rawFile, rawSize) {
         val size = rawSize
         val initial = if (size != null) {
             val (rw, rh) = size
-            page?.corners ?: Quad(
+            val savedCorners = if (page?.rawFile != null) page.corners else null
+            savedCorners ?: Quad(
                 topLeft = Point(rw * 0.05f, rh * 0.05f),
                 topRight = Point(rw * 0.95f, rh * 0.05f),
                 bottomRight = Point(rw * 0.95f, rh * 0.95f),
@@ -127,12 +128,14 @@ fun PageEditScreen(
         )
     }
 
+    androidx.activity.compose.BackHandler(enabled = busy) {}
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(if (adjustCorners) "Adjust corners" else "Edit page") },
                 navigationIcon = {
-                    IconButton(onClick = onDone) {
+                    IconButton(onClick = onDone, enabled = !busy) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Done")
                     }
                 }
@@ -371,6 +374,7 @@ fun PageEditScreen(
                                 selected = page.enhancement.mode == mode,
                                 enabled = !busy,
                                 onClick = {
+                                    if (page.enhancement.mode == mode) return@FilterChip
                                     busy = true
                                     cropError = null
                                     scope.launch {

@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,23 +35,36 @@ class SessionStore(private val context: Context) {
 
     /** Persists the given [document], overwriting any previous snapshot. */
     suspend fun save(document: ScanDocument) {
-        runCatching {
+        try {
             context.sessionDataStore.edit { prefs -> prefs[documentKey] = encode(document) }
-        }.onFailure { t ->
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
             com.docscanai.v2.core.util.Diag.warn("SessionStore", "save failed: ${t.message}")
         }
     }
 
     /** Loads the last persisted [ScanDocument], or null when none exists / is corrupt. */
     suspend fun load(): ScanDocument? {
-        val prefs = runCatching { context.sessionDataStore.data.first() }.getOrNull() ?: return null
+        val prefs = try {
+            context.sessionDataStore.data.first()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            return null
+        }
         val json = prefs[documentKey] ?: return null
         return runCatching { decode(json) }.getOrNull()
     }
 
     /** Clears the persisted snapshot. */
     suspend fun clear() {
-        runCatching { context.sessionDataStore.edit { it.remove(documentKey) } }
+        try {
+            context.sessionDataStore.edit { it.remove(documentKey) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+        }
     }
 
     // --- JSON (org.json) -------------------------------------------------------------------
@@ -70,6 +84,14 @@ class SessionStore(private val context: Context) {
             p.put("rotationDegrees", page.rotationDegrees)
             page.corners?.let { p.put("corners", encodeQuad(it)) }
             p.put("enhancement", encodeEnhancement(page.enhancement))
+            p.put(
+                "sagitta",
+                JSONObject()
+                    .put("left", page.sagitta.left)
+                    .put("right", page.sagitta.right)
+                    .put("top", page.sagitta.top)
+                    .put("bottom", page.sagitta.bottom)
+            )
             pages.put(p)
         }
         root.put("pages", pages)
@@ -95,6 +117,17 @@ class SessionStore(private val context: Context) {
                         decodeEnhancement(p.getJSONObject("enhancement"))
                     } else {
                         PageEnhanceSettings()
+                    },
+                    sagitta = if (!p.isNull("sagitta")) {
+                        val s = p.getJSONObject("sagitta")
+                        PageSagitta(
+                            left = s.optDouble("left", 0.0),
+                            right = s.optDouble("right", 0.0),
+                            top = s.optDouble("top", 0.0),
+                            bottom = s.optDouble("bottom", 0.0)
+                        )
+                    } else {
+                        PageSagitta.ZERO
                     }
                 )
             }.onFailure { t ->

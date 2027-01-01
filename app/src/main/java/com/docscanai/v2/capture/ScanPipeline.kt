@@ -11,6 +11,7 @@ import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
 import com.docscanai.v2.data.ScannedPage
 import com.docscanai.v2.detection.PageDetector
+import com.docscanai.v2.detection.QuadProvenance
 import com.docscanai.v2.imaging.DewarpProcessor
 import com.docscanai.v2.imaging.Enhancer
 import java.io.File
@@ -31,6 +32,12 @@ data class CaptureTelemetry(
     val maskScore: Double = 0.0,
     val outsideMean: Double = 0.0,
     val provenance: String = "UNKNOWN",
+    val modelLabel: String = "UNKNOWN",
+    val loadMs: Long = 0L,
+    val prepMs: Long = 0L,
+    val inferMs: Long = 0L,
+    val postMs: Long = 0L,
+    val plausibilityMs: Long = 0L,
     val detectMs: Long = 0L,
     val warpMs: Long = 0L,
     val enhanceMs: Long = 0L,
@@ -59,6 +66,7 @@ class ScanPipeline(
         sessionId: String,
         source: Bitmap,
         manualQuadOverride: Quad? = null,
+        sagittaOverride: PageSagitta = PageSagitta.ZERO,
         enhancement: PageEnhanceSettings,
         saveRaw: Boolean = true,
         onStage: ((PipelineStage) -> Unit)? = null,
@@ -95,15 +103,22 @@ class ScanPipeline(
             val detectStart = System.currentTimeMillis()
             val detectedOk: Boolean
             val effectiveQuad: Quad
-            var effectiveSagitta: PageSagitta = PageSagitta.ZERO
+            var effectiveSagitta: PageSagitta = sagittaOverride
             var detMaskScore = 0.0
             var detOutsideMean = 0.0
             var detProvenance = "NONE"
+            var detModelLabel = "NONE"
+            var detLoadMs = 0L
+            var detPrepMs = 0L
+            var detInferMs = 0L
+            var detPostMs = 0L
+            var detPlausibilityMs = 0L
 
             if (manualQuadOverride != null) {
                 detectedOk = true
                 effectiveQuad = manualQuadOverride
                 detProvenance = "MANUAL"
+                detModelLabel = "manual"
                 Diag.stageExit("Detect", 0L, "manualQuadOverride=true")
             } else {
                 val detection = try {
@@ -113,6 +128,7 @@ class ScanPipeline(
                     null
                 }
                 val detectedRaw = detection?.quad
+                val tPlaus = System.currentTimeMillis()
                 val gate = detectedRaw?.let {
                     PagePlausibility.evaluate(
                         source,
@@ -120,10 +136,11 @@ class ScanPipeline(
                         "still",
                         detection,
                         requireLineProof = false,
-                        // Run lightweight content analysis whenever detector lacks built-in doc_prob (e.g. Stage-2).
-                        runContentAnalysis = (detection.docProb == null)
+                        // Skip dead 12 MP content analysis for segmentation models (still only checks gate.passed).
+                        runContentAnalysis = (detection.provenance != QuadProvenance.SEGMENTATION_MODEL)
                     )
                 }
+                detPlausibilityMs = System.currentTimeMillis() - tPlaus
                 val docProbReject = detection?.docProb?.let { it < FrameAnalyzer.LIVE_DOC_PROB_THRESHOLD } == true
                 val passed = detectedRaw != null && !docProbReject && (gate == null || gate.passed)
                 detectedOk = passed
@@ -132,10 +149,15 @@ class ScanPipeline(
                 detMaskScore = detection?.maskScore ?: 0.0
                 detOutsideMean = detection?.outsideMean ?: 0.0
                 detProvenance = detection?.provenance?.name ?: "NONE"
+                detModelLabel = detection?.modelLabel ?: "NONE"
+                detLoadMs = detection?.loadMs ?: 0L
+                detPrepMs = detection?.prepMs ?: 0L
+                detInferMs = detection?.inferMs ?: 0L
+                detPostMs = detection?.postMs ?: 0L
                 Diag.stageExit(
                     "Detect",
                     System.currentTimeMillis() - detectStart,
-                    "found=$detectedOk prov=$detProvenance score=${fmt4(gate?.score ?: -1.0)}"
+                    "found=$detectedOk model=$detModelLabel prov=$detProvenance load=$detLoadMs prep=$detPrepMs inf=$detInferMs post=$detPostMs plaus=$detPlausibilityMs score=${fmt4(gate?.score ?: -1.0)}"
                 )
             }
             val detectMs = System.currentTimeMillis() - detectStart
@@ -227,6 +249,12 @@ class ScanPipeline(
                         maskScore = detMaskScore,
                         outsideMean = detOutsideMean,
                         provenance = detProvenance,
+                        modelLabel = detModelLabel,
+                        loadMs = detLoadMs,
+                        prepMs = detPrepMs,
+                        inferMs = detInferMs,
+                        postMs = detPostMs,
+                        plausibilityMs = detPlausibilityMs,
                         detectMs = detectMs,
                         warpMs = warpMs,
                         enhanceMs = enhanceMs,
@@ -235,7 +263,7 @@ class ScanPipeline(
                     )
                 )
             }
-            val summary = "det ${detectMs}ms · wrp ${warpMs}ms · enh ${enhanceMs}ms · str ${storeMs}ms · tot ${totalMs}ms"
+            val summary = "det ${detectMs}ms ($detModelLabel: ld$detLoadMs pr$detPrepMs inf$detInferMs pst$detPostMs) · wrp ${warpMs}ms · enh ${enhanceMs}ms · str ${storeMs}ms · tot ${totalMs}ms"
             Diag.reportPipelineSummary(summary)
             Diag.log("Timing", "page=${pageId.take(8)} $summary")
 
@@ -249,7 +277,8 @@ class ScanPipeline(
                 thumbnailFile = thumbPath,
                 corners = effectiveQuad,
                 order = 0,
-                enhancement = enhancement
+                enhancement = enhancement,
+                sagitta = effectiveSagitta
             )
         } catch (ce: CancellationException) {
             throw ce

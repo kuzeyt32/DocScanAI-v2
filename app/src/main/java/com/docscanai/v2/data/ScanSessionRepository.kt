@@ -72,12 +72,41 @@ class ScanSessionRepository(
     suspend fun restore() {
         if (!restored.compareAndSet(false, true)) return
         val store = sessionStore ?: return
-        store.load()?.let { loaded ->
-            val existingPages = withContext(Dispatchers.IO) {
-                loaded.pages.filter { File(it.imageFile).isFile }.reindex()
-            }
-            _document.update { current ->
-                if (current.pages.isNotEmpty()) current else loaded.copy(pages = existingPages)
+        var sanitized = false
+        persistMutex.withLock {
+            store.load()?.let { loaded ->
+                val existingPages = withContext(Dispatchers.IO) {
+                    loaded.pages.mapNotNull { page ->
+                        val img = File(page.imageFile)
+                        if (!img.isFile || img.length() <= 0L) {
+                            sanitized = true
+                            return@mapNotNull null
+                        }
+                        val validRaw = page.rawFile?.takeIf { p ->
+                            File(p).let { f -> f.isFile && f.length() > 0L }
+                        }
+                        val validThumb = page.thumbnailFile?.takeIf { p ->
+                            File(p).let { f -> f.isFile && f.length() > 0L }
+                        }
+                        if (validRaw != page.rawFile || validThumb != page.thumbnailFile) {
+                            sanitized = true
+                            page.copy(rawFile = validRaw, thumbnailFile = validThumb)
+                        } else {
+                            page
+                        }
+                    }.reindex()
+                }
+                _document.update { current ->
+                    if (current.pages.isEmpty()) {
+                        loaded.copy(pages = existingPages)
+                    } else {
+                        // Preserve any pages captured before restore completed without dropping persisted pages.
+                        val existingIds = current.pages.mapTo(HashSet()) { it.id }
+                        val merged = (existingPages.filterNot { it.id in existingIds } + current.pages).reindex()
+                        current.copy(pages = merged)
+                    }
+                }
+                if (sanitized) store.save(_document.value)
             }
         }
     }

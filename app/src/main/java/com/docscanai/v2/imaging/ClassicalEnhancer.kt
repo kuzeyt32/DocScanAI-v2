@@ -57,11 +57,10 @@ class ClassicalEnhancer : Enhancer {
                 if (ownedCopy != null) workingSource = ownedCopy
             }
             Utils.bitmapToMat(workingSource, rgba)
-            val initial = Mat()
-            Imgproc.cvtColor(rgba, initial, Imgproc.COLOR_RGBA2BGR)
-            rgba.release()
-            var img = initial
+            var img = Mat()
             try {
+                Imgproc.cvtColor(rgba, img, Imgproc.COLOR_RGBA2BGR)
+                rgba.release()
                 if (settings.mode == EnhancementMode.BW) {
                     if (settings.shadowRemove) {
                         normalizeIlluminationBgr(img)
@@ -159,23 +158,16 @@ class ClassicalEnhancer : Enhancer {
 
         try {
             Imgproc.cvtColor(bgr, labU8, Imgproc.COLOR_BGR2Lab)
-            labU8.convertTo(labF, CvType.CV_32FC3)
             val scale = ILLUM_WORK_EDGE / max(w, h).toDouble()
             val sw = max(32, (w * scale).roundToInt())
             val sh = max(32, (h * scale).roundToInt())
-            Imgproc.resize(labF, labS, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-            Core.split(labF, labCh)
-            // Release full-res labF and labU8 immediately after splitting to cut native heap.
-            labF.release()
-            labU8.release()
-            if (labCh.size != 3) return
-            val lFullMat = labCh[0]
-            val aFullMat = labCh[1]
-            val bFullMat = labCh[2]
-            Core.multiply(lFullMat, Scalar(1.0 / 255.0), lFullMat)
-            Core.subtract(aFullMat, Scalar(128.0), aFullMat)
-            Core.subtract(bFullMat, Scalar(128.0), bFullMat)
-
+            val labSU8 = Mat()
+            try {
+                Imgproc.resize(labU8, labSU8, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                labSU8.convertTo(labS, CvType.CV_32FC3)
+            } finally {
+                labSU8.release()
+            }
             Core.split(labS, labSCh)
             val lS = labSCh[0]
             val aS = labSCh[1]
@@ -251,12 +243,23 @@ class ClassicalEnhancer : Enhancer {
             val paperArr = FloatArray(nSmall) { i -> if (dilBytes[i].toInt() == 0) 1f else 0f }
             val paperFrac = paperArr.sum() / nSmall.toFloat()
 
-            // Full-bleed dark/colored cover or photo safe bypass (NO white-paper division).
+            // Full-bleed dark/colored cover or photo safe bypass (NO white-paper division or full-res float alloc).
             if (paperFrac < COLOR_COVER_BYPASS_FRAC) {
-                Imgproc.cvtColor(bgr, labU8, Imgproc.COLOR_BGR2Lab)
                 applySafeCoverContrast(labU8, bgr, settings)
                 return
             }
+
+            labU8.convertTo(labF, CvType.CV_32FC3)
+            labU8.release()
+            Core.split(labF, labCh)
+            labF.release()
+            if (labCh.size != 3) return
+            val lFullMat = labCh[0]
+            val aFullMat = labCh[1]
+            val bFullMat = labCh[2]
+            Core.multiply(lFullMat, Scalar(1.0 / 255.0), lFullMat)
+            Core.subtract(aFullMat, Scalar(128.0), aFullMat)
+            Core.subtract(bFullMat, Scalar(128.0), bFullMat)
 
             mPaperS.create(sh, sw, CvType.CV_32FC1)
             mPaperS.put(0, 0, paperArr)
@@ -394,28 +397,42 @@ class ClassicalEnhancer : Enhancer {
                 }
             }
 
-            // Stage 4 (in-place on lArr): Photo-protected tone curve with smooth shadow-grain white snap.
-            val pLo = min(0.18f, percentileOfFloatStrided(lArr, 0.015, step = 4))
-            val paperSample = FloatArray(nFull / 8 + 16)
-            var sampleCount = 0
-            var syIdx = 0
-            while (syIdx < h && sampleCount < paperSample.size) {
-                val rowOff = syIdx * w
-                val r0 = y0Lut[syIdx] * sw
-                var sxIdx = 0
-                while (sxIdx < w && sampleCount < paperSample.size) {
-                    if (paperArr[r0 + x0Lut[sxIdx]] > 0.5f) {
-                        paperSample[sampleCount++] = lArr[rowOff + sxIdx]
+            // Stage 4 (in-place on lArr): O(N) 1024-bin histogram percentiles + smooth white snap.
+            val histBins = 1024
+            val allHist = IntArray(histBins)
+            val paperHist = IntArray(histBins)
+            var allCount = 0
+            var paperCount = 0
+            for (y in 0 until h step 2) {
+                val rowOff = y * w
+                val r0 = y0Lut[y] * sw
+                var x = 0
+                while (x < w) {
+                    val bin = (lArr[rowOff + x] * (histBins - 1)).toInt().coerceIn(0, histBins - 1)
+                    allHist[bin]++
+                    allCount++
+                    if (paperArr[r0 + x0Lut[x]] > 0.5f) {
+                        paperHist[bin]++
+                        paperCount++
                     }
-                    sxIdx += 8
+                    x += 2
                 }
-                syIdx += 1
             }
-            val pHiRaw = if (sampleCount > 100) {
-                java.util.Arrays.sort(paperSample, 0, sampleCount)
-                paperSample[((sampleCount - 1) * 0.88).toInt().coerceIn(0, sampleCount - 1)]
+            fun histPct(hist: IntArray, count: Int, frac: Double): Float {
+                if (count <= 0) return 0f
+                val target = (count * frac).toInt().coerceIn(0, count - 1)
+                var acc = 0
+                for (b in 0 until histBins) {
+                    acc += hist[b]
+                    if (acc > target) return b.toFloat() / (histBins - 1).toFloat()
+                }
+                return 1f
+            }
+            val pLo = min(0.18f, histPct(allHist, allCount, 0.015))
+            val pHiRaw = if (paperCount > 100) {
+                histPct(paperHist, paperCount, 0.88)
             } else {
-                percentileOfFloatStrided(lArr, 0.90, step = 4)
+                histPct(allHist, allCount, 0.90)
             }
             val pHi = (pHiRaw - 0.025f).coerceIn(0.84f, 0.94f)
             val span = max(0.05f, pHi - pLo)
@@ -451,28 +468,39 @@ class ClassicalEnhancer : Enhancer {
                 }
             }
 
-            // Stage 5 (in-place on lArr, row-by-row blur read): Gain-damped, edge-gated L*-only unsharp mask.
+            // Stage 5 (in-place on lArr, 64-row contiguous strip reads): Gain-damped, edge-gated L*-only unsharp mask.
             lFullMat.put(0, 0, lArr)
             Imgproc.GaussianBlur(lFullMat, lBlur, Size(0.0, 0.0), MAGIC_SHARPEN_SIGMA)
-            val blurRow = FloatArray(w)
-            for (y in 0 until h) {
-                val rowMat = lBlur.row(y)
-                rowMat.get(0, 0, blurRow)
-                rowMat.release()
-                val rowOff = y * w
-                val r0 = y0Lut[y] * sw
-                val r1 = y1Lut[y] * sw
-                val wy = wyLut[y]
-                val invWy = 1f - wy
-                for (x in 0 until w) {
-                    val i = rowOff + x
-                    val wNeu = (wNeuBytes[i].toInt() and 0xFF) / 255f
-                    val bLVal = sampleBilinear(bSArr, r0, r1, x0Lut[x], x1Lut[x], wxLut[x], 1f - wxLut[x], wy, invWy)
-                    val g = min(2.8f, 0.97f / (bLVal + 0.015f))
-                    val wSharp = (1f - wNeu) * min(1f, 1.4f / max(g, 1e-4f))
-                    lArr[i] = ((lArr[i] + MAGIC_SHARPEN_AMOUNT * wSharp * (lArr[i] - blurRow[x])) * 255f)
-                        .coerceIn(0f, 255f)
+            val stripH = 64
+            val stripBuf = FloatArray(w * stripH)
+            var yBase = 0
+            while (yBase < h) {
+                val curH = min(stripH, h - yBase)
+                val stripMat = lBlur.rowRange(yBase, yBase + curH)
+                try {
+                    stripMat.get(0, 0, stripBuf)
+                } finally {
+                    stripMat.release()
                 }
+                for (sy in 0 until curH) {
+                    val y = yBase + sy
+                    val rowOff = y * w
+                    val blurOff = sy * w
+                    val r0 = y0Lut[y] * sw
+                    val r1 = y1Lut[y] * sw
+                    val wy = wyLut[y]
+                    val invWy = 1f - wy
+                    for (x in 0 until w) {
+                        val i = rowOff + x
+                        val wNeu = (wNeuBytes[i].toInt() and 0xFF) / 255f
+                        val bLVal = sampleBilinear(bSArr, r0, r1, x0Lut[x], x1Lut[x], wxLut[x], 1f - wxLut[x], wy, invWy)
+                        val g = min(2.8f, 0.97f / (bLVal + 0.015f))
+                        val wSharp = (1f - wNeu) * min(1f, 1.4f / max(g, 1e-4f))
+                        lArr[i] = ((lArr[i] + MAGIC_SHARPEN_AMOUNT * wSharp * (lArr[i] - stripBuf[blurOff + x])) * 255f)
+                            .coerceIn(0f, 255f)
+                    }
+                }
+                yBase += curH
             }
 
             lFullMat.put(0, 0, lArr)

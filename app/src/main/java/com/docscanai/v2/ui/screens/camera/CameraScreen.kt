@@ -202,15 +202,15 @@ private fun CameraContent(
     val autoCapture by ServiceLocator.settingsRepository.autoCaptureEnabled
         .collectAsStateWithLifecycle(initialValue = true)
     val aiEnabled by ServiceLocator.settingsRepository.neuralProcessingEnabled
-        .collectAsStateWithLifecycle(initialValue = true)
+        .collectAsStateWithLifecycle(initialValue = null)
     val vaultEnabled by ServiceLocator.settingsRepository.trainingVaultEnabled
-        .collectAsStateWithLifecycle(initialValue = true)
+        .collectAsStateWithLifecycle(initialValue = ServiceLocator.trainingVaultEnabled)
     val alphaDiagEnabled by ServiceLocator.settingsRepository.alphaDiagnosticsEnabled
         .collectAsStateWithLifecycle(initialValue = false)
     val lastTiming by Diag.lastPipelineSummary.collectAsStateWithLifecycle()
 
     LaunchedEffect(aiEnabled) {
-        if (aiEnabled) ServiceLocator.warmFairScanModel()
+        if (aiEnabled == true) ServiceLocator.warmFairScanModel()
     }
 
     var lastThumbPath by remember { mutableStateOf<String?>(null) }
@@ -262,8 +262,9 @@ private fun CameraContent(
         }
     }
 
-    LaunchedEffect(frame, pendingCount) {
-        if (pendingCount >= MAX_PENDING_CAPTURES) {
+    val queueFull = pendingCount >= MAX_PENDING_CAPTURES
+    LaunchedEffect(frame.frameTimestampMs, queueFull) {
+        if (queueFull) {
             stateMachine.onQuadUpdate(null, 0.0, frame.frameSignature, frame.frameTimestampMs.takeIf { it > 0L })
         } else if (frame.frameTimestampMs > 0L) {
             stateMachine.onQuadUpdate(
@@ -372,9 +373,9 @@ private fun CameraContent(
             pageCount = document.pageCount,
             onOpenLibrary = onOpenLibrary,
             onOpenSettings = onOpenSettings,
-            aiEnabled = aiEnabled,
+            aiEnabled = aiEnabled ?: true,
             onToggleAi = {
-                val next = !aiEnabled
+                val next = !(aiEnabled ?: true)
                 ServiceLocator.neuralProcessingEnabled = next
                 scope.launch {
                     runCatching { ServiceLocator.settingsRepository.setNeuralProcessingEnabled(next) }

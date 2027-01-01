@@ -159,6 +159,8 @@ class FrameAnalyzer(
                     }
                     val liveInferMs = SystemClock.elapsedRealtime() - inferStart
                     val rawQuad = detection?.quad
+                    val reportedDocProb = detection?.docProb
+                        ?: (pageDetector as? com.docscanai.v2.detection.FairScanPageDetector)?.lastLiveDocProb
 
                     var accepted: Quad? = null
                     var autoEligible = false
@@ -268,7 +270,7 @@ class FrameAnalyzer(
                                 timestampMs = timestampMs,
                                 aspectRatio = aspectRatio,
                                 liveInferMs = liveInferMs,
-                                docProb = detection?.docProb
+                                docProb = reportedDocProb
                             )
                         }
                     }

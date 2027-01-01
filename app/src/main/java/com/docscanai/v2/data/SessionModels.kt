@@ -47,7 +47,8 @@ data class ScannedPage(
     val corners: Quad? = null,
     val order: Int = 0,
     val rotationDegrees: Int = 0,
-    val enhancement: PageEnhanceSettings = PageEnhanceSettings()
+    val enhancement: PageEnhanceSettings = PageEnhanceSettings(),
+    val sagitta: PageSagitta = PageSagitta.ZERO
 )
 
 /** The active scan document: ordered pages + session-level enhancement mode. */

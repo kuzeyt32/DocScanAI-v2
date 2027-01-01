@@ -1,11 +1,16 @@
 package com.docscanai.v2.core.util
 
+import ai.onnxruntime.OrtEnvironment
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Build
 import android.os.Debug
 import android.util.Log
 import com.docscanai.v2.BuildConfig
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -31,9 +36,12 @@ object Diag {
     /** Stable log tag for the entire diagnostic stream (crash reports reuse it too). */
     const val TAG = "DocScan"
     const val DIAG_LOG_DIR_NAME = "diag_logs"
+    const val BOOT_PREFS_NAME = "docscan_diag_boot"
+    const val BOOT_KEY_DIAG_ENABLED = "alpha_diag_enabled"
     private const val LOG_FILE_NAME = "diag_trace.log"
     private const val LOG_BACKUP_NAME = "diag_trace.log.1"
     private const val MAX_LOG_FILE_BYTES = 5L * 1024L * 1024L
+    private const val MAX_STACKTRACE_CHARS = 2048
     private const val BYTES_PER_MB = 1024.0 * 1024.0
 
     @Volatile
@@ -41,6 +49,14 @@ object Diag {
 
     @Volatile
     private var logDir: File? = null
+
+    private var writer: BufferedWriter? = null
+    private var linesSinceFlush: Int = 0
+    private var envHeaderLogged: Boolean = false
+
+    private val tsFormat = ThreadLocal.withInitial {
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US)
+    }
 
     private val logExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "docscan-diag").apply { isDaemon = true }
@@ -50,19 +66,69 @@ object Diag {
     val lastPipelineSummary: StateFlow<String?> = _lastPipelineSummary.asStateFlow()
 
     fun init(context: Context) {
-        logDir = context.getExternalFilesDir(DIAG_LOG_DIR_NAME)
-            ?: File(context.filesDir, DIAG_LOG_DIR_NAME)
+        val app = context.applicationContext
+        logDir = app.getExternalFilesDir(DIAG_LOG_DIR_NAME)
+            ?: File(app.filesDir, DIAG_LOG_DIR_NAME)
+        if (BuildConfig.ALLOW_TRAINING_VAULT) {
+            diagnosticsEnabled = runCatching {
+                app.getSharedPreferences(BOOT_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getBoolean(BOOT_KEY_DIAG_ENABLED, false)
+            }.getOrDefault(false)
+        }
+    }
+
+    fun setDiagnosticsEnabled(context: Context, enabled: Boolean) {
+        val effective = BuildConfig.ALLOW_TRAINING_VAULT && enabled
+        diagnosticsEnabled = effective
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(BOOT_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(BOOT_KEY_DIAG_ENABLED, effective)
+                .apply()
+        }
+        if (effective) {
+            logEnvironmentHeader(context)
+        }
+    }
+
+    fun logEnvironmentHeader(context: Context, force: Boolean = false) {
+        if (!diagnosticsEnabled) return
+        if (envHeaderLogged && !force) return
+        envHeaderLogged = true
+        runCatching {
+            val app = context.applicationContext
+            val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else "n/a"
+            val am = app.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            val providers = runCatching { OrtEnvironment.getAvailableProviders().joinToString(",") }.getOrDefault("err")
+            val cores = Runtime.getRuntime().availableProcessors()
+            log(
+                "Env",
+                "app=v${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE}) debug=${BuildConfig.DEBUG} " +
+                    "vault=${BuildConfig.ALLOW_TRAINING_VAULT} device=${Build.MANUFACTURER} ${Build.MODEL} " +
+                    "hw=${Build.HARDWARE} soc=$soc api=${Build.VERSION.SDK_INT} abis=${Build.SUPPORTED_ABIS.joinToString()} " +
+                    "cores=$cores ram=${mb(mi.availMem)}/${mb(mi.totalMem)} ortProviders=$providers"
+            )
+        }
     }
 
     fun reportPipelineSummary(summary: String) {
         _lastPipelineSummary.value = summary
     }
 
-    fun clearLogs() {
-        val dir = logDir ?: return
+    fun clearLogs(onDone: (() -> Unit)? = null) {
+        val dir = logDir
         logExecutor.execute {
-            runCatching { File(dir, LOG_FILE_NAME).delete() }
-            runCatching { File(dir, LOG_BACKUP_NAME).delete() }
+            runCatching { writer?.close() }
+            writer = null
+            linesSinceFlush = 0
+            if (dir != null) {
+                runCatching { File(dir, LOG_FILE_NAME).delete() }
+                runCatching { File(dir, LOG_BACKUP_NAME).delete() }
+            }
+            onDone?.invoke()
         }
     }
 
@@ -73,27 +139,39 @@ object Diag {
         a + b
     }.getOrDefault(0L)
 
-    private fun appendToFile(level: String, stage: String, msg: String) {
+    private fun appendToFile(level: String, stage: String, msg: String, immediateFlush: Boolean = false) {
         if (!diagnosticsEnabled) return
         val dir = logDir ?: return
-        val ts = runCatching {
-            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US).format(Date())
-        }.getOrDefault("")
-        val line = "$ts $level [$stage] $msg\n"
+        val nowMs = System.currentTimeMillis()
         logExecutor.execute {
             runCatching {
+                val ts = tsFormat.get()?.format(Date(nowMs)).orEmpty()
+                val line = "$ts $level [$stage] $msg\n"
                 if (!dir.exists() && !dir.mkdirs()) return@execute
                 val noMedia = File(dir, ".nomedia")
                 if (!noMedia.exists()) runCatching { noMedia.createNewFile() }
                 val file = File(dir, LOG_FILE_NAME)
                 if (file.isFile && file.length() > MAX_LOG_FILE_BYTES) {
+                    runCatching { writer?.close() }
+                    writer = null
                     val backup = File(dir, LOG_BACKUP_NAME)
                     if (backup.exists()) backup.delete()
                     file.renameTo(backup)
                 }
-                file.appendText(line)
+                val w = writer ?: BufferedWriter(FileWriter(file, true), 16 * 1024).also { writer = it }
+                w.write(line)
+                linesSinceFlush++
+                if (immediateFlush || linesSinceFlush >= 16 || level != "D" || stage == "Timing" || stage == "OrtSessionFactory" || stage == "Env") {
+                    w.flush()
+                    linesSinceFlush = 0
+                }
             }
         }
+    }
+
+    private fun formatThrowable(t: Throwable): String {
+        val s = runCatching { Log.getStackTraceString(t) }.getOrDefault("${t.javaClass.name}: ${t.message}")
+        return if (s.length > MAX_STACKTRACE_CHARS) s.take(MAX_STACKTRACE_CHARS) + "…(truncated)" else s
     }
 
     /** Verbose trace line for a pipeline stage (info-level detail, `Log.d`). */
@@ -106,13 +184,13 @@ object Diag {
     /** Warning line for a recoverable/degraded path (`Log.w`). */
     fun warn(stage: String, msg: String, t: Throwable? = null) {
         runCatching { Log.w(TAG, "[$stage] $msg", t) }
-        appendToFile("W", stage, if (t != null) "$msg | ${t.javaClass.simpleName}: ${t.message}" else msg)
+        appendToFile("W", stage, if (t != null) "$msg\n${formatThrowable(t)}" else msg, immediateFlush = true)
     }
 
     /** Error line for a failed stage (`Log.e`). */
     fun error(stage: String, msg: String, t: Throwable? = null) {
         runCatching { Log.e(TAG, "[$stage] $msg", t) }
-        appendToFile("E", stage, if (t != null) "$msg | ${t.javaClass.simpleName}: ${t.message}" else msg)
+        appendToFile("E", stage, if (t != null) "$msg\n${formatThrowable(t)}" else msg, immediateFlush = true)
     }
 
     /**
@@ -121,7 +199,7 @@ object Diag {
      */
     fun logThrowable(stage: String, t: Throwable) {
         runCatching { Log.e(TAG, "[$stage] throwable: ${t.javaClass.name}: ${t.message}", t) }
-        appendToFile("E", stage, "throwable: ${t.javaClass.name}: ${t.message}")
+        appendToFile("E", stage, "throwable:\n${formatThrowable(t)}", immediateFlush = true)
     }
 
     /** Convenience entry marker so stage timings bracket cleanly. */

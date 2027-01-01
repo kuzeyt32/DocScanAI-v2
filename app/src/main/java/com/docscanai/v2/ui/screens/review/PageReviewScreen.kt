@@ -93,6 +93,7 @@ fun PageReviewScreen(
                 actions = {
                     if (document.pages.isNotEmpty()) {
                         TextButton(
+                            enabled = pendingCount == 0,
                             onClick = { confirmDeleteAll = true },
                             colors = ButtonDefaults.textButtonColors(
                                 contentColor = MaterialTheme.colorScheme.error
@@ -155,11 +156,25 @@ fun PageReviewScreen(
 
             if (document.pages.isEmpty()) {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Text(
-                        text = "No pages captured yet.\nReturn to the camera to scan a document.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        textAlign = TextAlign.Center
-                    )
+                    if (pendingCount > 0) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            androidx.compose.material3.CircularProgressIndicator()
+                            Text(
+                                text = "Processing captured page…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "No pages captured yet.\nReturn to the camera to scan a document.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             } else {
                 LazyColumn(

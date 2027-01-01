@@ -34,7 +34,8 @@ object MaskQuadExtractor {
     private val CAPTURE_THRESHOLDS = doubleArrayOf(0.50, 0.70, 0.80, 0.90)
     private val LIVE_THRESHOLDS = doubleArrayOf(0.50, 0.75)
     private const val MIN_AREA_RATIO = 0.02
-    private const val BOUNDS_MARGIN_FRAC = 0.05
+    private const val BOUNDS_MARGIN_FRAC = 0.12
+    private const val SCORE_MAX_EDGE = 256
     private const val FN_PENALTY = 1.6
 
     data class ExtractedQuad(
@@ -68,6 +69,28 @@ object MaskQuadExtractor {
         val kClose = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
         val binU8 = Mat()
         val cleaned = Mat()
+        val scoreW = if (mw > SCORE_MAX_EDGE) SCORE_MAX_EDGE else mw
+        val scoreH = if (mh > SCORE_MAX_EDGE) SCORE_MAX_EDGE else mh
+        val scoreSx = scoreW.toDouble() / mw.toDouble()
+        val scoreSy = scoreH.toDouble() / mh.toDouble()
+        val scoreProbsMat = Mat()
+        val scoreProbs: FloatArray = if (scoreW != mw || scoreH != mh) {
+            val fullProbMat = Mat(mh, mw, CvType.CV_32FC1)
+            try {
+                fullProbMat.put(0, 0, probs)
+                Imgproc.resize(fullProbMat, scoreProbsMat, Size(scoreW.toDouble(), scoreH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                FloatArray(scoreW * scoreH).also { scoreProbsMat.get(0, 0, it) }
+            } finally {
+                fullProbMat.release()
+                scoreProbsMat.release()
+            }
+        } else {
+            probs
+        }
+        val scratchPoly = Mat(scoreH, scoreW, CvType.CV_8UC1)
+        val scratchMask = ByteArray(scoreW * scoreH)
+        var bestInsideMean = 0.0
+        var bestOutsideMean = 0.0
         try {
             probU8.put(0, 0, probBytes)
             Imgproc.GaussianBlur(probU8, probSmooth, Size(3.0, 3.0), 0.0)
@@ -105,19 +128,24 @@ object MaskQuadExtractor {
                     val clamped = clampNearBounds(cand, mw, mh, BOUNDS_MARGIN_FRAC) ?: continue
                     val ordered = QuadGeometry.orderQuadCw(clamped)
                     if (!QuadGeometry.isConvexQuad(ordered)) continue
-                    val mask = rasterizeMask(ordered, mw, mh)
-                    val score = QuadGeometry.asymmetricSoftIou(mask, probs, MIN_AREA_RATIO, FN_PENALTY)
+                    fillScratchMask(ordered, scoreSx, scoreSy, scratchPoly, scratchMask)
+                    val score = QuadGeometry.asymmetricSoftIou(scratchMask, scoreProbs, MIN_AREA_RATIO, FN_PENALTY)
                     if (score > bestScore) {
                         bestScore = score
                         bestQuadMask = ordered
                         bestContourMask = contour
+                        val stats = maskStatsFromBuffer(scratchMask, scoreProbs)
+                        bestInsideMean = stats.first
+                        bestOutsideMean = stats.second
                     }
                 }
             }
 
             if (bestQuadMask == null) {
                 Imgproc.threshold(probSmooth, binU8, 0.50 * 255.0, 255.0, Imgproc.THRESH_BINARY)
-                val contour = biggestContour(binU8)
+                Imgproc.morphologyEx(binU8, cleaned, Imgproc.MORPH_OPEN, kOpen)
+                Imgproc.morphologyEx(cleaned, cleaned, Imgproc.MORPH_CLOSE, kClose)
+                val contour = biggestContour(cleaned)
                 if (contour != null && contour.size >= 3) {
                     bestQuadMask = minAreaRectClamped(contour, mw, mh)
                     bestContourMask = contour
@@ -129,9 +157,15 @@ object MaskQuadExtractor {
 
             val scaleX = origW.toDouble() / mw.toDouble()
             val scaleY = origH.toDouble() / mh.toDouble()
-            val origPts = QuadGeometry.orderQuadCw(Array(4) { i ->
-                Vec2(orderedMask[i].x * scaleX, orderedMask[i].y * scaleY)
-            })
+            val maxOx = (origW - 1).toDouble()
+            val maxOy = (origH - 1).toDouble()
+            // Positive anisotropic scaling preserves CW order so vertex indices stay aligned with sagitta.
+            val origPts = Array(4) { i ->
+                Vec2(
+                    ((orderedMask[i].x + 0.5) * scaleX).coerceIn(0.0, maxOx),
+                    ((orderedMask[i].y + 0.5) * scaleY).coerceIn(0.0, maxOy)
+                )
+            }
             if (QuadGeometry.polygonArea(origPts) < MIN_AREA_RATIO * origW.toDouble() * origH.toDouble() ||
                 !QuadGeometry.isConvexQuad(origPts)
             ) {
@@ -140,7 +174,12 @@ object MaskQuadExtractor {
 
             val sagitta = bestContourMask?.let { computeSagitta(it, orderedMask) } ?: PageSagitta.ZERO
 
-            val (insideMean, outsideMean) = computeMaskStats(orderedMask, probs, mw, mh)
+            val (insideMean, outsideMean) = if (bestInsideMean > 0.0) {
+                bestInsideMean to bestOutsideMean
+            } else {
+                fillScratchMask(orderedMask, scoreSx, scoreSy, scratchPoly, scratchMask)
+                maskStatsFromBuffer(scratchMask, scoreProbs)
+            }
             return ExtractedQuad(
                 quad = Quad(
                     topLeft = Point(origPts[0].x.toFloat(), origPts[0].y.toFloat()),
@@ -153,6 +192,7 @@ object MaskQuadExtractor {
                 sagitta = sagitta
             )
         } finally {
+            scratchPoly.release()
             probU8.release()
             probSmooth.release()
             kOpen.release()
@@ -260,20 +300,26 @@ object MaskQuadExtractor {
         }
     }
 
-    private fun rasterizeMask(quad: Array<Vec2>, mw: Int, mh: Int): ByteArray {
-        val poly = Mat(mh, mw, CvType.CV_8UC1, Scalar(0.0))
-        val mop = MatOfPoint(*Array(4) { i -> CvPoint(quad[i].x.roundToInt().toDouble(), quad[i].y.roundToInt().toDouble()) })
-        return try {
+    private fun fillScratchMask(
+        quad: Array<Vec2>,
+        sx: Double,
+        sy: Double,
+        poly: Mat,
+        outMask: ByteArray
+    ) {
+        poly.setTo(Scalar(0.0))
+        val mop = MatOfPoint(*Array(4) { i ->
+            CvPoint((quad[i].x * sx).roundToInt().toDouble(), (quad[i].y * sy).roundToInt().toDouble())
+        })
+        try {
             Imgproc.fillPoly(poly, listOf(mop), Scalar(1.0))
-            ByteArray(mw * mh).also { poly.get(0, 0, it) }
+            poly.get(0, 0, outMask)
         } finally {
             mop.release()
-            poly.release()
         }
     }
 
-    private fun computeMaskStats(quad: Array<Vec2>, probs: FloatArray, mw: Int, mh: Int): Pair<Double, Double> {
-        val mask = rasterizeMask(quad, mw, mh)
+    private fun maskStatsFromBuffer(mask: ByteArray, probs: FloatArray): Pair<Double, Double> {
         var inSum = 0.0
         var inCnt = 0
         var outSum = 0.0

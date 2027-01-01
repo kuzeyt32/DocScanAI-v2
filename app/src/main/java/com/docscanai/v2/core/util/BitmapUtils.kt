@@ -52,7 +52,7 @@ object BitmapUtils {
         val normalized = ((degrees % 360) + 360) % 360
         if (normalized == 0) return source
         val matrix = Matrix().apply { postRotate(normalized.toFloat()) }
-        val rotated = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+        val rotated = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, normalized % 90 != 0)
         if (rotated !== source) source.recycle()
         return rotated
     }
@@ -222,11 +222,19 @@ object BitmapUtils {
         val fullPaddedBytes = paddedWidth.toLong() * height.toLong() * 4L
         if (rowPadding == 0 || (rowPadding % 4 == 0 && buffer.remaining().toLong() >= fullPaddedBytes)) {
             val bitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
-            bitmap.copyPixelsFromBuffer(buffer)
-            if (paddedWidth == width) return bitmap
-            val cropped = Bitmap.createBitmap(bitmap, 0, 0, width, height)
-            bitmap.recycle()
-            return cropped
+            return try {
+                bitmap.copyPixelsFromBuffer(buffer)
+                if (paddedWidth == width) {
+                    bitmap
+                } else {
+                    val cropped = Bitmap.createBitmap(bitmap, 0, 0, width, height)
+                    bitmap.recycle()
+                    cropped
+                }
+            } catch (t: Throwable) {
+                runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
+                throw t
+            }
         }
 
         // Row-by-row copy handles Gralloc buffers with omitted trailing row padding or odd rowPadding.
@@ -236,7 +244,12 @@ object BitmapUtils {
             buffer.get(tight, y * rowBytes, rowBytes)
         }
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(tight))
-        return bitmap
+        return try {
+            bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(tight))
+            bitmap
+        } catch (t: Throwable) {
+            runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
+            throw t
+        }
     }
 }

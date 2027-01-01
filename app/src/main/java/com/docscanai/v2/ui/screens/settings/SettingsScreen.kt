@@ -60,21 +60,27 @@ fun SettingsScreen(onBack: () -> Unit) {
     val aiEnabled by repo.neuralProcessingEnabled.collectAsStateWithLifecycle(initialValue = true)
     val exportPageSize by repo.exportPageSize.collectAsStateWithLifecycle(initialValue = PageSize.A4)
     val alphaDiag by repo.alphaDiagnosticsEnabled.collectAsStateWithLifecycle(initialValue = false)
-    val vaultEnabled by repo.trainingVaultEnabled.collectAsStateWithLifecycle(initialValue = false)
+    val stage2Xnnpack by repo.stage2UseXnnpack.collectAsStateWithLifecycle(initialValue = ServiceLocator.stage2UseXnnpack)
+    val vaultEnabled by repo.trainingVaultEnabled.collectAsStateWithLifecycle(initialValue = ServiceLocator.trainingVaultEnabled)
 
     var vaultCount by remember { mutableIntStateOf(0) }
     var vaultBytes by remember { mutableLongStateOf(0L) }
     var logBytes by remember { mutableLongStateOf(0L) }
 
     suspend fun refreshStorage() {
-        withContext(Dispatchers.IO) {
+        val (count, vBytes, lBytes) = withContext(Dispatchers.IO) {
             val vDir = context.getExternalFilesDir(TrainingVault.VAULT_DIR_NAME)
                 ?: File(context.filesDir, TrainingVault.VAULT_DIR_NAME)
             val files = vDir.listFiles()?.filter { it.isFile } ?: emptyList()
-            vaultCount = files.count { it.name.endsWith(".jpg") }
-            vaultBytes = files.sumOf { it.length() }
-            logBytes = Diag.logSizeBytes()
+            Triple(
+                files.count { it.name.endsWith(".jpg") },
+                files.sumOf { it.length() },
+                Diag.logSizeBytes()
+            )
         }
+        vaultCount = count
+        vaultBytes = vBytes
+        logBytes = lBytes
     }
 
     LaunchedEffect(Unit) { refreshStorage() }
@@ -146,10 +152,23 @@ fun SettingsScreen(onBack: () -> Unit) {
                     subtitle = "Logs per-stage timings (Detect/Warp/Enhance/Store), memory, live HUD, and auto-enables Training Vault.",
                     checked = alphaDiag,
                     onCheckedChange = { next ->
-                        Diag.diagnosticsEnabled = next
+                        Diag.setDiagnosticsEnabled(context, next)
                         if (next) ServiceLocator.trainingVaultEnabled = true
                         scope.launch {
                             runCatching { repo.setAlphaDiagnosticsEnabled(next) }
+                        }
+                    }
+                )
+
+                ToggleRow(
+                    title = "Stage-2 XNNPACK (A/B test)",
+                    subtitle = "Off = plain CPU EP (recommended for ConvNeXt). Toggle to benchmark against XNNPACK on next capture.",
+                    checked = stage2Xnnpack,
+                    onCheckedChange = { next ->
+                        ServiceLocator.stage2UseXnnpack = next
+                        scope.launch {
+                            withContext(Dispatchers.IO) { ServiceLocator.reloadStage2Model() }
+                            runCatching { repo.setStage2UseXnnpack(next) }
                         }
                     }
                 )
@@ -183,8 +202,9 @@ fun SettingsScreen(onBack: () -> Unit) {
                         Spacer(Modifier.height(4.dp))
                         OutlinedButton(
                             onClick = {
-                                Diag.clearLogs()
-                                logBytes = 0L
+                                Diag.clearLogs {
+                                    scope.launch { refreshStorage() }
+                                }
                             }
                         ) {
                             Text("Clear diagnostic logs")

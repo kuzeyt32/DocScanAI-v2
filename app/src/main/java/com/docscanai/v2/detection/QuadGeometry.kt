@@ -193,7 +193,11 @@ object QuadGeometry {
             hypot(b.x - a.x, b.y - a.y)
         }
 
-        for (p in contour) {
+        val step = if (contour.size > 512) max(1, contour.size / 512) else 1
+        var ci = 0
+        while (ci < contour.size) {
+            val p = contour[ci]
+            ci += step
             if (borderW != null && borderH != null) {
                 if (p.x <= 2.0 || p.x >= borderW - 3.0 || p.y <= 2.0 || p.y >= borderH - 3.0) {
                     continue

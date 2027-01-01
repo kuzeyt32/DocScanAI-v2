@@ -83,7 +83,12 @@ class PerspectiveDewarpProcessor(
 
             rgba.release()
             val out = Bitmap.createBitmap(stage.cols(), stage.rows(), Bitmap.Config.ARGB_8888)
-            Utils.matToBitmap(stage, out)
+            try {
+                Utils.matToBitmap(stage, out)
+            } catch (t: Throwable) {
+                runCatching { if (!out.isRecycled) out.recycle() }
+                throw t
+            }
             Diag.stageExit("Warp", System.currentTimeMillis() - start, Diag.describe(out))
             return out
         } catch (t: Throwable) {
@@ -127,6 +132,13 @@ class PerspectiveDewarpProcessor(
             areaPoly.release()
         }
         if (area < MIN_AREA_FRACTION * srcW.toDouble() * srcH.toDouble()) return null
+        val vecs = arrayOf(
+            com.docscanai.v2.detection.QuadGeometry.Vec2(tl.x, tl.y),
+            com.docscanai.v2.detection.QuadGeometry.Vec2(tr.x, tr.y),
+            com.docscanai.v2.detection.QuadGeometry.Vec2(br.x, br.y),
+            com.docscanai.v2.detection.QuadGeometry.Vec2(bl.x, bl.y)
+        )
+        if (!com.docscanai.v2.detection.QuadGeometry.isConvexQuad(vecs)) return null
 
         val clampedQuad = Quad(
             topLeft = Point(tl.x.toFloat(), tl.y.toFloat()),

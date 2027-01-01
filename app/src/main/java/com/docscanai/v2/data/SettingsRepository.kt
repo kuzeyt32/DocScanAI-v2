@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.docscanai.v2.core.util.Diag
 import java.io.IOException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -29,6 +30,7 @@ class SettingsRepository(private val context: Context) {
         val NEURAL_PROCESSING_ENABLED = booleanPreferencesKey("neural_processing_enabled")
         val TRAINING_VAULT_ENABLED = booleanPreferencesKey("training_vault_enabled")
         val ALPHA_DIAGNOSTICS_ENABLED = booleanPreferencesKey("alpha_diagnostics_enabled")
+        val STAGE2_USE_XNNPACK = booleanPreferencesKey("stage2_use_xnnpack")
         val EXPORT_PAGE_SIZE = stringPreferencesKey("export_page_size")
     }
 
@@ -66,6 +68,9 @@ class SettingsRepository(private val context: Context) {
             }
         }
 
+    val stage2UseXnnpack: Flow<Boolean> =
+        prefsFlow.map { it[Keys.STAGE2_USE_XNNPACK] ?: false }
+
     val exportPageSize: Flow<PageSize> =
         prefsFlow.map { prefs ->
             val raw = prefs[Keys.EXPORT_PAGE_SIZE]
@@ -93,6 +98,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setAlphaDiagnosticsEnabled(enabled: Boolean) {
+        Diag.setDiagnosticsEnabled(context, enabled)
         context.docScanV2DataStore.edit { prefs ->
             prefs[Keys.ALPHA_DIAGNOSTICS_ENABLED] = enabled
             // Turning ON Alpha Diagnostics automatically enables Training Vault,
@@ -101,6 +107,10 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.TRAINING_VAULT_ENABLED] = true
             }
         }
+    }
+
+    suspend fun setStage2UseXnnpack(enabled: Boolean) {
+        context.docScanV2DataStore.edit { it[Keys.STAGE2_USE_XNNPACK] = enabled }
     }
 
     suspend fun setExportPageSize(pageSize: PageSize) {

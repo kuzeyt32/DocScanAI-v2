@@ -226,7 +226,8 @@ object WarpPolicy {
                 val dyx = (mapY[i + stride] - mapY[i - stride]) * inv
                 val dyy = (mapY[i + stride * pageW] - mapY[i - stride * pageW]) * inv
                 val det = dxx * dyy - dxy * dyx
-                if (det.isFinite() && det < minDet) minDet = det
+                if (!det.isFinite()) return Double.NaN
+                if (det < minDet) minDet = det
                 x += stride
             }
             y += stride

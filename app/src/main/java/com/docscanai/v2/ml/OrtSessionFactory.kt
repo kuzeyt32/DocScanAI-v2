@@ -43,12 +43,16 @@ class OrtSessionFactory(
             return null
         }
 
-        val session = sessionFor(env, modelFile)
+        val t0 = System.currentTimeMillis()
+        val (session, actualEp) = sessionFor(env, modelFile)
+        val createMs = System.currentTimeMillis() - t0
         if (session != null) {
-            val ep = if (allowXnnpack) "XNNPACK+CPU" else "CPU"
-            Diag.log(TAG, "session EP=$ep file=${modelFile.name}")
+            Diag.log(
+                TAG,
+                "session file=${modelFile.name} ep=$actualEp threads=$intraOpThreads det=$deterministicCompute createMs=${createMs}ms"
+            )
         } else {
-            Diag.warn(TAG, "session creation failed for ${modelFile.name}")
+            Diag.warn(TAG, "session creation failed for ${modelFile.name} (attemptedXnnpack=$allowXnnpack, ${createMs}ms)")
         }
         return session
     }
@@ -63,24 +67,27 @@ class OrtSessionFactory(
         null
     }
 
-    private fun sessionFor(env: OrtEnvironment, file: File): OrtSession? {
+    private fun sessionFor(env: OrtEnvironment, file: File): Pair<OrtSession?, String> {
         var options: OrtSession.SessionOptions? = null
         return try {
-            options = buildOptions(useXnnpack = allowXnnpack)
-            env.createSession(file.absolutePath, options)
+            val (built, xnnpackAttached) = buildOptions(useXnnpack = allowXnnpack)
+            options = built
+            val ep = if (xnnpackAttached) "XNNPACK+CPU" else if (allowXnnpack) "CPU_FALLBACK" else "CPU"
+            env.createSession(file.absolutePath, options) to ep
         } catch (t: Throwable) {
-            Diag.warn(TAG, "createSession failed (file=${file.name}, xnnpack=$allowXnnpack): ${t.message}")
-            if (!allowXnnpack) return null
+            Diag.warn(TAG, "createSession failed (file=${file.name}, xnnpack=$allowXnnpack): ${t.message}", t)
+            if (!allowXnnpack) return null to "FAILED"
             // Retry once with plain CPU EP if XNNPACK failed at session-creation time.
             runCatching { options?.close() }
             options = null
             try {
-                options = buildOptions(useXnnpack = false)
+                val (fallbackOpts, _) = buildOptions(useXnnpack = false)
+                options = fallbackOpts
                 Diag.warn(TAG, "retrying ${file.name} with plain CPU EP (allowXnnpack=false)")
-                env.createSession(file.absolutePath, options)
+                env.createSession(file.absolutePath, options) to "CPU_FALLBACK"
             } catch (t2: Throwable) {
-                Diag.warn(TAG, "plain CPU EP fallback failed (file=${file.name}): ${t2.message}")
-                null
+                Diag.warn(TAG, "plain CPU EP fallback failed (file=${file.name}): ${t2.message}", t2)
+                null to "FAILED"
             }
         } finally {
             // SessionOptions are only consumed while the session is being built; releasing them
@@ -89,7 +96,7 @@ class OrtSessionFactory(
         }
     }
 
-    private fun buildOptions(useXnnpack: Boolean): OrtSession.SessionOptions {
+    private fun buildOptions(useXnnpack: Boolean): Pair<OrtSession.SessionOptions, Boolean> {
         val options = OrtSession.SessionOptions()
         options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         options.setMemoryPatternOptimization(true)
@@ -102,16 +109,18 @@ class OrtSessionFactory(
                 Diag.warn(TAG, "setDeterministicCompute unavailable: ${t.message}")
             }
         }
+        var xnnpackAttached = false
         if (useXnnpack) {
             try {
                 runCatching { options.addConfigEntry("session.intra_op.allow_spinning", "0") }
                 options.addXnnpack(mapOf("intra_op_num_threads" to intraOpThreads.coerceAtLeast(1).toString()))
-                Diag.log(TAG, "XNNPACK enabled threads=${intraOpThreads.coerceAtLeast(1)} allow_spinning=0")
+                xnnpackAttached = true
+                Diag.log(TAG, "XNNPACK attached threads=${intraOpThreads.coerceAtLeast(1)} allow_spinning=0")
             } catch (t: Throwable) {
                 Diag.warn(TAG, "addXnnpack unavailable, using plain CPU EP: ${t.message}")
             }
         }
-        return options
+        return options to xnnpackAttached
     }
 
     companion object {

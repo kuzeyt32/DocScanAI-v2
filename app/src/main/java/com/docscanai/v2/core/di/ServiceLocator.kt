@@ -25,6 +25,9 @@ import com.docscanai.v2.pdf.PdfExporter
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -49,6 +52,9 @@ object ServiceLocator {
 
     @Volatile
     var trainingVaultEnabled: Boolean = com.docscanai.v2.BuildConfig.ALLOW_TRAINING_VAULT
+
+    @Volatile
+    var stage2UseXnnpack: Boolean = false
 
     fun init(context: Context) {
         applicationContext = context.applicationContext
@@ -96,6 +102,11 @@ object ServiceLocator {
         OrtSessionFactory(intraOpThreads = 2, deterministicCompute = false, allowXnnpack = true)
     }
 
+    /** Plain CPU EP factory for ConvNeXt-Small 640 Stage-2 (avoids XNNPACK<->CPU transpose ping-pong). */
+    val stage2PlainCpuFactory: OrtSessionFactory by lazy {
+        OrtSessionFactory(deterministicCompute = false, allowXnnpack = false)
+    }
+
     /** Fast XNNPACK+CPU EP factory strictly for static-shape segmentation/gate models. */
     val staticFastCpuFactory: OrtSessionFactory by lazy {
         OrtSessionFactory(deterministicCompute = false, allowXnnpack = true)
@@ -106,25 +117,31 @@ object ServiceLocator {
         ModelDownloadManager(requireContext(), modelRegistry)
     }
 
-    private val modelLock = Any()
+    private val modelLock = ReentrantLock()
     @Volatile private var cachedFairScanModel: OnnxModel? = null
     @Volatile private var cachedStage2Model: OnnxModel? = null
     @Volatile private var cachedDewarpGridModel: OnnxModel? = null
     @Volatile private var cachedDocGateModel: OnnxModel? = null
-    private val liveModelFailed = AtomicBoolean(false)
-    private val stage2ModelFailed = AtomicBoolean(false)
+    private val lastLiveFailMs = AtomicLong(0L)
+    private val lastStage2FailMs = AtomicLong(0L)
     private val docGateModelFailed = AtomicBoolean(false)
+    private const val MODEL_RETRY_COOLDOWN_MS = 30_000L
+
+    private fun isInCooldown(lastFailMs: Long): Boolean =
+        lastFailMs > 0L && (System.currentTimeMillis() - lastFailMs) < MODEL_RETRY_COOLDOWN_MS
 
     val fairScanModel: OnnxModel?
         get() {
             cachedFairScanModel?.let { return it }
-            if (liveModelFailed.get()) return null
-            return synchronized(modelLock) {
-                cachedFairScanModel ?: if (liveModelFailed.get()) {
+            if (isInCooldown(lastLiveFailMs.get())) return null
+            return modelLock.withLock {
+                cachedFairScanModel ?: if (isInCooldown(lastLiveFailMs.get())) {
                     null
                 } else {
-                    createFairScanModel()?.also { cachedFairScanModel = it }
-                        ?: run { liveModelFailed.set(true); null }
+                    createFairScanModel()?.also {
+                        cachedFairScanModel = it
+                        lastLiveFailMs.set(0L)
+                    } ?: run { lastLiveFailMs.set(System.currentTimeMillis()); null }
                 }
             }
         }
@@ -149,16 +166,28 @@ object ServiceLocator {
     val stage2Model: OnnxModel?
         get() {
             cachedStage2Model?.let { return it }
-            if (stage2ModelFailed.get()) return null
-            return synchronized(modelLock) {
-                cachedStage2Model ?: if (stage2ModelFailed.get()) {
+            if (isInCooldown(lastStage2FailMs.get())) return null
+            return modelLock.withLock {
+                cachedStage2Model ?: if (isInCooldown(lastStage2FailMs.get())) {
                     null
                 } else {
-                    createStage2Model()?.also { cachedStage2Model = it }
-                        ?: run { stage2ModelFailed.set(true); null }
+                    createStage2Model()?.also {
+                        cachedStage2Model = it
+                        lastStage2FailMs.set(0L)
+                    } ?: run { lastStage2FailMs.set(System.currentTimeMillis()); null }
                 }
             }
         }
+
+    /** Closes cached Stage-2 session so next capture reloads with the updated [stage2UseXnnpack] setting. */
+    fun reloadStage2Model() {
+        modelLock.withLock {
+            cachedStage2Model?.let { runCatching { it.close() } }
+            cachedStage2Model = null
+            lastStage2FailMs.set(0L)
+        }
+        Diag.log(TAG, "Stage-2 invalidated for reload (stage2UseXnnpack=$stage2UseXnnpack)")
+    }
 
     private fun createStage2Model(): OnnxModel? {
         ensureOpenCv()
@@ -167,9 +196,13 @@ object ServiceLocator {
             destDirName = ModelRegistry.BUNDLED_STAGE2_DIR,
             fileName = ModelRegistry.BUNDLED_STAGE2_FILE_NAME
         ) ?: return null
+        val factory = if (stage2UseXnnpack) staticFastCpuFactory else stage2PlainCpuFactory
         return try {
-            OnnxModel.load(staticFastCpuFactory, file)?.also {
-                Diag.log(TAG, "Stage-2 W16 ONNX loaded bytes=${file.length()} shape=${it.inputShape?.contentToString()} inputs=${it.inputNames} outputs=${it.outputNames}")
+            OnnxModel.load(factory, file)?.also {
+                Diag.log(
+                    TAG,
+                    "Stage-2 W16 ONNX loaded bytes=${file.length()} useXnnpack=$stage2UseXnnpack shape=${it.inputShape?.contentToString()} inputs=${it.inputNames} outputs=${it.outputNames}"
+                )
             }
         } catch (t: Throwable) {
             Diag.logThrowable(TAG, t)
@@ -178,7 +211,7 @@ object ServiceLocator {
     }
 
     val dewarpGridModel: OnnxModel?
-        get() = cachedDewarpGridModel ?: synchronized(modelLock) {
+        get() = cachedDewarpGridModel ?: modelLock.withLock {
             cachedDewarpGridModel ?: createDewarpGridModel()?.also { cachedDewarpGridModel = it }
         }
 
@@ -190,7 +223,7 @@ object ServiceLocator {
         return try {
             OnnxModel.load(deterministicCpuFactory, file)
         } catch (t: Throwable) {
-            Log.w(TAG, "Failed to load UVDoc grid model", t)
+            Diag.warn(TAG, "Failed to load UVDoc grid model", t)
             null
         }
     }
@@ -199,7 +232,7 @@ object ServiceLocator {
         get() {
             cachedDocGateModel?.let { return it }
             if (docGateModelFailed.get()) return null
-            return synchronized(modelLock) {
+            return modelLock.withLock {
                 cachedDocGateModel ?: if (docGateModelFailed.get()) {
                     null
                 } else {
@@ -279,21 +312,25 @@ object ServiceLocator {
         ScanPipeline(requireContext(), pageDetector, dewarpProcessor, enhancer)
     }
 
-    /** Frees heavy post-capture ONNX sessions under memory pressure. */
+    /** Frees heavy post-capture ONNX sessions under memory pressure without blocking active loads/UI. */
     fun releaseHeavyModels() {
-        synchronized(modelLock) {
+        if (!modelLock.tryLock()) return
+        try {
             cachedStage2Model?.let { runCatching { it.close() } }
             cachedStage2Model = null
             cachedDewarpGridModel?.let { runCatching { it.close() } }
             cachedDewarpGridModel = null
+        } finally {
+            modelLock.unlock()
         }
         Diag.log(TAG, "Released heavy models (stage2, uvdoc) under memory pressure")
     }
 
     fun modelPresenceSummary(): String = runCatching {
         "liveStudentLoaded=${cachedFairScanModel != null} " +
-            "liveStudentFailed=${liveModelFailed.get()} " +
+            "liveStudentCooldown=${isInCooldown(lastLiveFailMs.get())} " +
             "stage2Loaded=${cachedStage2Model != null} " +
+            "stage2UseXnnpack=$stage2UseXnnpack " +
             "uvDocGridDownloaded=${modelDownloadManager.isModelAvailable(ModelRegistry.ID_M2_DEWARP_GRID)} " +
             "neuralEnabled=$neuralProcessingEnabled"
     }.getOrElse { "modelPresence=<error>" }

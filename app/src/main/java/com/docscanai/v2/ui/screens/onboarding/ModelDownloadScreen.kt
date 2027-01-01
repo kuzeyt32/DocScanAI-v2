@@ -76,8 +76,13 @@ fun ModelDownloadScreen(
     val online = rememberIsOnline()
 
     val stateKey = remember(statuses) { statuses.mapValues { it.value.state } }
-    val available: Map<String, Boolean> = remember(stateKey) {
-        relevantSpecs.associate { it.id to manager.isModelAvailable(it.id) }
+    val available: Map<String, Boolean> by androidx.compose.runtime.produceState(
+        initialValue = emptyMap(),
+        key1 = stateKey
+    ) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            relevantSpecs.associate { it.id to manager.isModelAvailable(it.id) }
+        }
     }
 
     val overallProgress = remember(statuses, available) {
@@ -113,7 +118,7 @@ fun ModelDownloadScreen(
         navigated = true
         manager.cancelDownload()
         scope.launch {
-            settings.setFirstLaunchCompleted(true)
+            runCatching { settings.setFirstLaunchCompleted(true) }
             onContinue()
         }
     }

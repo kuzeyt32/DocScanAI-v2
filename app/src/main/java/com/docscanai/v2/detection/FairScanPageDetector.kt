@@ -32,19 +32,29 @@ class FairScanPageDetector(
     private val stage2InputSize: Int = STAGE2_INPUT_SIZE
 ) : PageDetector {
 
+    @Volatile
+    var lastLiveDocProb: Float? = null
+        private set
+
+    private var lastDocRejectLogMs: Long = 0L
+
     override suspend fun detectWithResult(bitmap: Bitmap, fastLive: Boolean): DetectionResult? {
         if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) {
             return null
         }
 
         val startMs = System.currentTimeMillis()
+        var loadMs = 0L
         val stage2Model = if (!fastLive) {
-            try {
+            val tLoad = System.currentTimeMillis()
+            val m = try {
                 stage2ModelProvider()
             } catch (t: Throwable) {
                 Diag.logThrowable(TAG, t)
                 null
             }
+            loadMs = System.currentTimeMillis() - tLoad
+            m
         } else {
             null
         }
@@ -54,20 +64,23 @@ class FairScanPageDetector(
                 ?.toInt()
                 ?.takeIf { it in 64..2048 }
                 ?: stage2InputSize
-            detectWithSegmentationModel(stage2Model, resolvedSize, "stage2_$resolvedSize", bitmap, startMs, fastLive = false)
+            detectWithSegmentationModel(stage2Model, resolvedSize, "stage2_$resolvedSize", bitmap, startMs, loadMs, fastLive = false)
                 ?.let { return it }
-            Diag.log(TAG, "stage2_$resolvedSize returned null; falling back to FairScan 256")
+            Diag.warn(TAG, "stage2_$resolvedSize returned null; falling back to live256")
         }
 
+        val liveStartMs = System.currentTimeMillis()
+        val liveLoadStart = liveStartMs
         val model = try {
             modelProvider()
         } catch (t: Throwable) {
             Diag.logThrowable(TAG, t)
             null
         }
+        val liveLoadMs = System.currentTimeMillis() - liveLoadStart
 
         if (model != null) {
-            return detectWithSegmentationModel(model, INPUT_SIZE, "live256", bitmap, startMs, fastLive)
+            return detectWithSegmentationModel(model, INPUT_SIZE, "live256", bitmap, liveStartMs, liveLoadMs, fastLive)
         }
 
         if (stage2Model != null) {
@@ -85,7 +98,8 @@ class FairScanPageDetector(
                 quad = fallback,
                 maskScore = 0.0,
                 outsideMean = 0.0,
-                provenance = QuadProvenance.CLASSICAL_FALLBACK
+                provenance = QuadProvenance.CLASSICAL_FALLBACK,
+                modelLabel = "classical"
             )
         }
         return null
@@ -101,9 +115,11 @@ class FairScanPageDetector(
         label: String,
         bitmap: Bitmap,
         startMs: Long,
+        loadMs: Long,
         fastLive: Boolean
     ): DetectionResult? {
         return try {
+            val tPrep = System.currentTimeMillis()
             val buffer = RgbTensorPrep.prepare(
                 bitmap = bitmap,
                 inputSize = inputSize,
@@ -114,6 +130,7 @@ class FairScanPageDetector(
                 stdG = STD_G,
                 stdB = STD_B
             ) ?: return null
+            val prepMs = System.currentTimeMillis() - tPrep
 
             val outputName = if (model.outputNames.contains(OUTPUT_NAME)) {
                 OUTPUT_NAME
@@ -122,6 +139,7 @@ class FairScanPageDetector(
             }
             val inputShape = longArrayOf(1L, 3L, inputSize.toLong(), inputSize.toLong())
             val isDualHead = outputName != null && model.outputNames.contains(DOC_PROB_OUTPUT_NAME)
+            val tInfer = System.currentTimeMillis()
             val probs: FloatArray
             val docProb: Float?
             if (isDualHead) {
@@ -143,9 +161,25 @@ class FairScanPageDetector(
                 ) ?: return null
                 docProb = null
             }
+            val inferMs = System.currentTimeMillis() - tInfer
 
-            if (fastLive && docProb != null && docProb < com.docscanai.v2.capture.FrameAnalyzer.LIVE_DOC_PROB_THRESHOLD) {
-                return null
+            if (fastLive && docProb != null) {
+                lastLiveDocProb = docProb
+                if (docProb < com.docscanai.v2.capture.FrameAnalyzer.LIVE_DOC_PROB_THRESHOLD) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastDocRejectLogMs >= 1000L) {
+                        lastDocRejectLogMs = now
+                        Diag.log(
+                            TAG,
+                            String.format(
+                                java.util.Locale.US,
+                                "%s docProb reject p=%.3f < %.2f (inf=%dms)",
+                                label, docProb, com.docscanai.v2.capture.FrameAnalyzer.LIVE_DOC_PROB_THRESHOLD, inferMs
+                            )
+                        )
+                    }
+                    return null
+                }
             }
 
             val plane = inputSize * inputSize
@@ -160,6 +194,7 @@ class FairScanPageDetector(
                 }
             }
 
+            val tPost = System.currentTimeMillis()
             val extracted = MaskQuadExtractor.extract(
                 probs = probs,
                 mw = inputSize,
@@ -167,7 +202,14 @@ class FairScanPageDetector(
                 origW = bitmap.width,
                 origH = bitmap.height,
                 fastLive = fastLive
-            ) ?: return null
+            )
+            val postMs = System.currentTimeMillis() - tPost
+            if (extracted == null) {
+                if (Diag.diagnosticsEnabled) {
+                    Diag.log(TAG, "$label MaskQuadExtractor returned null (inf=${inferMs}ms post=${postMs}ms)")
+                }
+                return null
+            }
 
             val elapsed = System.currentTimeMillis() - startMs
             val docStr = docProb?.let { String.format(java.util.Locale.US, " docProb=%.3f", it) } ?: ""
@@ -175,9 +217,13 @@ class FairScanPageDetector(
                 TAG,
                 String.format(
                     java.util.Locale.US,
-                    "%s ok ms=%d maskScore=%.3f outside=%.3f gap=%.3f%s",
+                    "%s ok ms=%d (load=%d prep=%d inf=%d post=%d) maskScore=%.3f outside=%.3f gap=%.3f%s",
                     label,
                     elapsed,
+                    loadMs,
+                    prepMs,
+                    inferMs,
+                    postMs,
                     extracted.maskScore,
                     extracted.outsideMean,
                     extracted.maskScore - extracted.outsideMean,
@@ -190,7 +236,12 @@ class FairScanPageDetector(
                 outsideMean = extracted.outsideMean,
                 provenance = QuadProvenance.SEGMENTATION_MODEL,
                 sagitta = extracted.sagitta,
-                docProb = docProb
+                docProb = docProb,
+                modelLabel = label,
+                loadMs = loadMs,
+                prepMs = prepMs,
+                inferMs = inferMs,
+                postMs = postMs
             )
         } catch (t: Throwable) {
             Diag.logThrowable(TAG, t)

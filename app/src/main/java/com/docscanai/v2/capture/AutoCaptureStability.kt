@@ -15,6 +15,7 @@ class AutoCaptureStability(
 ) {
 
     private val window = ArrayDeque<Quad>()
+    private var missCount = 0
 
     val stableCount: Int
         @Synchronized get() = window.size
@@ -25,17 +26,25 @@ class AutoCaptureStability(
     @Synchronized
     fun reset() {
         window.clear()
+        missCount = 0
     }
 
     @Synchronized
     fun update(quad: Quad?): Decision {
         if (quad == null) {
-            window.clear()
-            return Decision(0, requiredFrames, 0.0, false)
+            missCount++
+            if (missCount >= MAX_GRACE_MISSES) {
+                window.clear()
+                return Decision(0, requiredFrames, 0.0, false)
+            }
+            return Decision(window.size, requiredFrames, 0.0, false)
         }
+        missCount = 0
         val last = window.peekLast()
+        val first = window.peekFirst()
         val iou = if (last == null) 1.0 else iouOf(last, quad)
-        if (last != null && iou < minIou) {
+        val anchorIou = if (first == null) 1.0 else iouOf(first, quad)
+        if (last != null && (iou < minIou || anchorIou < minIou)) {
             window.clear()
         }
         window.addLast(quad)
@@ -53,6 +62,7 @@ class AutoCaptureStability(
     companion object {
         const val DEFAULT_REQUIRED_FRAMES = 3
         const val DEFAULT_MIN_IOU = 0.85
+        private const val MAX_GRACE_MISSES = 2
 
         fun iouOf(a: Quad, b: Quad): Double {
             return try {

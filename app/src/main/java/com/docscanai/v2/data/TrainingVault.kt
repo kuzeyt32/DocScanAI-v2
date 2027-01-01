@@ -105,6 +105,12 @@ class TrainingVault(private val context: Context) {
                     obj.put(
                         "timings",
                         JSONObject()
+                            .put("model_label", telemetry.modelLabel)
+                            .put("load_ms", telemetry.loadMs)
+                            .put("prep_ms", telemetry.prepMs)
+                            .put("infer_ms", telemetry.inferMs)
+                            .put("post_ms", telemetry.postMs)
+                            .put("plausibility_ms", telemetry.plausibilityMs)
                             .put("detect_ms", telemetry.detectMs)
                             .put("warp_ms", telemetry.warpMs)
                             .put("enhance_ms", telemetry.enhanceMs)

@@ -47,6 +47,7 @@ class ScanSessionViewModel(
 
     private val pendingCounter = AtomicInteger(0)
     private val captureQueueMutex = Mutex()
+    private val activeCaptureJobs = java.util.Collections.synchronizedSet(HashSet<kotlinx.coroutines.Job>())
     private val _pendingCount = MutableStateFlow(0)
     val pendingCount: StateFlow<Int> = _pendingCount.asStateFlow()
 
@@ -117,17 +118,27 @@ class ScanSessionViewModel(
         incrementPending()
         _processingError.value = null
         val start = System.currentTimeMillis()
+        val queuedAtMs = System.currentTimeMillis()
         runCatching { ServiceLocator.logModelPresence() }
-        viewModelScope.launch(start = CoroutineStart.ATOMIC) {
+        lateinit var launchedJob: kotlinx.coroutines.Job
+        launchedJob = viewModelScope.launch(start = CoroutineStart.ATOMIC) {
             var result: ScannedPage? = null
             var telemetry = CaptureTelemetry()
             try {
                 captureQueueMutex.withLock {
+                    val queueWaitMs = System.currentTimeMillis() - queuedAtMs
+                    if (repository.document.value.sessionId != session.sessionId) {
+                        return@withLock
+                    }
+                    val tDecode = System.currentTimeMillis()
                     val source = withContext(Dispatchers.IO) {
                         BitmapUtils.decodeBoundedFile(spoolFile.absolutePath, 4096)
                     }
+                    val decodeMs = System.currentTimeMillis() - tDecode
                     if (source == null) {
-                        _processingError.value = "Failed to decode captured photo."
+                        if (repository.document.value.sessionId == session.sessionId) {
+                            _processingError.value = "Failed to decode captured photo."
+                        }
                         return@withLock
                     }
                     try {
@@ -145,6 +156,11 @@ class ScanSessionViewModel(
                                 }
                             }
                         } else {
+                            // Surface the new page + thumbnail immediately before Vault JPEG re-encoding.
+                            repository.addPage(page)
+                            repository.persist()
+                            result = page
+                            val tVault = System.currentTimeMillis()
                             if (ServiceLocator.trainingVaultEnabled) {
                                 withContext(Dispatchers.IO) {
                                     ServiceLocator.trainingVault.recordCapture(
@@ -160,10 +176,11 @@ class ScanSessionViewModel(
                                     )
                                 }
                             }
-                            repository.addPage(page)
-                            repository.persist()
-                            Diag.log("ViewModel", "enqueueCaptureFile done page=${page.id.take(8)} in ${System.currentTimeMillis() - start}ms")
-                            result = page
+                            val vaultMs = System.currentTimeMillis() - tVault
+                            Diag.log(
+                                "ViewModel",
+                                "enqueueCaptureFile done page=${page.id.take(8)} qWait=${queueWaitMs}ms decode=${decodeMs}ms vault=${vaultMs}ms tot=${System.currentTimeMillis() - start}ms"
+                            )
                         }
                     } finally {
                         runCatching { if (!source.isRecycled) source.recycle() }
@@ -173,8 +190,11 @@ class ScanSessionViewModel(
                 throw ce
             } catch (t: Throwable) {
                 Diag.logThrowable("ViewModel", t)
-                _processingError.value = "Processing failed — page kept as raw. [${t.message ?: t.javaClass.simpleName}]"
+                if (repository.document.value.sessionId == session.sessionId) {
+                    _processingError.value = "Processing failed — page kept as raw. [${t.message ?: t.javaClass.simpleName}]"
+                }
             } finally {
+                activeCaptureJobs.remove(launchedJob)
                 withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { spoolFile.delete() }
                 }
@@ -182,6 +202,7 @@ class ScanSessionViewModel(
                 onComplete?.invoke(result)
             }
         }
+        activeCaptureJobs.add(launchedJob)
     }
 
     /**
@@ -360,7 +381,9 @@ class ScanSessionViewModel(
         return reprocessPage(
             pageId = pageId,
             targetMode = targetMode,
-            quadOverride = if (redetect) null else page.corners,
+            quadOverride = if (redetect || page.rawFile == null) null else page.corners,
+            sagittaOverride = if (redetect) com.docscanai.v2.data.PageSagitta.ZERO else page.sagitta,
+            useFullFrameWhenNull = (!redetect && page.rawFile == null && targetMode != EnhancementMode.UNCUT),
             updateCornersFromResult = redetect,
             errorPrefix = "Processing failed — page kept as raw."
         )
@@ -372,7 +395,8 @@ class ScanSessionViewModel(
         quadOverride: Quad?,
         updateCornersFromResult: Boolean,
         errorPrefix: String,
-        useFullFrameWhenNull: Boolean = false
+        useFullFrameWhenNull: Boolean = false,
+        sagittaOverride: com.docscanai.v2.data.PageSagitta = com.docscanai.v2.data.PageSagitta.ZERO
     ): ScannedPage? {
         val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
         val rawPath = page.rawFile ?: page.imageFile
@@ -420,6 +444,7 @@ class ScanSessionViewModel(
                 sessionId = session.sessionId,
                 source = bitmap,
                 manualQuadOverride = scaledOverride,
+                sagittaOverride = sagittaOverride,
                 enhancement = page.enhancement.copy(mode = targetMode),
                 saveRaw = false
             )
@@ -459,7 +484,8 @@ class ScanSessionViewModel(
                     imageFile = reprocessed.imageFile,
                     thumbnailFile = reprocessed.thumbnailFile,
                     enhancement = reprocessed.enhancement,
-                    corners = restoredCorners
+                    corners = restoredCorners,
+                    sagitta = if (updateCornersFromResult) reprocessed.sagitta else current.sagitta
                 )
             }
             repository.persist()
@@ -523,11 +549,15 @@ class ScanSessionViewModel(
 
     fun clear() {
         val oldSessionId = repository.document.value.sessionId
+        val toCancel = synchronized(activeCaptureJobs) { activeCaptureJobs.toList() }
+        toCancel.forEach { it.cancel() }
         repository.clear()
         _processingError.value = null
         viewModelScope.launch {
             repository.persist()
-            withContext(Dispatchers.IO) { pipeline.deleteSession(oldSessionId) }
+            captureQueueMutex.withLock {
+                withContext(Dispatchers.IO) { pipeline.deleteSession(oldSessionId) }
+            }
         }
     }
 

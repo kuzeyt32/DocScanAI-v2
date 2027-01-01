@@ -140,10 +140,10 @@ class NeuralGridDewarp(
         val mapYMat = Mat()
         val dst = Mat()
         var ok = false
-        val mL = sagitta.left.coerceIn(0.0, 0.18) + CONTEXT_PAD
-        val mR = sagitta.right.coerceIn(0.0, 0.18) + CONTEXT_PAD
-        val mT = sagitta.top.coerceIn(0.0, 0.18) + CONTEXT_PAD
-        val mB = sagitta.bottom.coerceIn(0.0, 0.18) + CONTEXT_PAD
+        val mL = sagitta.left.let { if (it.isFinite()) it.coerceIn(0.0, 0.18) else 0.0 } + CONTEXT_PAD
+        val mR = sagitta.right.let { if (it.isFinite()) it.coerceIn(0.0, 0.18) else 0.0 } + CONTEXT_PAD
+        val mT = sagitta.top.let { if (it.isFinite()) it.coerceIn(0.0, 0.18) else 0.0 } + CONTEXT_PAD
+        val mB = sagitta.bottom.let { if (it.isFinite()) it.coerceIn(0.0, 0.18) else 0.0 } + CONTEXT_PAD
         val sxScale = 1.0 + mL + mR
         val syScale = 1.0 + mT + mB
         return try {

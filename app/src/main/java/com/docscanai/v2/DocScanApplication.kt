@@ -18,6 +18,7 @@ class DocScanApplication : Application() {
         super.onCreate()
         CrashReporter.install(this)
         Diag.init(this)
+        if (Diag.diagnosticsEnabled) Diag.logEnvironmentHeader(this)
         Diag.log("App", "DocScan AI v2 onCreate | ${Diag.memString()}")
 
         ServiceLocator.init(this)
@@ -42,20 +43,29 @@ class DocScanApplication : Application() {
         appScope.launch {
             runCatching {
                 ServiceLocator.settingsRepository.alphaDiagnosticsEnabled.collect { enabled ->
-                    Diag.diagnosticsEnabled = BuildConfig.ALLOW_TRAINING_VAULT && enabled
-                    if (Diag.diagnosticsEnabled) {
-                        Diag.log("Settings", "alphaDiagnosticsEnabled=true | ${Diag.memString()}")
-                    }
+                    Diag.setDiagnosticsEnabled(this@DocScanApplication, enabled)
                 }
             }.onFailure { Diag.warn("Settings", "alphaDiagnosticsEnabled mirror failed", it) }
+        }
+        appScope.launch {
+            runCatching {
+                ServiceLocator.settingsRepository.stage2UseXnnpack.collect { enabled ->
+                    if (ServiceLocator.stage2UseXnnpack != enabled) {
+                        ServiceLocator.stage2UseXnnpack = enabled
+                        ServiceLocator.reloadStage2Model()
+                    }
+                }
+            }.onFailure { Diag.warn("Settings", "stage2UseXnnpack mirror failed", it) }
         }
     }
 
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_RUNNING_LOW) {
-            ServiceLocator.releaseHeavyModels()
+        if (level >= TRIM_MEMORY_UI_HIDDEN || level == TRIM_MEMORY_RUNNING_CRITICAL) {
+            appScope.launch(Dispatchers.IO) {
+                ServiceLocator.releaseHeavyModels()
+            }
         }
     }
 }

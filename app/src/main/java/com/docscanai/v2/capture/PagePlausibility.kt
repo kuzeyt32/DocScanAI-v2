@@ -131,7 +131,11 @@ object PagePlausibility {
                 coverageFrac in SEG_MIN_COV..SEG_MAX_COV &&
                 minAng >= SEG_MIN_CORNER_DEG && maxAng <= SEG_MAX_CORNER_DEG
             val gap = detection.maskScore - detection.outsideMean
-            val passed = validGeom && detection.maskScore >= SEG_PASS_MASK_SCORE && gap >= SEG_PASS_GAP
+            // Allow high-confidence pages even when outsideMean is raised by an adjacent spiral page or tight close-up.
+            val passed = validGeom && (
+                (detection.maskScore >= SEG_PASS_MASK_SCORE && gap >= SEG_PASS_GAP) ||
+                    detection.maskScore >= 0.82
+                )
             if (!passed) {
                 return Result(
                     passed = false,

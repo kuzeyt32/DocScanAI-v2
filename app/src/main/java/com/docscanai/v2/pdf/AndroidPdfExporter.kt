@@ -72,19 +72,26 @@ class AndroidPdfExporter(
         options: PdfExportOptions
     ): Long = withContext(Dispatchers.IO) {
         if (pages.isEmpty()) return@withContext 0L
-        val maxLongEdge = PdfCompressionProfile.maxLongEdgePx(options.quality)
-        val jpegQ = PdfCompressionProfile.jpegQuality(options.quality)
-        val indices = PdfCompressionProfile.sampleIndices(pages.size, maxSamples = 4)
-        if (indices.isEmpty()) return@withContext 0L
+        try {
+            val maxLongEdge = PdfCompressionProfile.maxLongEdgePx(options.quality)
+            val jpegQ = PdfCompressionProfile.jpegQuality(options.quality)
+            val indices = PdfCompressionProfile.sampleIndices(pages.size, maxSamples = 4)
+            if (indices.isEmpty()) return@withContext 0L
 
-        var totalSampleBytes = 0L
-        for (idx in indices) {
-            ensureActive()
-            val encoded = encodePageJpeg(pages[idx], maxLongEdge, jpegQ)
-            totalSampleBytes += encoded?.bytes?.size?.toLong() ?: 0L
+            var totalSampleBytes = 0L
+            for (idx in indices) {
+                ensureActive()
+                val encoded = encodePageJpeg(pages[idx], maxLongEdge, jpegQ)
+                totalSampleBytes += encoded?.bytes?.size?.toLong() ?: 0L
+            }
+            val avgPageBytes = totalSampleBytes.toDouble() / indices.size.toDouble()
+            (avgPageBytes * pages.size).toLong() + PdfCompressionProfile.estimateOverheadBytes(pages.size)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            com.docscanai.v2.core.util.Diag.warn(TAG, "estimateSizeBytes failed: ${t.message}")
+            0L
         }
-        val avgPageBytes = totalSampleBytes.toDouble() / indices.size.toDouble()
-        (avgPageBytes * pages.size).toLong() + PdfCompressionProfile.estimateOverheadBytes(pages.size)
     }
 
     override suspend fun exportAndPublish(
@@ -302,12 +309,17 @@ class AndroidPdfExporter(
 
                 clearPending(resolver, uri)
                 val size = if (writtenBytes > 0L) writtenBytes else queryFileSize(resolver, uri)
+                val actualName = runCatching {
+                    resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: fileName
                 if (com.docscanai.v2.BuildConfig.DEBUG) {
-                    Log.i(TAG, "Published PDF to $relativePath/$fileName ($size bytes)")
+                    Log.i(TAG, "Published PDF to $relativePath/$actualName ($size bytes)")
                 }
                 return PdfExportResult.Success(
                     uri = uri,
-                    displayPath = "$relativePath/$fileName",
+                    displayPath = "$relativePath/$actualName",
                     byteSize = size,
                     pageCount = pages.size,
                     isAppPrivate = false

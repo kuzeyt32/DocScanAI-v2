@@ -38,18 +38,37 @@ class AutoCaptureStabilityTest {
     }
 
     @Test
-    fun twoPassingThenOneFailing_neverFires() {
+    fun twoPassingThenOneNullGrace_holdsThenTwoNullsReset() {
         val stability = AutoCaptureStability(requiredFrames = 3, minIou = 0.85)
         assertFalse(stability.update(q).fire)
         assertFalse(stability.update(q).fire)
 
-        val failed = stability.update(null)
-        assertEquals(0, failed.stableCount)
-        assertFalse(failed.fire)
+        // Single missed frame keeps the stability window alive without firing.
+        val graced = stability.update(null)
+        assertEquals(2, graced.stableCount)
+        assertFalse(graced.fire)
+
+        // Second consecutive miss clears the window completely.
+        val reset = stability.update(null)
+        assertEquals(0, reset.stableCount)
+        assertFalse(reset.fire)
 
         val restart = stability.update(q)
         assertEquals(1, restart.stableCount)
         assertFalse(restart.fire)
+    }
+
+    @Test
+    fun slowDriftFromAnchor_resetsWindow() {
+        val stability = AutoCaptureStability(requiredFrames = 4, minIou = 0.85)
+        val q0 = quad(100f, 100f, 400f, 600f)
+        val q1 = quad(120f, 100f, 420f, 600f) // ~0.875 vs q0
+        val q2 = quad(140f, 100f, 440f, 600f) // ~0.875 vs q1, but ~0.76 vs q0!
+        assertEquals(1, stability.update(q0).stableCount)
+        assertEquals(2, stability.update(q1).stableCount)
+        val drifted = stability.update(q2)
+        assertEquals(1, drifted.stableCount)
+        assertFalse(drifted.fire)
     }
 
     @Test

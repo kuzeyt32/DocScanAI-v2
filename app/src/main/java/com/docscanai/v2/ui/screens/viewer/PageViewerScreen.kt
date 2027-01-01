@@ -191,10 +191,11 @@ fun PageViewerContent(
         // True while the current page is zoomed in. Disables the pager so panning works unimpeded.
         var zoomed by remember { mutableStateOf(false) }
 
-        val currentPage = pages.getOrNull(pagerState.currentPage)
+        val safeIndex = pagerState.currentPage.coerceIn(0, pages.lastIndex)
+        val currentPage = pages.getOrNull(safeIndex)
         // Reset pager-gating zoom flag when switching pages, toggling original/processed, or editing.
         LaunchedEffect(
-            pagerState.currentPage,
+            safeIndex,
             showRaw,
             currentPage?.id,
             currentPage?.imageFile,
@@ -215,10 +216,10 @@ fun PageViewerContent(
                 // Only allow swiping between pages when the current page is NOT zoomed in, so a
                 // horizontal drag pans the image instead of changing page (standard photo-viewer UX).
                 userScrollEnabled = pages.size > 1 && !zoomed,
-                key = { index -> pages[index].id },
+                key = { index -> pages.getOrNull(index)?.id ?: "idx-$index" },
                 modifier = Modifier.fillMaxSize().testTag(ViewerTags.PAGER)
             ) { index ->
-                val page = pages[index]
+                val page = pages.getOrNull(index) ?: return@HorizontalPager
                 // Prefer the processed page; fall back to raw. The toggle swaps to raw when present.
                 val path = if (showRaw && page.rawFile != null) page.rawFile else page.imageFile
                 PageViewerPage(
@@ -247,7 +248,7 @@ fun PageViewerContent(
                     Icon(Icons.Filled.Close, contentDescription = "Close viewer", tint = Color.White)
                 }
                 Text(
-                    text = "${pagerState.currentPage + 1} / ${pages.size}",
+                    text = "${safeIndex + 1} / ${pages.size}",
                     color = Color.White,
                     style = MaterialTheme.typography.labelLarge,
                     modifier = Modifier.testTag(ViewerTags.PAGE_INDICATOR)

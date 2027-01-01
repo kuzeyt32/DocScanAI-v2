@@ -4,7 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
-import android.util.Log
+import com.docscanai.v2.core.util.Diag
 import java.io.Closeable
 import java.io.File
 import java.nio.FloatBuffer
@@ -60,7 +60,7 @@ class OnnxModel private constructor(
             try {
                 session.run(inputs)
             } catch (t: Throwable) {
-                Log.w(TAG, "Inference failed for ${file.name}: ${t.message}")
+                Diag.warn(TAG, "Inference failed for ${file.name}: ${t.message}", t)
                 null
             }
         }
@@ -98,7 +98,7 @@ class OnnxModel private constructor(
                 buffer.rewind()
                 FloatArray(buffer.remaining()).also { buffer.get(it) }
             } catch (t: Throwable) {
-                Log.w(TAG, "runFloat failed for ${file.name}: ${t.message}")
+                Diag.warn(TAG, "runFloat failed for ${file.name}: ${t.message}", t)
                 null
             } finally {
                 runCatching { result?.close() }
@@ -137,7 +137,7 @@ class OnnxModel private constructor(
                 }
                 out
             } catch (t: Throwable) {
-                Log.w(TAG, "runFloats failed for ${file.name}: ${t.message}")
+                Diag.warn(TAG, "runFloats failed for ${file.name}: ${t.message}", t)
                 null
             } finally {
                 runCatching { result?.close() }
@@ -151,7 +151,7 @@ class OnnxModel private constructor(
             if (closed) return
             closed = true
             runCatching { session.close() }
-                .onFailure { Log.w(TAG, "Error closing session for ${file.name}", it) }
+                .onFailure { Diag.warn(TAG, "Error closing session for ${file.name}", it) }
         }
     }
 
@@ -178,14 +178,14 @@ class OnnxModel private constructor(
             return try {
                 val model = OnnxModel(env, session, file)
                 if (model.inputNames.isEmpty() || model.outputNames.isEmpty()) {
-                    Log.w(TAG, "Model ${file.name} exposes no tensor I/O; discarding")
+                    Diag.warn(TAG, "Model ${file.name} exposes no tensor I/O; discarding")
                     model.close()
                     null
                 } else {
                     model
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "Failed to wrap session for ${file.name}", t)
+                Diag.warn(TAG, "Failed to wrap session for ${file.name}", t)
                 runCatching { session.close() }
                 null
             }
