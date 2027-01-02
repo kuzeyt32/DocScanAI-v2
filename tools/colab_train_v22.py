@@ -71,7 +71,7 @@ def is_clean_cc0_texture(img_path: Path) -> bool:
     return True
 
 
-def collect_pairs_and_textures() -> tuple[dict[str, list[tuple[Path, Path | None, float, int]]], list[Path]]:
+def collect_pairs_and_textures() -> tuple[dict[str, list[tuple[Path, Path | None, float, int, bool]]], list[Path]]:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_local_owner_and_cc0.tar", WORK_DIR / "clean_v22" / "owner_real")
     extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_public_640.tar", WORK_DIR / "clean_v22" / "school_notebooks_RU")
@@ -84,38 +84,48 @@ def collect_pairs_and_textures() -> tuple[dict[str, list[tuple[Path, Path | None
     print(f"Clean CC0 flat textures loaded: {len(cc0_textures)}")
 
     # Keep buckets of UNIQUE paths; repeat factor is applied STRICTLY AFTER train/val split.
-    buckets: dict[str, list[tuple[Path, Path | None, float, int]]] = {}
+    # Tuple: (image_path, mask_path_or_none, is_doc, repeat, is_real)
+    buckets: dict[str, list[tuple[Path, Path | None, float, int, bool]]] = {}
 
-    def add_pos_folder(folder: Path, repeat: int = 1, label: str = "") -> int:
+    def add_pos_folder(
+        folder: Path,
+        repeat: int = 1,
+        label: str = "",
+        is_real: bool = True,
+        max_items: int = 0,
+    ) -> int:
         im_dir, mk_dir = folder / "images", folder / "masks"
         if not im_dir.is_dir() or not mk_dir.is_dir():
             return 0
         key = label or folder.name
-        items: list[tuple[Path, Path | None, float, int]] = []
+        items: list[tuple[Path, Path | None, float, int, bool]] = []
         for ip in sorted(im_dir.glob("*.jpg")):
             mp = mk_dir / f"{ip.stem}.png"
             if mp.is_file():
-                items.append((ip, mp, 1.0, repeat))
+                items.append((ip, mp, 1.0, repeat, is_real))
+        if max_items > 0 and len(items) > max_items:
+            items = random.Random(42).sample(items, max_items)
+            items.sort(key=lambda t: t[0])
         if items:
             buckets[key] = items
-        print(f"  [+] {key:28s}: {len(items):5d} unique (train x{repeat})")
+        print(f"  [+] {key:38s}: {len(items):5d} unique (train x{repeat}, real={is_real})")
         return len(items)
 
-    def add_neg_folder(folder: Path, repeat: int = 1, label: str = "") -> int:
+    def add_neg_folder(folder: Path, repeat: int = 1, label: str = "", is_real: bool = True) -> int:
         im_dir = folder / "images" if (folder / "images").is_dir() else folder
         if not im_dir.is_dir():
             return 0
         key = label or folder.name
-        items = [(ip, None, 0.0, repeat) for ip in sorted(im_dir.glob("*.jpg"))]
+        items = [(ip, None, 0.0, repeat, is_real) for ip in sorted(im_dir.glob("*.jpg"))]
         if items:
             buckets[key] = items
-        print(f"  [-] {key:28s}: {len(items):5d} unique (train x{repeat})")
+        print(f"  [-] {key:38s}: {len(items):5d} unique (train x{repeat}, real={is_real})")
         return len(items)
 
-    add_pos_folder(WORK_DIR / "clean_v22" / "owner_real", repeat=4, label="owner_real (v2.2)")
-    add_pos_folder(WORK_DIR / "clean_v22" / "school_notebooks_RU", repeat=2, label="school_notebooks_RU (MIT)")
-    add_neg_folder(WORK_DIR / "clean_v22" / "indoor_rooms", repeat=1, label="indoor_rooms (MIT)")
-    add_neg_folder(WORK_DIR / "clean_v22" / "abo_rooms", repeat=4, label="abo_rooms_rugs (CC-BY-4.0)")
+    add_pos_folder(WORK_DIR / "clean_v22" / "owner_real", repeat=10, label="owner_real (v2.2)", is_real=True)
+    add_pos_folder(WORK_DIR / "clean_v22" / "school_notebooks_RU", repeat=3, label="school_notebooks_RU (MIT)", is_real=True)
+    add_neg_folder(WORK_DIR / "clean_v22" / "indoor_rooms", repeat=2, label="indoor_rooms (MIT)", is_real=True)
+    add_neg_folder(WORK_DIR / "clean_v22" / "abo_rooms", repeat=12, label="abo_rooms_rugs (CC-BY-4.0)", is_real=True)
 
     # Include clean buckets from commercial_data_640 & distractor_pack_640
     for root_name in ("commercial_data_640", "distractor_pack_640"):
@@ -123,32 +133,47 @@ def collect_pairs_and_textures() -> tuple[dict[str, list[tuple[Path, Path | None
         if not root.is_dir():
             continue
         for sub in sorted(p for p in root.iterdir() if p.is_dir()):
-            if "neg" in sub.name.lower():
-                add_neg_folder(sub, repeat=1, label=f"{root_name}/{sub.name}")
+            sub_low = sub.name.lower()
+            # comm_val mixes positive and negative masks without 'neg' in its name;
+            # stratified_unique_split already builds a clean 5% val split from each bucket.
+            if sub_low == "comm_val":
+                print(f"  [skip] {root_name}/{sub.name} (mixed pos/neg val folder)")
+                continue
+            if "neg" in sub_low:
+                is_real = not sub_low.startswith("synth_")
+                add_neg_folder(sub, repeat=1, label=f"{root_name}/{sub.name}", is_real=is_real)
             else:
-                add_pos_folder(sub, repeat=1, label=f"{root_name}/{sub.name}")
+                is_synth = sub_low.startswith("synth_")
+                cap = 1500 if (root_name == "commercial_data_640" and is_synth) else 0
+                add_pos_folder(
+                    sub,
+                    repeat=1,
+                    label=f"{root_name}/{sub.name}",
+                    is_real=not is_synth,
+                    max_items=cap,
+                )
 
     return buckets, cc0_textures
 
 
 def stratified_unique_split(
-    buckets: dict[str, list[tuple[Path, Path | None, float, int]]],
+    buckets: dict[str, list[tuple[Path, Path | None, float, int, bool]]],
     val_frac: float = 0.05,
     seed: int = 42,
-) -> tuple[list[tuple[Path, Path | None, float]], list[tuple[Path, Path | None, float]]]:
+) -> tuple[list[tuple[Path, Path | None, float, bool]], list[tuple[Path, Path | None, float, bool]]]:
     """Splits strictly on unique image paths per bucket BEFORE applying train repeat factors."""
     rng = random.Random(seed)
-    train_pairs: list[tuple[Path, Path | None, float]] = []
-    val_pairs: list[tuple[Path, Path | None, float]] = []
+    train_pairs: list[tuple[Path, Path | None, float, bool]] = []
+    val_pairs: list[tuple[Path, Path | None, float, bool]] = []
     for key in sorted(buckets.keys()):
         items = list(buckets[key])
         rng.shuffle(items)
         n_val = max(1, int(round(len(items) * val_frac))) if len(items) >= 20 else 0
-        for ip, mp, is_doc, _rep in items[:n_val]:
-            val_pairs.append((ip, mp, is_doc))
-        for ip, mp, is_doc, rep in items[n_val:]:
+        for ip, mp, is_doc, _rep, is_real in items[:n_val]:
+            val_pairs.append((ip, mp, is_doc, is_real))
+        for ip, mp, is_doc, rep, is_real in items[n_val:]:
             for _ in range(rep):
-                train_pairs.append((ip, mp, is_doc))
+                train_pairs.append((ip, mp, is_doc, is_real))
     rng.shuffle(train_pairs)
     rng.shuffle(val_pairs)
     train_set = {p[0] for p in train_pairs}
@@ -239,11 +264,18 @@ def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16
     dummy = torch.randn(1, 3, img_size, img_size)
     fp32_tmp = Path("/content") / f"{out_w16.stem}_fp32.onnx"
     out_names = ["probs", "doc_prob"] if dual_head else ["probs"]
-    torch.onnx.export(
-        cpu_net, dummy, str(fp32_tmp),
-        input_names=["input"], output_names=out_names,
-        opset_version=17, do_constant_folding=True,
-    )
+    try:
+        torch.onnx.export(
+            cpu_net, dummy, str(fp32_tmp),
+            input_names=["input"], output_names=out_names,
+            opset_version=17, do_constant_folding=True, dynamo=False,
+        )
+    except TypeError:
+        torch.onnx.export(
+            cpu_net, dummy, str(fp32_tmp),
+            input_names=["input"], output_names=out_names,
+            opset_version=17, do_constant_folding=True,
+        )
 
     m = onnx.load(str(fp32_tmp))
     ops = Counter(n.op_type for n in m.graph.node)
@@ -290,13 +322,14 @@ def train_one(
     dual_head: bool,
     fpn_ch: int,
     s2_ch: int,
-    train_pairs: list[tuple[Path, Path | None, float]],
-    val_pairs: list[tuple[Path, Path | None, float]],
+    train_pairs: list[tuple[Path, Path | None, float, bool]],
+    val_pairs: list[tuple[Path, Path | None, float, bool]],
     cc0_textures: list[Path],
     args: argparse.Namespace,
 ) -> None:
     import albumentations as A
     from albumentations.pytorch import ToTensorV2
+    import shutil
     import torch
     import torch.nn as nn
     from torch.utils.data import DataLoader, Dataset
@@ -304,8 +337,16 @@ def train_one(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
     vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if torch.cuda.is_available() else 0.0
-    batch_size = args.batch_size if args.batch_size > 0 else (64 if (img_size == 256 and vram_gb >= 20) else 24 if img_size == 256 else 16)
-    print(f"\n==================== TRAIN {target_name} ({encoder_name}, {img_size}px, bs={batch_size}, ep={args.epochs}) ====================")
+    if args.batch_size > 0:
+        batch_size = args.batch_size
+    elif vram_gb >= 35:
+        batch_size = 64 if img_size == 256 else 32
+    elif vram_gb >= 20:
+        batch_size = 32 if img_size == 256 else 16
+    else:
+        batch_size = 24 if img_size == 256 else 8
+    num_workers = min(8, os.cpu_count() or 4)
+    print(f"\n==================== TRAIN {target_name} ({encoder_name}, {img_size}px, bs={batch_size}, nw={num_workers}, ep={args.epochs}) ====================")
 
     train_tf = A.Compose([
         A.RandomRotate90(p=0.75),
@@ -331,8 +372,8 @@ def train_one(
             return len(self.pairs)
 
         def __getitem__(self, idx):
-            rng = random.Random(idx + random.randint(0, 1_000_000)) if self.is_train else random.Random(idx)
-            ip, mp, is_doc = self.pairs[idx]
+            rng = random.Random() if self.is_train else random.Random(idx)
+            ip, mp, is_doc, is_real = self.pairs[idx]
             bgr = cv2.imread(str(ip), cv2.IMREAD_COLOR)
             if bgr is None:
                 print(f"  [warn] unreadable image skipped safely: {ip}")
@@ -349,11 +390,12 @@ def train_one(
                     is_doc = 0.0
                 else:
                     msk = (m_raw > 127).astype(np.uint8) * 255
-                if self.is_train and cc0_textures and rng.random() < args.cc0_swap_prob and mp is not None and m_raw is not None:
+                swap_p = args.cc0_swap_prob if is_real else min(0.10, args.cc0_swap_prob * 0.2)
+                if self.is_train and cc0_textures and rng.random() < swap_p and m_raw is not None:
                     bg = cv2.imread(str(rng.choice(cc0_textures)), cv2.IMREAD_COLOR)
                     if bg is not None:
                         bgr, msk = aug_hc.composite_on_background(bgr, msk, bg, rng, vivid=(rng.random() < 0.45), add_cast_shadow=(rng.random() < 0.35))
-                if self.is_train and rng.random() < args.stripe_prob and mp is not None and m_raw is not None:
+                if self.is_train and rng.random() < args.stripe_prob and m_raw is not None:
                     bgr = aug_hc.inject_colored_header_stripe(bgr, msk, rng)
             else:
                 msk = np.zeros((h, w), dtype=np.uint8)
@@ -363,8 +405,22 @@ def train_one(
             aug = self.tf(image=rgb, mask=msk_f)
             return aug["image"], aug["mask"].unsqueeze(0), torch.tensor([is_doc], dtype=torch.float32)
 
-    train_loader = DataLoader(CleanV22Dataset(train_pairs, train_tf, True), batch_size=batch_size, shuffle=True, drop_last=True, num_workers=4, pin_memory=True)
-    val_loader = DataLoader(CleanV22Dataset(val_pairs, val_tf, False), batch_size=batch_size, shuffle=False, num_workers=2, pin_memory=True)
+    train_loader = DataLoader(
+        CleanV22Dataset(train_pairs, train_tf, True),
+        batch_size=batch_size,
+        shuffle=True,
+        drop_last=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        persistent_workers=(num_workers > 0),
+    )
+    val_loader = DataLoader(
+        CleanV22Dataset(val_pairs, val_tf, False),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=min(4, num_workers),
+        pin_memory=True,
+    )
 
     model = build_student_model(encoder_name, dual_head, fpn_ch, s2_ch).to(device)
     teacher = None
@@ -435,6 +491,7 @@ def train_one(
 
         model.eval()
         pos_ious, neg_fps = [], []
+        doc_fp, doc_neg, doc_fn, doc_pos = 0, 0, 0, 0
         with torch.no_grad():
             for x, y_m, y_d in val_loader:
                 x, y_m, y_d = x.to(device), y_m.to(device), y_d.to(device)
@@ -443,23 +500,39 @@ def train_one(
                     m_log = out[0] if dual_head else out
                 pred = torch.sigmoid(m_log) >= 0.5
                 tgt = y_m >= 0.5
+                d_prob = torch.sigmoid(out[1]) if dual_head else None
                 for b in range(x.size(0)):
                     if y_d[b].item() > 0.5:
                         inter = (pred[b] & tgt[b]).sum().item()
                         union = (pred[b] | tgt[b]).sum().item()
                         pos_ious.append(inter / union if union > 0 else 0.0)
+                        if d_prob is not None:
+                            doc_pos += 1
+                            if d_prob[b].item() < 0.5:
+                                doc_fn += 1
                     else:
                         neg_fps.append(pred[b].float().mean().item())
+                        if d_prob is not None:
+                            doc_neg += 1
+                            if d_prob[b].item() >= 0.5:
+                                doc_fp += 1
         mean_iou = float(np.mean(pos_ious)) if pos_ious else 0.0
         mean_neg = float(np.mean(neg_fps)) if neg_fps else 0.0
+        doc_fpr = (doc_fp / doc_neg) if doc_neg > 0 else 0.0
+        doc_fnr = (doc_fn / doc_pos) if doc_pos > 0 else 0.0
         score = mean_iou - 2.0 * mean_neg
-        print(f"  Ep {ep:02d}/{args.epochs} | loss={loss_sum/max(1,len(train_loader)):.4f} | valIoU={mean_iou:.4f} | negFP={mean_neg:.4f} | {time.time()-t0:.1f}s")
+        doc_str = f" | docFPR={doc_fpr:.4f} docFNR={doc_fnr:.4f}" if dual_head else ""
+        print(f"  Ep {ep:02d}/{args.epochs} | loss={loss_sum/max(1,len(train_loader)):.4f} | valIoU={mean_iou:.4f} | negFP={mean_neg:.4f}{doc_str} | {time.time()-t0:.1f}s")
         if score > best_score:
             best_score = score
-            torch.save({"model": model.state_dict(), "val_iou": mean_iou, "neg_fp": mean_neg, "epoch": ep}, best_ckpt)
+            torch.save(
+                {"model": model.state_dict(), "val_iou": mean_iou, "neg_fp": mean_neg, "doc_fpr": doc_fpr, "doc_fnr": doc_fnr, "epoch": ep},
+                best_ckpt,
+            )
 
     ck = torch.load(best_ckpt, map_location="cpu", weights_only=False)
     model.load_state_dict(ck["model"])
+    shutil.copy2(best_ckpt, OUT_DIR / f"{target_name}_v22_best.pt")
     out_w16 = OUT_DIR / f"{target_name}_v22_w16.onnx"
     export_info = export_w16_with_xnnpack_audit(model, img_size, dual_head, out_w16)
     metrics = {
@@ -471,6 +544,9 @@ def train_one(
         "neg_fp": round(ck["neg_fp"], 5),
         "export": export_info,
     }
+    if dual_head:
+        metrics["doc_fpr"] = round(ck.get("doc_fpr", 0.0), 5)
+        metrics["doc_fnr"] = round(ck.get("doc_fnr", 0.0), 5)
     (OUT_DIR / f"{target_name}_v22_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     print(f"  DONE {target_name}: bestIoU={metrics['val_iou']} negFP={metrics['neg_fp']} -> {out_w16} ({export_info['w16_mb']} MB)")
 
@@ -479,10 +555,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", choices=["live256", "stage2_512", "both"], default="both")
     ap.add_argument("--stage2-encoder", default="mobilenetv4_conv_medium.e500_r256_in1k")
-    ap.add_argument("--epochs", type=int, default=20)
+    ap.add_argument("--epochs", type=int, default=15)
     ap.add_argument("--batch-size", type=int, default=0)
     ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--cc0-swap-prob", type=float, default=0.45)
+    ap.add_argument("--cc0-swap-prob", type=float, default=0.50)
     ap.add_argument("--stripe-prob", type=float, default=0.08)
     ap.add_argument("--use-kd", action="store_true", default=False)
     ap.add_argument("--seed", type=int, default=42)
