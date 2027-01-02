@@ -114,9 +114,9 @@ class NeuralGridDewarp(
             return null
         }
         val outLong = max(pageW, pageH)
-        val srcLong = max(original.cols(), original.rows())
-        if (outLong > srcLong) {
-            Diag.warn("Dewarp", "output $outLong > source $srcLong; refusing invented pixels")
+        val srcDiag = kotlin.math.ceil(kotlin.math.hypot(original.cols().toDouble(), original.rows().toDouble())).toInt()
+        if (outLong > srcDiag) {
+            Diag.warn("Dewarp", "output $outLong > source diag $srcDiag; refusing invented pixels")
             return null
         }
 

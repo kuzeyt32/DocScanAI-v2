@@ -19,7 +19,7 @@ object PreviewFrameMapping {
     data class Fit(val left: Float, val top: Float, val width: Float, val height: Float)
 
     fun fitCenter(canvasWidth: Float, canvasHeight: Float, frameAspect: Float): Fit {
-        val a = if (frameAspect > 0f) frameAspect else PREVIEW_ASPECT
+        val a = if (frameAspect.isFinite() && frameAspect > 0f) frameAspect else PREVIEW_ASPECT
         return if (a * canvasHeight >= canvasWidth) {
             val w = canvasWidth
             val h = canvasWidth / a
@@ -36,16 +36,17 @@ object PreviewFrameMapping {
         analysisAspect: Float,
         stillAspect: Float = PREVIEW_ASPECT
     ): Pair<Float, Float> {
-        val u = point.x.coerceIn(0f, 1f)
-        val v = point.y.coerceIn(0f, 1f)
-        val a = if (analysisAspect.isFinite() && analysisAspect > 0f) analysisAspect else stillAspect
-        if (abs(a - stillAspect) / stillAspect <= ASPECT_TOLERANCE) return u to v
-        return if (a > stillAspect) {
-            val visible = stillAspect / a
+        val u = if (point.x.isFinite()) point.x.coerceIn(0f, 1f) else 0.5f
+        val v = if (point.y.isFinite()) point.y.coerceIn(0f, 1f) else 0.5f
+        val s = if (stillAspect.isFinite() && stillAspect > 0f) stillAspect else PREVIEW_ASPECT
+        val a = if (analysisAspect.isFinite() && analysisAspect > 0f) analysisAspect else s
+        if (abs(a - s) / s <= ASPECT_TOLERANCE) return u to v
+        return if (a > s) {
+            val visible = s / a
             val top = (1f - visible) / 2f
             u to (top + v * visible)
         } else {
-            val visible = a / stillAspect
+            val visible = a / s
             val left = (1f - visible) / 2f
             (left + u * visible) to v
         }

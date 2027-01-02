@@ -139,16 +139,25 @@ class PerspectiveDewarpProcessor(
             com.docscanai.v2.detection.QuadGeometry.Vec2(bl.x, bl.y)
         )
         if (!com.docscanai.v2.detection.QuadGeometry.isConvexQuad(vecs)) return null
+        val cwVecs = if (com.docscanai.v2.detection.QuadGeometry.signedArea(vecs.toList()) < 0.0) {
+            com.docscanai.v2.detection.QuadGeometry.orderQuadCw(vecs)
+        } else {
+            vecs
+        }
+        val cwTl = CvPoint(cwVecs[0].x, cwVecs[0].y)
+        val cwTr = CvPoint(cwVecs[1].x, cwVecs[1].y)
+        val cwBr = CvPoint(cwVecs[2].x, cwVecs[2].y)
+        val cwBl = CvPoint(cwVecs[3].x, cwVecs[3].y)
 
         val clampedQuad = Quad(
-            topLeft = Point(tl.x.toFloat(), tl.y.toFloat()),
-            topRight = Point(tr.x.toFloat(), tr.y.toFloat()),
-            bottomRight = Point(br.x.toFloat(), br.y.toFloat()),
-            bottomLeft = Point(bl.x.toFloat(), bl.y.toFloat())
+            topLeft = Point(cwTl.x.toFloat(), cwTl.y.toFloat()),
+            topRight = Point(cwTr.x.toFloat(), cwTr.y.toFloat()),
+            bottomRight = Point(cwBr.x.toFloat(), cwBr.y.toFloat()),
+            bottomLeft = Point(cwBl.x.toFloat(), cwBl.y.toFloat())
         )
         val (outW, outH) = estimateRectDimensions(clampedQuad, srcW, srcH, maxLongEdge)
 
-        val srcM = MatOfPoint2f(tl, tr, br, bl)
+        val srcM = MatOfPoint2f(cwTl, cwTr, cwBr, cwBl)
         val dstM = MatOfPoint2f(
             CvPoint(0.0, 0.0),
             CvPoint(outW - 1.0, 0.0),

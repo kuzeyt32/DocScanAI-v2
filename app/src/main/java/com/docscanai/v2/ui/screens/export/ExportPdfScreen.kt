@@ -40,6 +40,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -98,8 +100,8 @@ fun ExportPdfScreen(
         .collectAsStateWithLifecycle(initialValue = null)
     val pageSizeReady = pageSizeInitialized || savedPageSize != null
     var marginsEnabled by rememberSaveable { mutableStateOf(true) }
-    var quality by rememberSaveable { mutableStateOf(DEFAULT_QUALITY) }
-    var sourceTotalBytes by remember { mutableStateOf(0L) }
+    var quality by rememberSaveable { mutableIntStateOf(DEFAULT_QUALITY) }
+    var sourceTotalBytes by remember { mutableLongStateOf(0L) }
     var estimatedBytes by remember { mutableStateOf<Long?>(null) }
     var estimating by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }

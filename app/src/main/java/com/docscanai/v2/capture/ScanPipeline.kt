@@ -9,6 +9,7 @@ import com.docscanai.v2.data.PageEnhanceSettings
 import com.docscanai.v2.data.PageSagitta
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
+import com.docscanai.v2.data.ScanDocument
 import com.docscanai.v2.data.ScannedPage
 import com.docscanai.v2.detection.PageDetector
 import com.docscanai.v2.detection.QuadProvenance
@@ -19,11 +20,13 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 enum class PipelineStage { IDLE, DETECTING, WARPING, ENHANCING, STORING, DONE, FAILED }
@@ -123,6 +126,8 @@ class ScanPipeline(
             } else {
                 val detection = try {
                     pageDetector.detectWithResult(source)
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (t: Throwable) {
                     Diag.logThrowable("Detect", t)
                     null
@@ -181,6 +186,7 @@ class ScanPipeline(
                 }
             }
 
+            coroutineContext.ensureActive()
             report(PipelineStage.WARPING, onStage)
             val warpStart = System.currentTimeMillis()
             val skipWarp = enhancement.mode == EnhancementMode.UNCUT || !detectedOk
@@ -190,6 +196,8 @@ class ScanPipeline(
                 try {
                     val out = dewarpProcessor.dewarp(current, workingQuad, effectiveSagitta)
                     if (!out.isRecycled) adopt(out)
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (t: Throwable) {
                     Diag.logThrowable("Warp", t)
                 }
@@ -208,17 +216,21 @@ class ScanPipeline(
                 }
             }
 
+            coroutineContext.ensureActive()
             report(PipelineStage.ENHANCING, onStage)
             val enhanceStart = System.currentTimeMillis()
             try {
                 val out = enhancer.enhance(current, enhancement)
                 if (!out.isRecycled) adopt(out)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 Diag.logThrowable("Enhance", t)
             }
             val enhanceMs = System.currentTimeMillis() - enhanceStart
             val enhanced = current
 
+            coroutineContext.ensureActive()
             report(PipelineStage.STORING, onStage)
             val storeStart = System.currentTimeMillis()
             val rawSaved = if (saveRaw) {
@@ -309,11 +321,32 @@ class ScanPipeline(
         runCatching { sessionDir(sessionId).deleteRecursively() }
     }
 
+    /** Returns `doc.sessionId` plus every session directory under `filesDir/scans/` referenced by its pages. */
+    fun referencedSessionIds(doc: ScanDocument): Set<String> {
+        val ids = LinkedHashSet<String>()
+        ids.add(doc.sessionId)
+        val scansRoot = File(context.filesDir, SCANS_DIR).canonicalPath
+        for (page in doc.pages) {
+            for (path in listOfNotNull(page.imageFile, page.rawFile, page.thumbnailFile)) {
+                val parent = runCatching { File(path).parentFile }.getOrNull() ?: continue
+                val grandParent = runCatching { parent.parentFile?.canonicalPath }.getOrNull()
+                if (grandParent == scansRoot) {
+                    ids.add(parent.name)
+                }
+            }
+        }
+        return ids
+    }
+
     fun pruneOrphanSessions(activeSessionId: String) {
+        pruneOrphanSessions(setOf(activeSessionId))
+    }
+
+    fun pruneOrphanSessions(keepSessionIds: Set<String>) {
         runCatching {
             val root = File(context.filesDir, SCANS_DIR)
             root.listFiles()?.forEach { child ->
-                if (child.isDirectory && child.name != activeSessionId) child.deleteRecursively()
+                if (child.isDirectory && child.name !in keepSessionIds) child.deleteRecursively()
             }
         }
     }

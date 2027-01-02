@@ -30,6 +30,12 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
         }
     }
 
+    fun safeNavigate(route: String) {
+        if (navController.currentBackStackEntry?.lifecycle?.currentState == Lifecycle.State.RESUMED) {
+            navController.navigate(route) { launchSingleTop = true }
+        }
+    }
+
     NavHost(navController = navController, startDestination = startDestination) {
         composable(Routes.SPLASH) {
             SplashScreen(
@@ -62,18 +68,18 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
         composable(Routes.CAMERA) {
             CameraScreen(
                 viewModel = sessionViewModel,
-                onOpenReview = { navController.navigate(Routes.REVIEW) },
-                onOpenLibrary = { navController.navigate(Routes.LIBRARY) },
-                onOpenSettings = { navController.navigate(Routes.SETTINGS) }
+                onOpenReview = { safeNavigate(Routes.REVIEW) },
+                onOpenLibrary = { safeNavigate(Routes.LIBRARY) },
+                onOpenSettings = { safeNavigate(Routes.SETTINGS) }
             )
         }
 
         composable(Routes.REVIEW) {
             PageReviewScreen(
                 viewModel = sessionViewModel,
-                onOpenPage = { pageId -> navController.navigate(Routes.viewerPage(pageId)) },
-                onEditPage = { pageId -> navController.navigate(Routes.editPage(pageId)) },
-                onExport = { navController.navigate(Routes.EXPORT) },
+                onOpenPage = { pageId -> safeNavigate(Routes.viewerPage(pageId)) },
+                onEditPage = { pageId -> safeNavigate(Routes.editPage(pageId)) },
+                onExport = { safeNavigate(Routes.EXPORT) },
                 onAddMore = {
                     if (!navController.popBackStack(Routes.CAMERA, inclusive = false)) {
                         navController.navigate(Routes.CAMERA) { launchSingleTop = true }
@@ -90,7 +96,7 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
                 viewModel = sessionViewModel,
                 startPageId = backStackEntry.arguments?.getString(Routes.ARG_PAGE_ID).orEmpty(),
                 onClose = { safePopBackStack() },
-                onEditPage = { pageId -> navController.navigate(Routes.editPage(pageId)) }
+                onEditPage = { pageId -> safeNavigate(Routes.editPage(pageId)) }
             )
         }
 
@@ -116,7 +122,7 @@ fun AppNavHost(startDestination: String = Routes.SPLASH) {
                         launchSingleTop = true
                     }
                 },
-                onOpenLibrary = { navController.navigate(Routes.LIBRARY) }
+                onOpenLibrary = { safeNavigate(Routes.LIBRARY) }
             )
         }
 

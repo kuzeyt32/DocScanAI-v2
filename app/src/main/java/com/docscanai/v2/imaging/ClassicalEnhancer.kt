@@ -264,12 +264,24 @@ class ClassicalEnhancer : Enhancer {
             mPaperS.create(sh, sw, CvType.CV_32FC1)
             mPaperS.put(0, 0, paperArr)
 
+            // Paper-only mean luminance & chroma prior (prevents zero-support black craters/color-cast seams in large photos).
+            var paperSumL = 0.0
+            var paperCnt = 0
+            for (i in 0 until nSmall) {
+                if (paperArr[i] > 0.5f) {
+                    paperSumL += lCloseArr[i].toDouble()
+                    paperCnt++
+                }
+            }
+            val paperMeanL = if (paperCnt > 0) paperSumL / paperCnt.toDouble() else p85Close.toDouble()
+
             // Normalized convolution hole fill across photos/figures.
             val sigF = max(4.0, 0.05 * min(sw, sh))
             Core.multiply(lClose, mPaperS, numF)
             Imgproc.GaussianBlur(numF, numF, Size(0.0, 0.0), sigF)
+            Core.add(numF, Scalar(1e-4 * paperMeanL), numF)
             Imgproc.GaussianBlur(mPaperS, denF, Size(0.0, 0.0), sigF)
-            Core.add(denF, Scalar(1e-5), denF)
+            Core.add(denF, Scalar(1e-4), denF)
             Core.divide(numF, denF, bFill)
 
             val bFillArr = FloatArray(nSmall)
@@ -295,17 +307,36 @@ class ClassicalEnhancer : Enhancer {
             illumBS.get(0, 0, bSArr)
 
             // Spatially varying paper tint (Ba, Bb) estimated strictly on verified paper pixels.
+            val aSArr = FloatArray(nSmall)
+            val bSChromaArr = FloatArray(nSmall)
+            aS.get(0, 0, aSArr)
+            bS.get(0, 0, bSChromaArr)
+            var paperSumA = 0.0
+            var paperSumB = 0.0
+            var paperCntC = 0
+            for (i in 0 until nSmall) {
+                if (paperArr[i] > 0.5f) {
+                    paperSumA += aSArr[i].toDouble()
+                    paperSumB += bSChromaArr[i].toDouble()
+                    paperCntC++
+                }
+            }
+            val paperMeanA = if (paperCntC > 0) paperSumA / paperCntC.toDouble() else 0.0
+            val paperMeanB = if (paperCntC > 0) paperSumB / paperCntC.toDouble() else 0.0
+
             val sigC = max(4.0, 0.06 * min(sw, sh))
             Imgproc.GaussianBlur(mPaperS, denC, Size(0.0, 0.0), sigC)
-            Core.add(denC, Scalar(1e-5), denC)
+            Core.add(denC, Scalar(1e-4), denC)
             Core.multiply(aS, mPaperS, numA)
             Imgproc.GaussianBlur(numA, numA, Size(0.0, 0.0), sigC)
+            Core.add(numA, Scalar(1e-4 * paperMeanA), numA)
             Core.divide(numA, denC, baS)
             Core.max(baS, Scalar(-28.0), baS)
             Core.min(baS, Scalar(28.0), baS)
 
             Core.multiply(bS, mPaperS, numB)
             Imgproc.GaussianBlur(numB, numB, Size(0.0, 0.0), sigC)
+            Core.add(numB, Scalar(1e-4 * paperMeanB), numB)
             Core.divide(numB, denC, bbS)
             Core.max(bbS, Scalar(-28.0), bbS)
             Core.min(bbS, Scalar(28.0), bbS)

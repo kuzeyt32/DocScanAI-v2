@@ -281,4 +281,19 @@ class WarpPolicyTest {
         assertEquals(1f, uLand[gw * gh - 1], 1e-6f)
         assertEquals(1f, vLand[gw * gh - 1], 1e-6f)
     }
+
+    @Test
+    fun minJacobian_detectsOuterBorderFoldMissedByInteriorStride() {
+        val w = 256
+        val h = 256
+        val mapX = FloatArray(w * h) { idx -> (idx % w).toFloat() }
+        val mapY = FloatArray(w * h) { idx -> (idx / w).toFloat() }
+        assertTrue(WarpPolicy.minJacobian(mapX, mapY, w, h) > 0.99)
+
+        // Introduce a narrow 2-px horizontal inversion strictly at the left border (x = 0..1).
+        mapX[0] = 5f
+        mapX[1] = 1f
+        val det = WarpPolicy.minJacobian(mapX, mapY, w, h)
+        assertTrue("Expected negative Jacobian on border fold, got $det", det < 0.0)
+    }
 }

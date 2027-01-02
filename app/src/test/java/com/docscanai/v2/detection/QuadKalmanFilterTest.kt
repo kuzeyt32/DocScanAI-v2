@@ -150,4 +150,15 @@ class QuadKalmanFilterTest {
             }
         }
     }
+
+    @Test
+    fun nanConfidenceAndOutOfBoundsSnap_stayFiniteAndClamped() {
+        val kf = QuadKalmanFilter()
+        val oob = rectQuad(-0.1f, -0.05f, 1.15f, 1.08f)
+        val first = kf.update(oob, timestampMs = 0L, confidence = Float.NaN)!!
+        assertTrue(first.points.all { it.x in 0f..1f && it.y in 0f..1f && it.x.isFinite() && it.y.isFinite() })
+
+        val next = kf.update(rectQuad(0.05f, 0.05f, 0.95f, 0.95f), timestampMs = 33L, confidence = Float.NaN)!!
+        assertTrue(next.points.all { it.x in 0f..1f && it.y in 0f..1f && it.x.isFinite() && it.y.isFinite() })
+    }
 }

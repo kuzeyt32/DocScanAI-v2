@@ -69,4 +69,19 @@ class PreviewAlignmentTest {
         assertEquals(1080f, fit.width, 1e-3f)
         assertEquals(1440f, fit.height, 1e-3f)
     }
+
+    @Test
+    fun invalidAspectsAndNonFinitePoints_doNotProduceNaNOrZeroHeight() {
+        val fitInf = PreviewFrameMapping.fitCenter(canvasW, canvasH, Float.POSITIVE_INFINITY)
+        assertTrue(fitInf.height > 0f && fitInf.height.isFinite())
+        assertTrue(fitInf.width > 0f && fitInf.width.isFinite())
+
+        val (nx, ny) = PreviewFrameMapping.analysisToStillNormalized(
+            Point(Float.NaN, Float.POSITIVE_INFINITY),
+            analysisAspect = Float.NaN,
+            stillAspect = 0f
+        )
+        assertTrue(nx.isFinite() && nx in 0f..1f)
+        assertTrue(ny.isFinite() && ny in 0f..1f)
+    }
 }

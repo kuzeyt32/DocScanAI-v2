@@ -201,13 +201,14 @@ fun PageViewerContent(
             currentPage?.imageFile,
             currentPage?.rotationDegrees
         ) { zoomed = false }
-        val rawAvailable by produceState(initialValue = false, key1 = currentPage?.rawFile) {
-            value = withContext(Dispatchers.IO) {
+        var rawAvailable by remember(currentPage?.rawFile) { mutableStateOf<Boolean?>(null) }
+        LaunchedEffect(currentPage?.rawFile) {
+            rawAvailable = withContext(Dispatchers.IO) {
                 currentPage?.rawFile?.let { File(it).exists() } == true
             }
         }
         LaunchedEffect(pagerState.currentPage, rawAvailable) {
-            if (!rawAvailable && showRaw) showRaw = false
+            if (rawAvailable == false && showRaw) showRaw = false
         }
 
         Box(modifier = Modifier.fillMaxSize()) {
@@ -266,7 +267,7 @@ fun PageViewerContent(
                         Text("Crop / Edit", color = Color.White)
                     }
                 }
-                if (rawAvailable) {
+                if (rawAvailable == true) {
                     TextButton(
                         onClick = { showRaw = !showRaw },
                         modifier = Modifier.testTag(ViewerTags.RAW_TOGGLE)
@@ -486,7 +487,7 @@ private fun ZoomableImageView(
 
     // Keyed on page + imagePath + rotation so preview->detail swaps preserve zoom while
     // page changes or Processed/Original toggles reset zoom and scaleState cleanly together.
-    var scale by remember(resetKey) { mutableStateOf(MIN_SCALE) }
+    var scale by remember(resetKey) { mutableFloatStateOf(MIN_SCALE) }
     var offset by remember(resetKey) { mutableStateOf(Offset.Zero) }
 
     /** Clamps a translation so the (scaled) image always overlaps the viewport. */

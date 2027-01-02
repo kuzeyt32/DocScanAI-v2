@@ -44,6 +44,12 @@ internal object ModelDownloadProgressBus {
     fun update(status: ModelStatus) {
         _statuses.update { it + (status.modelId to status) }
     }
+
+    fun clearInFlight() {
+        _statuses.update { current ->
+            current.filterValues { it.state != ModelState.DOWNLOADING && it.state != ModelState.VERIFYING }
+        }
+    }
 }
 
 /**
@@ -159,6 +165,7 @@ class ModelDownloadManager(
 
     fun cancelDownload() {
         WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+        ModelDownloadProgressBus.clearInFlight()
     }
 
     fun modelDir(spec: ModelSpec): File =

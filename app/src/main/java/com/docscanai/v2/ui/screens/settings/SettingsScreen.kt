@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -43,9 +44,12 @@ import com.docscanai.v2.core.di.ServiceLocator
 import com.docscanai.v2.core.util.Diag
 import com.docscanai.v2.data.PageSize
 import com.docscanai.v2.data.TrainingVault
+import com.docscanai.v2.models.ModelRegistry
+import com.docscanai.v2.models.ModelState
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -62,6 +66,14 @@ fun SettingsScreen(onBack: () -> Unit) {
     val alphaDiag by repo.alphaDiagnosticsEnabled.collectAsStateWithLifecycle(initialValue = false)
     val stage2Xnnpack by repo.stage2UseXnnpack.collectAsStateWithLifecycle(initialValue = ServiceLocator.stage2UseXnnpack)
     val vaultEnabled by repo.trainingVaultEnabled.collectAsStateWithLifecycle(initialValue = ServiceLocator.trainingVaultEnabled)
+    val modelStatuses by ServiceLocator.modelDownloadManager.statuses.collectAsStateWithLifecycle()
+    val uvDocStatus = modelStatuses[ModelRegistry.ID_M2_DEWARP_GRID]
+    var uvDocAvailable by remember { mutableStateOf(true) }
+    LaunchedEffect(uvDocStatus?.state) {
+        uvDocAvailable = withContext(Dispatchers.IO) {
+            ServiceLocator.modelDownloadManager.isModelAvailable(ModelRegistry.ID_M2_DEWARP_GRID)
+        }
+    }
 
     var vaultCount by remember { mutableIntStateOf(0) }
     var vaultBytes by remember { mutableLongStateOf(0L) }
@@ -126,6 +138,22 @@ fun SettingsScreen(onBack: () -> Unit) {
                 }
             )
 
+            if (!uvDocAvailable) {
+                val downloading = uvDocStatus?.state == ModelState.DOWNLOADING || uvDocStatus?.state == ModelState.VERIFYING
+                OutlinedButton(
+                    onClick = {
+                        ServiceLocator.modelDownloadManager.enqueueDownload(
+                            listOf(ModelRegistry.ID_M2_DEWARP_GRID),
+                            replace = true
+                        )
+                    },
+                    enabled = !downloading,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (downloading) "Downloading book dewarp model…" else "Download book dewarp model (~31 MB)")
+                }
+            }
+
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Default PDF page size", style = MaterialTheme.typography.titleSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -165,10 +193,10 @@ fun SettingsScreen(onBack: () -> Unit) {
                     subtitle = "Off = plain CPU EP (recommended for ConvNeXt). Toggle to benchmark against XNNPACK on next capture.",
                     checked = stage2Xnnpack,
                     onCheckedChange = { next ->
-                        ServiceLocator.stage2UseXnnpack = next
                         scope.launch {
-                            withContext(Dispatchers.IO) { ServiceLocator.reloadStage2Model() }
-                            runCatching { repo.setStage2UseXnnpack(next) }
+                            withContext(NonCancellable) {
+                                runCatching { repo.setStage2UseXnnpack(next) }
+                            }
                         }
                     }
                 )

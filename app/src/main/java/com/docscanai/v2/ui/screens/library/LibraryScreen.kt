@@ -40,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -91,7 +92,7 @@ fun LibraryScreen(onBack: () -> Unit) {
 
     var items by remember { mutableStateOf<List<ExportedPdf>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
-    var reloadKey by remember { mutableStateOf(0) }
+    var reloadKey by remember { mutableIntStateOf(0) }
     var pendingDelete by remember { mutableStateOf<ExportedPdf?>(null) }
 
     // Refresh on initial open and every resume via ON_RESUME (avoids duplicate initial query).
@@ -303,8 +304,9 @@ private fun queryExportedPdfs(context: Context): List<ExportedPdf> {
         val authority = "${context.packageName}.fileprovider"
         privateDir.listFiles { f -> f.isFile && f.extension.equals("pdf", ignoreCase = true) && f.length() > 0L }
             ?.forEach { file ->
-                val uri = runCatching { FileProvider.getUriForFile(context, authority, file) }.getOrNull()
-                    ?: Uri.fromFile(file)
+                val uri = runCatching { FileProvider.getUriForFile(context, authority, file) }
+                    .onFailure { Diag.warn("Library", "FileProvider URI failed for ${file.name}: ${it.message}") }
+                    .getOrNull() ?: return@forEach
                 out.add(
                     ExportedPdf(
                         uri = uri,

@@ -331,12 +331,21 @@ object PagePlausibility {
 
                 Imgproc.adaptiveThreshold(roiGray, ink, 255.0, Imgproc.ADAPTIVE_THRESH_MEAN_C, Imgproc.THRESH_BINARY_INV, ADAPT_BLOCK, ADAPT_C)
                 Core.reduce(ink, profileMat, 1, Core.REDUCE_SUM, CvType.CV_32S)
-                val sums = IntArray(rows)
-                profileMat.get(0, 0, sums)
-                val profile = DoubleArray(rows) { sums[it] / 255.0 }
+                val hSums = IntArray(rows)
+                profileMat.get(0, 0, hSums)
+                val hProfile = DoubleArray(rows) { hSums[it] / 255.0 }
+                val colProfileMat = Mat()
+                val vProfile = try {
+                    Core.reduce(ink, colProfileMat, 0, Core.REDUCE_SUM, CvType.CV_32S)
+                    val vSums = IntArray(cols)
+                    colProfileMat.get(0, 0, vSums)
+                    DoubleArray(cols) { vSums[it] / 255.0 }
+                } finally {
+                    colProfileMat.release()
+                }
                 val boxes = collectGlyphs(ink, labels, stats, centroids)
-                val text = textStructureScore(profile, boxes.size)
-                val coh = lineCoherence(boxes, pw)
+                val text = max(textStructureScore(hProfile, boxes.size), textStructureScore(vProfile, boxes.size))
+                val coh = max(lineCoherenceAxis(boxes, cols, horizontal = true), lineCoherenceAxis(boxes, rows, horizontal = false))
                 return Content(paper, text, edge, coh)
             } finally {
                 profileMat.release(); centroids.release(); stats.release()
@@ -364,36 +373,42 @@ object PagePlausibility {
         return out
     }
 
-    private fun lineCoherence(boxes: List<GlyphBox>, pageW: Int): Double {
-        if (boxes.size < LINE_MIN_GLYPHS || pageW <= 0) return 0.0
-        val medianH = median(boxes.map { it.h.toDouble() }).coerceAtLeast(1.0)
-        val sorted = boxes.sortedBy { it.cy }
+    private fun lineCoherenceAxis(boxes: List<GlyphBox>, spanDenom: Int, horizontal: Boolean): Double {
+        if (boxes.size < LINE_MIN_GLYPHS || spanDenom <= 0) return 0.0
+        val thick: (GlyphBox) -> Double = if (horizontal) ({ it.h.toDouble() }) else ({ it.w.toDouble() })
+        val cross: (GlyphBox) -> Double = if (horizontal) ({ it.cy }) else ({ it.x + it.w / 2.0 })
+        val alongStart: (GlyphBox) -> Double = if (horizontal) ({ it.x.toDouble() }) else ({ it.y.toDouble() })
+        val alongEnd: (GlyphBox) -> Double = if (horizontal) ({ (it.x + it.w).toDouble() }) else ({ (it.y + it.h).toDouble() })
+
+        val medianT = median(boxes.map(thick)).coerceAtLeast(1.0)
+        val sorted = boxes.sortedBy(cross)
         val lines = ArrayList<MutableList<GlyphBox>>()
         var current = ArrayList<GlyphBox>()
-        var sumCy = 0.0
+        var sumCross = 0.0
         for (box in sorted) {
-            val centre = if (current.isEmpty()) box.cy else sumCy / current.size
-            if (current.isNotEmpty() && abs(box.cy - centre) > LINE_CENTRE_TOL * medianH) {
-                lines.add(current); current = ArrayList(); sumCy = 0.0
+            val c = cross(box)
+            val centre = if (current.isEmpty()) c else sumCross / current.size
+            if (current.isNotEmpty() && abs(c - centre) > LINE_CENTRE_TOL * medianT) {
+                lines.add(current); current = ArrayList(); sumCross = 0.0
             }
-            current.add(box); sumCy += box.cy
+            current.add(box); sumCross += c
         }
         if (current.isNotEmpty()) lines.add(current)
 
         val scored = ArrayList<DoubleArray>()
         for (line in lines) {
             if (line.size < LINE_MIN_GLYPHS_PER_LINE) continue
-            val heights = line.map { it.h.toDouble() }
-            val meanH = heights.average()
-            if (meanH < 1.0) continue
-            val hUni = (1.0 - (stdDev(heights, meanH) / meanH) / LINE_HEIGHT_CV_MAX).coerceIn(0.0, 1.0)
-            val centres = line.map { it.cy }
-            val meanCy = centres.average()
-            val baseScore = (1.0 - (stdDev(centres, meanCy) / meanH) / LINE_BASELINE_SPREAD_MAX).coerceIn(0.0, 1.0)
-            val span = (line.maxOf { (it.x + it.w).toDouble() } - line.minOf { it.x.toDouble() }) / pageW
+            val thicks = line.map(thick)
+            val meanT = thicks.average()
+            if (meanT < 1.0) continue
+            val hUni = (1.0 - (stdDev(thicks, meanT) / meanT) / LINE_HEIGHT_CV_MAX).coerceIn(0.0, 1.0)
+            val centres = line.map(cross)
+            val meanC = centres.average()
+            val baseScore = (1.0 - (stdDev(centres, meanC) / meanT) / LINE_BASELINE_SPREAD_MAX).coerceIn(0.0, 1.0)
+            val span = (line.maxOf(alongEnd) - line.minOf(alongStart)) / spanDenom
             val spanScore = ((span - LINE_SPAN_LO) / (LINE_SPAN_HI - LINE_SPAN_LO)).coerceIn(0.0, 1.0)
             val sc = 0.45 * hUni + 0.30 * baseScore + 0.25 * spanScore
-            if (sc >= LINE_MIN_SCORE) scored.add(doubleArrayOf(sc, meanCy, span))
+            if (sc >= LINE_MIN_SCORE) scored.add(doubleArrayOf(sc, meanC, span))
         }
         if (scored.isEmpty()) return 0.0
         val best = scored.sortedByDescending { it[0] }.take(LINE_COUNT_TARGET)

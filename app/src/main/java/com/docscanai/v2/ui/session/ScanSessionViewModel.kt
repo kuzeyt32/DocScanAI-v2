@@ -77,7 +77,7 @@ class ScanSessionViewModel(
         viewModelScope.launch {
             repository.restore()
             withContext(Dispatchers.IO) {
-                runCatching { pipeline.pruneOrphanSessions(repository.document.value.sessionId) }
+                runCatching { pipeline.pruneOrphanSessions(pipeline.referencedSessionIds(repository.document.value)) }
                 runCatching {
                     val spool = ServiceLocator.captureSpoolDir
                     val cutoff = System.currentTimeMillis() - STALE_SPOOL_AGE_MS
@@ -534,7 +534,7 @@ class ScanSessionViewModel(
     }
 
     fun clear() {
-        val oldSessionId = repository.document.value.sessionId
+        val sessionIdsToDelete = pipeline.referencedSessionIds(repository.document.value)
         val toCancel = synchronized(activeCaptureJobs) { activeCaptureJobs.toList() }
         toCancel.forEach { it.cancel() }
         repository.clear()
@@ -542,7 +542,9 @@ class ScanSessionViewModel(
         viewModelScope.launch {
             repository.persist()
             captureQueueMutex.withLock {
-                withContext(Dispatchers.IO) { pipeline.deleteSession(oldSessionId) }
+                withContext(Dispatchers.IO) {
+                    sessionIdsToDelete.forEach { id -> pipeline.deleteSession(id) }
+                }
             }
         }
     }

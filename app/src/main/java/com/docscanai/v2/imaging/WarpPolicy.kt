@@ -206,31 +206,36 @@ object WarpPolicy {
     }
 
     /**
-     * Minimum Jacobian determinant of the sampling map (sampled on interior nodes).
-     * Non-positive values indicate a fold/inversion and cause the caller to fall back.
+     * Minimum local Jacobian determinant of the sampling map (1-px forward differences sampled
+     * on a stride grid that includes all 4 borders). Non-positive values indicate a fold/inversion
+     * or collapsed edge strip and cause the caller to fall back.
      */
     fun minJacobian(mapX: FloatArray, mapY: FloatArray, pageW: Int, pageH: Int): Double {
         if (pageW < 3 || pageH < 3) return 1.0
         val count = pageW * pageH
         if (mapX.size < count || mapY.size < count) return Double.NaN
         val stride = max(1, min(pageW, pageH) / 64)
+        val maxY = pageH - 2
+        val maxX = pageW - 2
         var minDet = Double.POSITIVE_INFINITY
-        var y = stride
-        while (y < pageH - stride) {
-            var x = stride
-            while (x < pageW - stride) {
-                val i = y * pageW + x
-                val inv = 1.0 / (2.0 * stride)
-                val dxx = (mapX[i + stride] - mapX[i - stride]) * inv
-                val dxy = (mapX[i + stride * pageW] - mapX[i - stride * pageW]) * inv
-                val dyx = (mapY[i + stride] - mapY[i - stride]) * inv
-                val dyy = (mapY[i + stride * pageW] - mapY[i - stride * pageW]) * inv
+        var y = 0
+        while (true) {
+            val rowOff = y * pageW
+            var x = 0
+            while (true) {
+                val i = rowOff + x
+                val dxx = mapX[i + 1].toDouble() - mapX[i].toDouble()
+                val dxy = mapX[i + pageW].toDouble() - mapX[i].toDouble()
+                val dyx = mapY[i + 1].toDouble() - mapY[i].toDouble()
+                val dyy = mapY[i + pageW].toDouble() - mapY[i].toDouble()
                 val det = dxx * dyy - dxy * dyx
                 if (!det.isFinite()) return Double.NaN
                 if (det < minDet) minDet = det
-                x += stride
+                if (x >= maxX) break
+                x = min(x + stride, maxX)
             }
-            y += stride
+            if (y >= maxY) break
+            y = min(y + stride, maxY)
         }
         return if (minDet.isFinite()) minDet else Double.NaN
     }

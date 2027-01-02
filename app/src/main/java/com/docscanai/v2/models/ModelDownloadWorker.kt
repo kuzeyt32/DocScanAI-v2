@@ -328,7 +328,9 @@ class ModelDownloadWorker(
         }
     }
 
-    private fun publish(status: ModelStatus) = ModelDownloadProgressBus.update(status)
+    private fun publish(status: ModelStatus) {
+        if (!isStopped) ModelDownloadProgressBus.update(status)
+    }
 
     private enum class Outcome { SUCCESS, RETRY, NOT_CONFIGURED }
 
@@ -407,6 +409,9 @@ internal object OkHttpModelDownloader {
                 }
                 written
             }
+        } catch (io: IOException) {
+            currentCoroutineContext().ensureActive()
+            throw io
         } finally {
             cancelHandle.dispose()
         }

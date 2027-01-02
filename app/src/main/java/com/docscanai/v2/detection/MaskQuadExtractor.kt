@@ -63,37 +63,45 @@ object MaskQuadExtractor {
             (p * 255f).roundToInt().coerceIn(0, 255).toByte()
         }
 
-        val probU8 = Mat(mh, mw, CvType.CV_8UC1)
-        val probSmooth = Mat()
-        val kOpen = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(if (mw >= 512) 5.0 else 3.0, if (mw >= 512) 5.0 else 3.0))
-        val kClose = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
-        val binU8 = Mat()
-        val cleaned = Mat()
+        var probU8: Mat? = null
+        var probSmooth: Mat? = null
+        var kOpen: Mat? = null
+        var kClose: Mat? = null
+        var binU8: Mat? = null
+        var cleaned: Mat? = null
+        var scratchPoly: Mat? = null
         val scoreW = if (mw > SCORE_MAX_EDGE) SCORE_MAX_EDGE else mw
         val scoreH = if (mh > SCORE_MAX_EDGE) SCORE_MAX_EDGE else mh
         val scoreSx = scoreW.toDouble() / mw.toDouble()
         val scoreSy = scoreH.toDouble() / mh.toDouble()
-        val scoreProbsMat = Mat()
-        val scoreProbs: FloatArray = if (scoreW != mw || scoreH != mh) {
-            val fullProbMat = Mat(mh, mw, CvType.CV_32FC1)
-            try {
-                fullProbMat.put(0, 0, probs)
-                Imgproc.resize(fullProbMat, scoreProbsMat, Size(scoreW.toDouble(), scoreH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-                FloatArray(scoreW * scoreH).also { scoreProbsMat.get(0, 0, it) }
-            } finally {
-                fullProbMat.release()
-                scoreProbsMat.release()
-            }
-        } else {
-            probs
-        }
-        val scratchPoly = Mat(scoreH, scoreW, CvType.CV_8UC1)
         val scratchMask = ByteArray(scoreW * scoreH)
         var bestInsideMean = 0.0
         var bestOutsideMean = 0.0
         try {
-            probU8.put(0, 0, probBytes)
-            Imgproc.GaussianBlur(probU8, probSmooth, Size(3.0, 3.0), 0.0)
+            val pU8 = Mat(mh, mw, CvType.CV_8UC1).also { probU8 = it }
+            val pSmooth = Mat().also { probSmooth = it }
+            val ko = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(if (mw >= 512) 5.0 else 3.0, if (mw >= 512) 5.0 else 3.0)).also { kOpen = it }
+            val kc = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0)).also { kClose = it }
+            val bU8 = Mat().also { binU8 = it }
+            val cln = Mat().also { cleaned = it }
+            val scoreProbs: FloatArray = if (scoreW != mw || scoreH != mh) {
+                val fullProbMat = Mat(mh, mw, CvType.CV_32FC1)
+                val scoreProbsMat = Mat()
+                try {
+                    fullProbMat.put(0, 0, probs)
+                    Imgproc.resize(fullProbMat, scoreProbsMat, Size(scoreW.toDouble(), scoreH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                    FloatArray(scoreW * scoreH).also { scoreProbsMat.get(0, 0, it) }
+                } finally {
+                    fullProbMat.release()
+                    scoreProbsMat.release()
+                }
+            } else {
+                probs
+            }
+            val sPoly = Mat(scoreH, scoreW, CvType.CV_8UC1).also { scratchPoly = it }
+
+            pU8.put(0, 0, probBytes)
+            Imgproc.GaussianBlur(pU8, pSmooth, Size(3.0, 3.0), 0.0)
 
             var bestQuadMask: Array<Vec2>? = null
             var bestContourMask: Array<Vec2>? = null
@@ -101,10 +109,10 @@ object MaskQuadExtractor {
 
             val thresholds = if (fastLive) LIVE_THRESHOLDS else CAPTURE_THRESHOLDS
             for (thr in thresholds) {
-                Imgproc.threshold(probSmooth, binU8, thr * 255.0, 255.0, Imgproc.THRESH_BINARY)
-                Imgproc.morphologyEx(binU8, cleaned, Imgproc.MORPH_OPEN, kOpen)
-                Imgproc.morphologyEx(cleaned, cleaned, Imgproc.MORPH_CLOSE, kClose)
-                val contour = biggestContour(cleaned) ?: continue
+                Imgproc.threshold(pSmooth, bU8, thr * 255.0, 255.0, Imgproc.THRESH_BINARY)
+                Imgproc.morphologyEx(bU8, cln, Imgproc.MORPH_OPEN, ko)
+                Imgproc.morphologyEx(cln, cln, Imgproc.MORPH_CLOSE, kc)
+                val contour = biggestContour(cln) ?: continue
                 val hull = convexHullPoints(contour) ?: continue
 
                 val candidates = ArrayList<Array<Vec2>>(4)
@@ -128,7 +136,7 @@ object MaskQuadExtractor {
                     val clamped = clampNearBounds(cand, mw, mh, BOUNDS_MARGIN_FRAC) ?: continue
                     val ordered = QuadGeometry.orderQuadCw(clamped)
                     if (!QuadGeometry.isConvexQuad(ordered)) continue
-                    fillScratchMask(ordered, scoreSx, scoreSy, scratchPoly, scratchMask)
+                    fillScratchMask(ordered, scoreSx, scoreSy, sPoly, scratchMask)
                     val score = QuadGeometry.asymmetricSoftIou(scratchMask, scoreProbs, MIN_AREA_RATIO, FN_PENALTY)
                     if (score > bestScore) {
                         bestScore = score
@@ -142,10 +150,10 @@ object MaskQuadExtractor {
             }
 
             if (bestQuadMask == null) {
-                Imgproc.threshold(probSmooth, binU8, 0.50 * 255.0, 255.0, Imgproc.THRESH_BINARY)
-                Imgproc.morphologyEx(binU8, cleaned, Imgproc.MORPH_OPEN, kOpen)
-                Imgproc.morphologyEx(cleaned, cleaned, Imgproc.MORPH_CLOSE, kClose)
-                val contour = biggestContour(cleaned)
+                Imgproc.threshold(pSmooth, bU8, 0.50 * 255.0, 255.0, Imgproc.THRESH_BINARY)
+                Imgproc.morphologyEx(bU8, cln, Imgproc.MORPH_OPEN, ko)
+                Imgproc.morphologyEx(cln, cln, Imgproc.MORPH_CLOSE, kc)
+                val contour = biggestContour(cln)
                 if (contour != null && contour.size >= 3) {
                     bestQuadMask = minAreaRectClamped(contour, mw, mh)
                     bestContourMask = contour
@@ -162,8 +170,8 @@ object MaskQuadExtractor {
             // Positive anisotropic scaling preserves CW order so vertex indices stay aligned with sagitta.
             val origPts = Array(4) { i ->
                 Vec2(
-                    ((orderedMask[i].x + 0.5) * scaleX).coerceIn(0.0, maxOx),
-                    ((orderedMask[i].y + 0.5) * scaleY).coerceIn(0.0, maxOy)
+                    ((orderedMask[i].x + 0.5) * scaleX - 0.5).coerceIn(0.0, maxOx),
+                    ((orderedMask[i].y + 0.5) * scaleY - 0.5).coerceIn(0.0, maxOy)
                 )
             }
             if (QuadGeometry.polygonArea(origPts) < MIN_AREA_RATIO * origW.toDouble() * origH.toDouble() ||
@@ -177,7 +185,7 @@ object MaskQuadExtractor {
             val (insideMean, outsideMean) = if (bestInsideMean > 0.0) {
                 bestInsideMean to bestOutsideMean
             } else {
-                fillScratchMask(orderedMask, scoreSx, scoreSy, scratchPoly, scratchMask)
+                fillScratchMask(orderedMask, scoreSx, scoreSy, sPoly, scratchMask)
                 maskStatsFromBuffer(scratchMask, scoreProbs)
             }
             return ExtractedQuad(
@@ -192,13 +200,13 @@ object MaskQuadExtractor {
                 sagitta = sagitta
             )
         } finally {
-            scratchPoly.release()
-            probU8.release()
-            probSmooth.release()
-            kOpen.release()
-            kClose.release()
-            binU8.release()
-            cleaned.release()
+            scratchPoly?.release()
+            probU8?.release()
+            probSmooth?.release()
+            kOpen?.release()
+            kClose?.release()
+            binU8?.release()
+            cleaned?.release()
         }
     }
 
@@ -308,8 +316,13 @@ object MaskQuadExtractor {
         outMask: ByteArray
     ) {
         poly.setTo(Scalar(0.0))
+        val maxPx = (poly.cols() - 1).coerceAtLeast(0)
+        val maxPy = (poly.rows() - 1).coerceAtLeast(0)
         val mop = MatOfPoint(*Array(4) { i ->
-            CvPoint((quad[i].x * sx).roundToInt().toDouble(), (quad[i].y * sy).roundToInt().toDouble())
+            CvPoint(
+                ((quad[i].x + 0.5) * sx - 0.5).roundToInt().coerceIn(0, maxPx).toDouble(),
+                ((quad[i].y + 0.5) * sy - 0.5).roundToInt().coerceIn(0, maxPy).toDouble()
+            )
         })
         try {
             Imgproc.fillPoly(poly, listOf(mop), Scalar(1.0))

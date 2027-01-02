@@ -179,13 +179,15 @@ object ServiceLocator {
             }
         }
 
-    /** Closes cached Stage-2 session so next capture reloads with the updated [stage2UseXnnpack] setting. */
+    /** Closes cached Stage-2 session outside [modelLock] so next capture reloads with updated [stage2UseXnnpack]. */
     fun reloadStage2Model() {
-        modelLock.withLock {
-            cachedStage2Model?.let { runCatching { it.close() } }
+        val old = modelLock.withLock {
+            val cur = cachedStage2Model
             cachedStage2Model = null
             lastStage2FailMs.set(0L)
+            cur
         }
+        old?.let { runCatching { it.close() } }
         Diag.log(TAG, "Stage-2 invalidated for reload (stage2UseXnnpack=$stage2UseXnnpack)")
     }
 
@@ -315,14 +317,18 @@ object ServiceLocator {
     /** Frees heavy post-capture ONNX sessions under memory pressure without blocking active loads/UI. */
     fun releaseHeavyModels() {
         if (!modelLock.tryLock()) return
+        val oldStage2: OnnxModel?
+        val oldDewarp: OnnxModel?
         try {
-            cachedStage2Model?.let { runCatching { it.close() } }
+            oldStage2 = cachedStage2Model
             cachedStage2Model = null
-            cachedDewarpGridModel?.let { runCatching { it.close() } }
+            oldDewarp = cachedDewarpGridModel
             cachedDewarpGridModel = null
         } finally {
             modelLock.unlock()
         }
+        oldStage2?.let { runCatching { it.close() } }
+        oldDewarp?.let { runCatching { it.close() } }
         Diag.log(TAG, "Released heavy models (stage2, uvdoc) under memory pressure")
     }
 

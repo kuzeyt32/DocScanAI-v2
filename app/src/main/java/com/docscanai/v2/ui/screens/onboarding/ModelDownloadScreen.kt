@@ -76,11 +76,9 @@ fun ModelDownloadScreen(
     val online = rememberIsOnline()
 
     val stateKey = remember(statuses) { statuses.mapValues { it.value.state } }
-    val available: Map<String, Boolean> by androidx.compose.runtime.produceState(
-        initialValue = emptyMap(),
-        key1 = stateKey
-    ) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    var available by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    LaunchedEffect(stateKey) {
+        available = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             relevantSpecs.associate { it.id to manager.isModelAvailable(it.id) }
         }
     }
@@ -104,13 +102,13 @@ fun ModelDownloadScreen(
     LaunchedEffect(allReady) {
         if (allReady && !navigated) {
             navigated = true
-            settings.setFirstLaunchCompleted(true)
+            runCatching { settings.setFirstLaunchCompleted(true) }
             onContinue()
         }
     }
 
     fun startDownload() {
-        manager.enqueueDownload(relevantSpecs.map { it.id }, replace = anyFailed)
+        manager.enqueueDownload(relevantSpecs.map { it.id }, replace = true)
     }
 
     fun skip() {

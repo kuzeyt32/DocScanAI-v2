@@ -49,7 +49,7 @@ class QuadKalmanFilter(
 
         fun update(mx: Float, my: Float, r: Float, dt: Float) {
             val s = p00 + r
-            if (s <= 1e-9f) return
+            if (!s.isFinite() || s <= 1e-9f) return
             val k0 = p00 / s
             val k1 = p01 / s
 
@@ -126,9 +126,7 @@ class QuadKalmanFilter(
         val pts = validMeasured.points
         val active = corners
         if (active == null) {
-            corners = Array(4) { i -> CornerFilter(pts[i].x, pts[i].y) }
-            lastTimestampMs = timestampMs
-            return validMeasured
+            return snapTo(pts, timestampMs)
         }
 
         val dt = computeDtSeconds(timestampMs)
@@ -137,9 +135,7 @@ class QuadKalmanFilter(
         val iou = AutoCaptureStability.iouOf(predicted, validMeasured)
         if (iou < resetIouThreshold) {
             // Page changed or rotated sharply: snap immediately instead of smearing.
-            corners = Array(4) { i -> CornerFilter(pts[i].x, pts[i].y) }
-            lastTimestampMs = timestampMs
-            return validMeasured
+            return snapTo(pts, timestampMs)
         }
 
         // Match cyclic corner permutation to prevent quad twist/collapse near ~45-deg tilt.
@@ -170,12 +166,11 @@ class QuadKalmanFilter(
             if (j2 > maxCornerJump2) maxCornerJump2 = j2
         }
         if (maxCornerJump2 > 0.25f * 0.25f) {
-            corners = Array(4) { i -> CornerFilter(pts[i].x, pts[i].y) }
-            lastTimestampMs = timestampMs
-            return validMeasured
+            return snapTo(pts, timestampMs)
         }
 
-        val confScale = 1f / confidence.coerceIn(0.3f, 1.0f)
+        val safeConf = if (confidence.isFinite()) confidence.coerceIn(0.3f, 1.0f) else 0.5f
+        val confScale = 1f / safeConf
         val adaptiveR = measurementNoise * confScale * confScale
         for (i in 0 until 4) {
             val m = pts[(i + bestShift) % 4]
@@ -183,6 +178,13 @@ class QuadKalmanFilter(
         }
         lastTimestampMs = timestampMs
         return quadOf(active)
+    }
+
+    private fun snapTo(pts: List<Point>, timestampMs: Long): Quad {
+        val next = Array(4) { i -> CornerFilter(pts[i].x.coerceIn(0f, 1f), pts[i].y.coerceIn(0f, 1f)) }
+        corners = next
+        lastTimestampMs = timestampMs
+        return quadOf(next)
     }
 
     private fun computeDtSeconds(timestampMs: Long): Float {
