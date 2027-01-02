@@ -30,6 +30,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 import augment_hard_cases as aug_hc  # noqa: E402
 import colab_train_v22 as trainer  # noqa: E402
+import fetch_cord_v2_roi as cord_fetch  # noqa: E402
 
 
 def _reference_seg_loss(m_log, y_m, y_d, bce_none, neg_ohem_frac: float = 0.15):
@@ -192,6 +193,25 @@ class TestV222Pipeline(unittest.TestCase):
         loss.backward()
         self.assertTrue(torch.isfinite(student_logits.grad).all().item())
         self.assertGreater(float(student_logits.grad.abs().max().item()), 0.0)
+
+    def test_cord_roi_parser_filters_invalid_and_scales(self) -> None:
+        gt_valid = json.dumps({
+            "meta": {"image_size": {"width": 1000, "height": 1500}},
+            "roi": {"x1": 150, "y1": 100, "x2": 850, "y2": 100, "x3": 850, "y3": 1350, "x4": 150, "y4": 1350},
+        })
+        pts, af = cord_fetch.parse_roi_quad(gt_valid, 500, 750)
+        self.assertIsNotNone(pts)
+        self.assertAlmostEqual(float(af), 0.70 * (1250 / 1500), places=2)
+        self.assertAlmostEqual(float(pts[0, 0]), 75.0, places=1)
+
+        gt_empty = json.dumps({"meta": {"image_size": {"width": 1000, "height": 1000}}, "roi": {}})
+        self.assertEqual(cord_fetch.parse_roi_quad(gt_empty, 500, 500), (None, "empty_roi"))
+
+        gt_full = json.dumps({
+            "meta": {"image_size": {"width": 1000, "height": 1000}},
+            "roi": {"x1": 0, "y1": 0, "x2": 999, "y2": 0, "x3": 999, "y3": 999, "x4": 0, "y4": 999},
+        })
+        self.assertEqual(cord_fetch.parse_roi_quad(gt_full, 500, 500), (None, "full_like"))
 
     def test_denylist_and_uvdoc_manifest_integrity(self) -> None:
         dl = json.loads((REPO_ROOT / "tools" / "v22_denylist.json").read_text(encoding="utf-8"))

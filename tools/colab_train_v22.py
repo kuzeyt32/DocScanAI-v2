@@ -52,6 +52,7 @@ except Exception:
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 import augment_hard_cases as aug_hc  # noqa: E402
+import fetch_cord_v2_roi as cord_fetch  # noqa: E402
 import fetch_uvdoc_from_manifest as uvdoc_fetch  # noqa: E402
 
 DRIVE_ROOT = Path("/content/drive/MyDrive/DocScanAI-v2-private")
@@ -73,6 +74,7 @@ BUCKET_SWAP_PROB = {
     "snru": 0.65,     # mostly swapped off plain white desk
     "sd15": 0.50,     # diversify the 3-4 office tables
     "receipt": 0.55,  # synthetic receipt/PDF placed on real room/rug scenes (narrow/small scales)
+    "cord": 0.45,     # real CC-BY-4.0 CORD-v2 receipts (55% native table/hand, 45% room/rug swap)
     "spiral": 0.25,   # synthetic spiral sliver placed on real room/rug scenes
 }
 
@@ -127,6 +129,18 @@ def collect_pairs_and_textures(
                 cache_tar_path=uv_tar if DRIVE_ROOT.is_dir() else None,
                 workers=16,
             )
+        cord_dir = work_dir / "clean_v22" / "cord_v2_ccby"
+        cord_tar = DRIVE_ROOT / "clean_v22" / "clean_v22_cord_v2_640.tar"
+        if not extract_if_present(cord_tar, cord_dir, work_dir):
+            try:
+                cord_fetch.fetch_cord_v2_roi(
+                    out_dir=cord_dir,
+                    cache_tar_path=cord_tar if DRIVE_ROOT.is_dir() else None,
+                    max_side=640,
+                    mode="parquet",
+                )
+            except Exception as exc:
+                print(f"  [warn] CORD-v2 harvest skipped ({exc})")
         extract_if_present(DRIVE_ROOT / "commercial_data_640.tar", work_dir / "commercial_data_640", work_dir)
 
     excluded_buckets, exclude_files = load_denylist()
@@ -209,8 +223,9 @@ def collect_pairs_and_textures(
         print(f"  [-] {label:40s}: {len(items):5d} unique (deny={skipped_n:4d}, x{repeat:2d}, tag={tag})")
         return len(items)
 
-    # Core v2.2.2 diverse real positives (UVDoc colored covers/magazines + owner real + trimmed notebooks)
+    # Core v2.2.3 diverse real positives (UVDoc colored covers + CORD-v2 real receipts + owner + trimmed notebooks)
     add_pos_folder(work_dir / "clean_v22" / "uvdoc_ccby", "uvdoc_ccby", "uvdoc_ccby (CC-BY-4.0)", tag="uvdoc", repeat=2, is_real=True)
+    add_pos_folder(work_dir / "clean_v22" / "cord_v2_ccby", "cord_v2_ccby", "cord_v2_ccby (CC-BY-4.0)", tag="cord", repeat=4, is_real=True)
     add_pos_folder(work_dir / "clean_v22" / "owner_real", "owner_real", "owner_real (v2.2)", tag="owner", repeat=14, is_real=True)
     add_pos_folder(work_dir / "clean_v22" / "school_notebooks_RU", "school_notebooks_RU", "school_notebooks_RU (MIT)", tag="snru", repeat=1, is_real=True, max_items=450)
 
@@ -697,12 +712,12 @@ def make_dataset(
                     msk = (m_raw > 127).astype(np.uint8) * 255
 
                 if will_swap and m_raw is not None:
-                    if tag in ("uvdoc", "receipt", "spiral"):
+                    if tag in ("uvdoc", "receipt", "spiral", "cord"):
                         bg = self._decode_scene_bg(rng)
                         if bg is not None:
-                            if tag == "receipt":
-                                sc_rng = (0.24, 0.92) if rng.random() < 0.85 else (1.0, 1.0)
-                                ar_jit = 0.30
+                            if tag in ("receipt", "cord"):
+                                sc_rng = (0.20, 0.92) if rng.random() < 0.85 else (1.0, 1.0)
+                                ar_jit = 0.30 if tag == "receipt" else 0.20
                             else:
                                 sc_rng = (0.26, 0.98) if rng.random() < 0.75 else (1.0, 1.0)
                                 ar_jit = 0.15 if tag == "spiral" else 0.0
