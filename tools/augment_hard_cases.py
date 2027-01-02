@@ -189,11 +189,12 @@ def _scale_and_place_foreground(
     mask_u8: np.ndarray,
     rng: random.Random,
     scale_range: tuple[float, float],
+    aspect_jitter: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Crops tightly around mask, applies subtle 3D projective tilt (+-5% corners) and random
-    rotation (-18..18 deg), scales so max side equals clamp(s, 0.32, 0.96) * max(h, w),
-    and places at a random valid offset inside the canvas.
+    rotation (-18..18 deg), optional aspect-ratio squeeze (narrow receipts), scales so max
+    side equals clamp(s, 0.18, 0.96) * max(h, w), and places at a random valid offset.
     """
     h, w = img_bgr.shape[:2]
     fg_bin = (mask_u8 > 127).astype(np.uint8)
@@ -244,11 +245,17 @@ def _scale_and_place_foreground(
     rot_mk = rot_mk[int(rys.min()) : int(rys.max()) + 1, int(rxs.min()) : int(rxs.max()) + 1]
     rh, rw = rot_mk.shape[:2]
 
-    s = max(0.32, min(0.96, rng.uniform(scale_range[0], scale_range[1])))
+    s = max(0.18, min(0.96, rng.uniform(scale_range[0], scale_range[1])))
     target_max = s * float(max(h, w))
     fit_sc = min(target_max / float(max(rh, rw)), 0.96 * w / float(rw), 0.96 * h / float(rh))
     tw = max(12, int(round(rw * fit_sc)))
     th = max(12, int(round(rh * fit_sc)))
+    if aspect_jitter > 0.0 and rng.random() < 0.55:
+        squeeze = rng.uniform(max(0.42, 1.0 - aspect_jitter), 1.0)
+        if rw <= rh:
+            tw = max(12, int(round(tw * squeeze)))
+        else:
+            th = max(12, int(round(th * squeeze)))
     interp = cv2.INTER_AREA if fit_sc < 1.0 else cv2.INTER_LINEAR
     sc_im = cv2.resize(rot_im, (tw, th), interpolation=interp)
     sc_mk = (cv2.resize(rot_mk, (tw, th), interpolation=cv2.INTER_NEAREST) > 0).astype(np.uint8)
@@ -399,16 +406,20 @@ def composite_on_background(
     is_scene_bg: bool = False,
     scale_range: tuple[float, float] = (1.0, 1.0),
     unified_camera: bool = True,
+    aspect_jitter: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Replaces background outside `mask_u8` with either a warped CC0 texture (`is_scene_bg=False`)
     or a natural aspect-preserving crop of a real room/carpet scene (`is_scene_bg=True`), with
-    optional random foreground scaling/3D tilt (`scale_range`), 1px halo erosion, Lab color
-    harmonization, soft contact shadow, feathered edge alpha, and shared camera sensor pipeline.
+    optional random foreground scaling/3D tilt (`scale_range`), aspect squeeze (`aspect_jitter`),
+    1px halo erosion, Lab color harmonization, soft contact shadow, feathered edge alpha, and
+    shared camera sensor pipeline.
     """
     h, w = img_bgr.shape[:2]
     if scale_range[0] < 0.98:
-        fg_src, fg_bin = _scale_and_place_foreground(img_bgr, mask_u8, rng, scale_range)
+        fg_src, fg_bin = _scale_and_place_foreground(
+            img_bgr, mask_u8, rng, scale_range, aspect_jitter=aspect_jitter
+        )
     else:
         fg_src = img_bgr
         fg_bin = (mask_u8 > 127).astype(np.uint8)

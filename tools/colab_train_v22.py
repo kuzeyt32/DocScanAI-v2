@@ -72,7 +72,7 @@ BUCKET_SWAP_PROB = {
     "owner": 0.55,    # 45% native owner camera, 55% room/rug/CC0 swap
     "snru": 0.65,     # mostly swapped off plain white desk
     "sd15": 0.50,     # diversify the 3-4 office tables
-    "receipt": 0.25,  # synthetic receipt/PDF placed on real room/rug scenes
+    "receipt": 0.55,  # synthetic receipt/PDF placed on real room/rug scenes (narrow/small scales)
     "spiral": 0.25,   # synthetic spiral sliver placed on real room/rug scenes
 }
 
@@ -478,6 +478,7 @@ def compute_seg_loss(
     bce_none,
     neg_ohem_frac: float = 0.15,
     boundary_weight: float = 1.5,
+    neg_weight: float = 1.0,
 ):
     """
     Branchless, zero-sync positives-only Dice + boundary-aware BCE plus negative top-15% hard-pixel
@@ -516,7 +517,7 @@ def compute_seg_loss(
     hard_bce = bce_flat.topk(k, dim=1).values.mean(dim=1)
     neg_loss = 0.5 * bce_mean + 0.5 * hard_bce
 
-    return (pos_f * pos_loss + neg_f * neg_loss).mean()
+    return (pos_f * pos_loss + (neg_weight * neg_f) * neg_loss).mean()
 
 
 def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16: Path) -> dict:
@@ -643,7 +644,7 @@ def make_dataset(
 
             swap_p = BUCKET_SWAP_PROB.get(tag, 0.30) if (self.is_train and mp is not None) else 0.0
             will_swap = (mp is not None) and self.is_train and (rng.random() < swap_p)
-            will_desk_blob = (mp is None) and self.is_train and (tag == "desk_neg") and cc0_textures_ram and (rng.random() < 0.35)
+            will_desk_blob = (mp is None) and self.is_train and (tag == "desk_neg") and cc0_textures_ram and (rng.random() < 0.55)
 
             # Decode full 640px frame to match Android RgbTensorPrep.kt resize parity & avoid double-aliasing masks.
             bgr = cv2.imread(str(ip), cv2.IMREAD_COLOR)
@@ -669,13 +670,20 @@ def make_dataset(
                     if tag in ("uvdoc", "receipt", "spiral"):
                         bg = self._decode_scene_bg(rng)
                         if bg is not None:
+                            if tag == "receipt":
+                                sc_rng = (0.24, 0.92) if rng.random() < 0.85 else (1.0, 1.0)
+                                ar_jit = 0.30
+                            else:
+                                sc_rng = (0.26, 0.98) if rng.random() < 0.75 else (1.0, 1.0)
+                                ar_jit = 0.15 if tag == "spiral" else 0.0
                             bgr, msk = aug_hc.composite_on_background(
                                 bgr, msk, bg, rng,
                                 vivid=(rng.random() < 0.25),
                                 add_cast_shadow=(rng.random() < 0.35),
                                 is_scene_bg=True,
-                                scale_range=(0.38, 0.98) if rng.random() < 0.70 else (1.0, 1.0),
+                                scale_range=sc_rng,
                                 unified_camera=True,
+                                aspect_jitter=ar_jit,
                             )
                     else:
                         use_scene = bool(scene_jpegs_ram) and (rng.random() < 0.58 or not cc0_textures_ram)
@@ -687,7 +695,7 @@ def make_dataset(
                                     vivid=(rng.random() < 0.30),
                                     add_cast_shadow=(rng.random() < 0.35),
                                     is_scene_bg=True,
-                                    scale_range=(0.38, 0.98) if rng.random() < 0.65 else (1.0, 1.0),
+                                    scale_range=(0.28, 0.98) if rng.random() < 0.70 else (1.0, 1.0),
                                     unified_camera=True,
                                 )
                         elif cc0_textures_ram:
@@ -697,7 +705,7 @@ def make_dataset(
                                 vivid=(rng.random() < 0.50),
                                 add_cast_shadow=(rng.random() < 0.35),
                                 is_scene_bg=False,
-                                scale_range=(0.42, 0.98) if rng.random() < 0.50 else (1.0, 1.0),
+                                scale_range=(0.32, 0.98) if rng.random() < 0.55 else (1.0, 1.0),
                                 unified_camera=True,
                             )
 
@@ -758,9 +766,13 @@ def train_one(
             batch_size = 32 if img_size == 256 else 16
         num_workers = min(8, os.cpu_count() or 4)
 
+    run_tag = str(getattr(args, "run_tag", "v223")).strip() or "v223"
+    neg_ohem_frac = float(getattr(args, "neg_ohem_frac", 0.10))
+    req_neg_w = float(getattr(args, "neg_weight", -1.0))
+    neg_weight = req_neg_w if req_neg_w >= 0.0 else (0.85 if dual_head else 0.65)
     print(
-        f"\n==================== TRAIN v2.2.2 {target_name} ({encoder_name}, {img_size}px, "
-        f"bs={batch_size}, nw={num_workers}, ep={args.epochs}, dev={device}) ===================="
+        f"\n==================== TRAIN {run_tag} {target_name} ({encoder_name}, {img_size}px, "
+        f"bs={batch_size}, nw={num_workers}, ep={args.epochs}, negW={neg_weight:.2f}, ohem={neg_ohem_frac:.2f}, dev={device}) ===================="
     )
 
     train_ds = make_dataset(train_pairs, img_size, True, cc0_textures_ram, scene_jpegs_ram, args.stripe_prob)
@@ -823,7 +835,12 @@ def train_one(
             opt.zero_grad(set_to_none=True)
             out = model(x)
             m_log = out[0] if dual_head else out
-            loss = compute_seg_loss(m_log, y_m, y_d, bce_none, boundary_weight=boundary_w)
+            loss = compute_seg_loss(
+                m_log, y_m, y_d, bce_none,
+                neg_ohem_frac=neg_ohem_frac,
+                boundary_weight=boundary_w,
+                neg_weight=neg_weight,
+            )
             if dual_head:
                 loss = loss + 0.35 * bce_doc(out[1], y_d)
             assert torch.isfinite(loss), f"Non-finite loss at dry-run step {step}: {loss}"
@@ -842,10 +859,10 @@ def train_one(
         return
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    last_ckpt = OUT_DIR / f"{target_name}_v222_last.pt"
-    best_ckpt = OUT_DIR / f"{target_name}_v222_best.pt"
-    out_w16 = OUT_DIR / f"{target_name}_v222_w16.onnx"
-    out_metrics = OUT_DIR / f"{target_name}_v222_metrics.json"
+    last_ckpt = OUT_DIR / f"{target_name}_{run_tag}_last.pt"
+    best_ckpt = OUT_DIR / f"{target_name}_{run_tag}_best.pt"
+    out_w16 = OUT_DIR / f"{target_name}_{run_tag}_w16.onnx"
+    out_metrics = OUT_DIR / f"{target_name}_{run_tag}_metrics.json"
 
     def _atomic_torch_save(payload: dict, path: Path) -> None:
         tmp = path.with_suffix(path.suffix + ".tmp")
@@ -934,7 +951,12 @@ def train_one(
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
                 out = train_net(x)
                 m_log = out[0] if dual_head else out
-                loss = compute_seg_loss(m_log, y_m, y_d, bce_none, boundary_weight=boundary_w)
+                loss = compute_seg_loss(
+                m_log, y_m, y_d, bce_none,
+                neg_ohem_frac=neg_ohem_frac,
+                boundary_weight=boundary_w,
+                neg_weight=neg_weight,
+            )
                 if dual_head:
                     loss = loss + 0.35 * bce_doc(out[1].float(), y_d.float())
             scaler.scale(loss).backward()
@@ -982,10 +1004,12 @@ def train_one(
     model_cpu.load_state_dict(ck["model"])
     export_info = export_w16_with_xnnpack_audit(model_cpu, img_size, dual_head, out_w16)
     metrics = {
-        "version": "2.2.2",
+        "version": run_tag,
         "target": target_name,
         "encoder": encoder_name,
         "img_size": img_size,
+        "neg_weight": neg_weight,
+        "neg_ohem_frac": neg_ohem_frac,
         "best_epoch": ck["epoch"],
         "best_used": ck.get("used", "raw"),
         "val_iou": round(ck["val_iou"], 4),
@@ -1009,6 +1033,9 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--stripe-prob", type=float, default=0.08)
     ap.add_argument("--boundary-weight", type=float, default=1.5, help="GPU 5px morphological boundary BCE boost (0 disables)")
+    ap.add_argument("--neg-weight", type=float, default=-1.0, help="Negative seg loss weight (-1 = auto: 0.85 live256 / 0.65 stage2_512)")
+    ap.add_argument("--neg-ohem-frac", type=float, default=0.10, help="Top hard-pixel fraction for negative OHEM BCE")
+    ap.add_argument("--run-tag", default="v223", help="Checkpoint/ONNX version suffix on Drive (prevents overwriting v222)")
     ap.add_argument("--resume", action="store_true", default=False)
     ap.add_argument("--compile", action="store_true", default=False, help="Enable torch.compile on CUDA for faster A100/L4 epochs")
     ap.add_argument("--dry-run", action="store_true", default=False)

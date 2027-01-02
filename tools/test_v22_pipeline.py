@@ -152,6 +152,32 @@ class TestV222Pipeline(unittest.TestCase):
         self.assertEqual(distractor.shape, desk.shape)
         self.assertGreater(float(np.abs(distractor.astype(np.int16) - desk.astype(np.int16)).mean()), 1.0)
 
+        # Verify v2.2.3 small-scale & narrow-receipt aspect_jitter support
+        sm_out, sm_mk = aug_hc.composite_on_background(
+            fg, msk, bg, random.Random(7), scale_range=(0.20, 0.28), aspect_jitter=0.30, is_scene_bg=True
+        )
+        self.assertEqual(sm_out.shape, fg.shape)
+        sm_area = float((sm_mk > 127).mean())
+        self.assertGreater(sm_area, 0.01)
+        self.assertLess(sm_area, 0.20)
+
+    def test_neg_weight_scales_negative_only(self) -> None:
+        bce_none = nn.BCEWithLogitsLoss(reduction="none")
+        torch.manual_seed(3)
+        logits_pos = torch.randn(2, 1, 16, 16)
+        ym_pos = torch.ones(2, 1, 16, 16)
+        yd_pos = torch.ones(2, 1)
+        self.assertAlmostEqual(
+            float(trainer.compute_seg_loss(logits_pos, ym_pos, yd_pos, bce_none, neg_weight=0.5).item()),
+            float(trainer.compute_seg_loss(logits_pos, ym_pos, yd_pos, bce_none, neg_weight=1.0).item()),
+            places=6,
+        )
+        ym_neg = torch.zeros(2, 1, 16, 16)
+        yd_neg = torch.zeros(2, 1)
+        l_full = float(trainer.compute_seg_loss(logits_pos, ym_neg, yd_neg, bce_none, neg_weight=1.0).item())
+        l_half = float(trainer.compute_seg_loss(logits_pos, ym_neg, yd_neg, bce_none, neg_weight=0.5).item())
+        self.assertAlmostEqual(l_half, 0.5 * l_full, places=5)
+
     def test_denylist_and_uvdoc_manifest_integrity(self) -> None:
         dl = json.loads((REPO_ROOT / "tools" / "v22_denylist.json").read_text(encoding="utf-8"))
         excl_b = {b.lower() for b in dl.get("excluded_buckets", [])}
