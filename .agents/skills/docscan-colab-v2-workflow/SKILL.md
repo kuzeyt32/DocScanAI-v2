@@ -37,7 +37,7 @@ Run locally before spending any Colab training CU:
    ```
    - Ensure `tools/colab_train_v22.py` keeps `cudnn.benchmark`, `TF32`, `channels_last`, `fused AdamW`, GPU-side `gpu_batch_augment`, positive-only Dice + 5px `max_pool2d` boundary-aware BCE + negative OHEM BCE, `GradScaler` (FP16), atomic `.tmp` + `os.replace` checkpoints, and `KeyboardInterrupt` protection.
 3. **Automatic monitoring:** Immediately set a `schedule("*/5 * * * *")` cron watcher to check epoch progress, `valIoU`, `negFP`, `docFPR`/`docFNR`, and catch crashes early.
-4. On `DONE`, download exported `*_w16.onnx` files immediately (verified by XNNPACK op-purity + `onnx.checker` + PyTorch–ORT numerical parity `< 1e-2`).
+4. On `DONE`, retrieve exported `*_w16.onnx` and `*_metrics.json` files immediately (**on Windows, prefer local Google Drive Desktop** resolved dynamically via `(New-Object -ComObject WScript.Shell).CreateShortcut("G:\Drive'ım.lnk").TargetPath` → `DocScanAI-v2-private\clean_v22\models\` to avoid `gdrive` CLI `403 RATE_LIMIT_EXCEEDED` quotas; fall back to `gdrive readonly download` only when Drive Desktop isn't synced). Verify XNNPACK op-purity + `onnx.checker` + PyTorch–ORT numerical parity `< 1e-2`.
 
 ## 5. External Benchmark Gate (Before Bundling)
 Never copy a trained ONNX model into `app/src/main/assets/models/` until BOTH gates pass and regressions are reviewed photo-by-photo:
