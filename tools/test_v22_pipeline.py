@@ -30,6 +30,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 import augment_hard_cases as aug_hc  # noqa: E402
 import colab_train_v22 as trainer  # noqa: E402
+import fetch_abo_hard_neg as abo_fetch  # noqa: E402
 import fetch_cord_v2_roi as cord_fetch  # noqa: E402
 
 
@@ -231,6 +232,66 @@ class TestV222Pipeline(unittest.TestCase):
         self.assertEqual(len({it[0] for it in items}), 2565)
         self.assertEqual(len({it[1] for it in items}), 2565)
         self.assertEqual(len({it[2] for it in items}), 2565)
+
+    def test_inject_photo_page_content_invariants(self) -> None:
+        img = np.full((240, 200, 3), 230, dtype=np.uint8)
+        msk = np.zeros((240, 200), dtype=np.uint8)
+        msk[30:210, 25:175] = 255
+        photo = np.zeros((160, 160, 3), dtype=np.uint8)
+        photo[:, :, 0] = 40
+        photo[:, :, 1] = 120
+        photo[:, :, 2] = 200
+        out1 = aug_hc.inject_photo_page_content(img, msk, photo, random.Random(17))
+        out2 = aug_hc.inject_photo_page_content(img, msk, photo, random.Random(17))
+        self.assertEqual(out1.shape, img.shape)
+        self.assertEqual(out1.dtype, np.uint8)
+        np.testing.assert_array_equal(out1, out2)
+        eroded = np.zeros_like(msk)
+        import cv2 as _cv2
+        eroded = _cv2.erode((msk > 127).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1)
+        np.testing.assert_array_equal(out1[eroded == 0], img[eroded == 0])
+        diff_inside = float(np.abs(out1[eroded > 0].astype(np.float32) - img[eroded > 0].astype(np.float32)).mean())
+        self.assertGreater(diff_inside, 15.0)
+
+    def test_abo_hard_neg_filter_and_scene_bg_isolation(self) -> None:
+        def mk(ptype: str, name: str, img_id: str = "abc123"):
+            return {"main_image_id": img_id, "product_type": [{"value": ptype}], "item_name": [{"value": name}]}
+
+        for pt, nm in [
+            ("SOCKS", "Cotton Crew Ankle Socks"),
+            ("SHOES", "Running Sneaker Blue"),
+            ("HEADPHONES", "Wireless Over-Ear Headphones"),
+            ("DRINKING_CUP", "Ceramic Coffee Mug"),
+        ]:
+            ok, reason = abo_fetch.is_clean_abo_listing(mk(pt, nm))
+            self.assertTrue(ok, f"Expected accept for {(pt, nm)}, got {reason}")
+
+        for pt, nm in [
+            ("BOOK", "Hardcover Novel"),
+            ("WALL_ART", "Minimalist Abstract Canvas"),
+            ("OFFICE_PRODUCTS", "Spiral Notebook"),
+            ("SHOES", "Shoe Box Packaging"),
+            ("HAT", "Canvas Poster Art Print"),
+            ("PILLOW", "Decorative Photo Frame Pillow"),
+            ("CELLULAR_PHONE_CASE", "Leather Folio Wallet Case for iPhone"),
+            ("HEADPHONES", "Wireless Headphones (Renewed)"),
+        ]:
+            ok, _ = abo_fetch.is_clean_abo_listing(mk(pt, nm))
+            self.assertFalse(ok, f"Expected reject for {(pt, nm)}")
+
+        blank = np.full((200, 200, 3), 255, dtype=np.uint8)
+        blank[95:105, 60:140] = 30  # small logo
+        self.assertEqual(abo_fetch.is_clean_abo_image(blank), (False, "too_blank_placeholder"))
+
+        renewed = np.full((200, 200, 3), 180, dtype=np.uint8)
+        renewed[165:195, 20:180] = (140, 150, 20)  # BGR teal banner
+        self.assertEqual(abo_fetch.is_clean_abo_image(renewed), (False, "renewed_teal_banner"))
+
+        clean_obj = np.full((200, 200, 3), 255, dtype=np.uint8)
+        clean_obj[40:170, 50:150] = (90, 110, 150)
+        self.assertEqual(abo_fetch.is_clean_abo_image(clean_obj), (True, "ok"))
+
+        self.assertNotIn("abo_obj", trainer.SCENE_BG_TAGS)
 
 
 if __name__ == "__main__":

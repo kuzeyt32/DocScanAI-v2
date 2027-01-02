@@ -459,6 +459,23 @@ def composite_on_background(
     return out, (gt_out * 255).astype(np.uint8)
 
 
+def _ordered_page_rect_corners(fg_bin: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Returns `(tl, tr, br, bl)` float32 corners of the largest contour's minAreaRect."""
+    contours, _ = cv2.findContours(fg_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    largest = max(contours, key=cv2.contourArea)
+    box = cv2.boxPoints(cv2.minAreaRect(largest))
+    idx_y = np.argsort(box[:, 1])
+    top_pair = box[idx_y[:2]]
+    bot_pair = box[idx_y[2:]]
+    if top_pair[0, 0] > top_pair[1, 0]:
+        top_pair = top_pair[::-1]
+    if bot_pair[0, 0] > bot_pair[1, 0]:
+        bot_pair = bot_pair[::-1]
+    return top_pair[0], top_pair[1], bot_pair[1], bot_pair[0]
+
+
 def inject_colored_header_stripe(
     img_bgr: np.ndarray,
     mask_u8: np.ndarray,
@@ -475,23 +492,10 @@ def inject_colored_header_stripe(
     if ys.size < 100:
         return img_bgr.copy()
 
-    # Use mask bounding orientation to align stripe with page top edge.
-    contours, _ = cv2.findContours(fg_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
+    corners = _ordered_page_rect_corners(fg_bin)
+    if corners is None:
         return img_bgr.copy()
-    largest = max(contours, key=cv2.contourArea)
-    rect = cv2.minAreaRect(largest)
-    box = cv2.boxPoints(rect)  # 4 corners
-    # Sort into top edge (smallest mean y pair) and bottom edge.
-    idx_y = np.argsort(box[:, 1])
-    top_pair = box[idx_y[:2]]
-    bot_pair = box[idx_y[2:]]
-    if top_pair[0, 0] > top_pair[1, 0]:
-        top_pair = top_pair[::-1]
-    if bot_pair[0, 0] > bot_pair[1, 0]:
-        bot_pair = bot_pair[::-1]
-    tl, tr = top_pair[0], top_pair[1]
-    bl, br = bot_pair[0], bot_pair[1]
+    tl, tr, br, bl = corners
 
     # Support top header, bottom footer, or BOTH top + bottom rules/bars.
     placement = rng.choice(("top", "bottom", "both"))
@@ -548,6 +552,99 @@ def inject_colored_header_stripe(
     # Multiplicative blend keeps dark printed text crisp underneath the colored bar.
     mult = out[active] * (color[None, :] / 255.0)
     out[active] = out[active] * (1.0 - alpha) + mult * alpha
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def inject_photo_page_content(
+    img_bgr: np.ndarray,
+    mask_u8: np.ndarray,
+    photo_bgr: np.ndarray,
+    rng: random.Random,
+) -> np.ndarray:
+    """
+    Replaces interior of a positive page mask with a natural perspective-warped crop of
+    `photo_bgr` while preserving paper curvature shading, cast shadows, and outer edges.
+    Teaches the detector that photo-heavy art books (e.g. zebra spread) and full-bleed
+    landscape prints are still documents (`mask_u8` is left 100% untouched).
+    """
+    h, w = img_bgr.shape[:2]
+    fg_bin = (mask_u8 > 127).astype(np.uint8)
+    ys, xs = np.where(fg_bin > 0)
+    if ys.size < 160 or photo_bgr is None or photo_bgr.shape[0] < 16 or photo_bgr.shape[1] < 16:
+        return img_bgr.copy()
+
+    corners = _ordered_page_rect_corners(fg_bin)
+    if corners is None:
+        return img_bgr.copy()
+    tl, tr, br, bl = corners
+
+    def bilerp(u: float, v: float) -> np.ndarray:
+        top = tl * (1.0 - u) + tr * u
+        bot = bl * (1.0 - u) + br * u
+        return top * (1.0 - v) + bot * v
+
+    mode = "framed_photo" if rng.random() < 0.65 else "full_bleed_art"
+    if mode == "framed_photo":
+        u0 = rng.uniform(0.05, 0.14)
+        u1 = rng.uniform(0.86, 0.95)
+        layout = rng.choice(("full", "top", "bottom"))
+        if layout == "full":
+            v0, v1 = rng.uniform(0.06, 0.14), rng.uniform(0.86, 0.94)
+        elif layout == "top":
+            v0, v1 = rng.uniform(0.05, 0.10), rng.uniform(0.50, 0.62)
+        else:
+            v0, v1 = rng.uniform(0.38, 0.50), rng.uniform(0.90, 0.95)
+    else:
+        u0, u1, v0, v1 = 0.0, 1.0, 0.0, 1.0
+
+    dst_quad = np.float32([bilerp(u0, v0), bilerp(u1, v0), bilerp(u1, v1), bilerp(u0, v1)])
+    dst_w = max(16.0, float(max(np.linalg.norm(dst_quad[1] - dst_quad[0]), np.linalg.norm(dst_quad[2] - dst_quad[3]))))
+    dst_h = max(16.0, float(max(np.linalg.norm(dst_quad[3] - dst_quad[0]), np.linalg.norm(dst_quad[2] - dst_quad[1]))))
+    target_ar = dst_w / dst_h
+
+    ph, pw = photo_bgr.shape[:2]
+    src_ar = pw / float(max(1, ph))
+    if src_ar >= target_ar:
+        max_ch = ph
+        max_cw = max(12, int(round(ph * target_ar)))
+    else:
+        max_cw = pw
+        max_ch = max(12, int(round(pw / target_ar)))
+    frac = rng.uniform(0.68, 1.0)
+    cw = max(12, min(pw, int(round(max_cw * frac))))
+    ch = max(12, min(ph, int(round(max_ch * frac))))
+    x0 = rng.randint(0, max(0, pw - cw))
+    y0 = rng.randint(0, max(0, ph - ch))
+    crop = photo_bgr[y0 : y0 + ch, x0 : x0 + cw]
+    if rng.random() < 0.5:
+        crop = cv2.flip(crop, 1)
+
+    src_quad = np.float32([[0, 0], [cw - 1, 0], [cw - 1, ch - 1], [0, ch - 1]])
+    H = cv2.getPerspectiveTransform(src_quad, dst_quad)
+    warped = cv2.warpPerspective(crop, H, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+
+    if mode == "full_bleed_art":
+        tint = rng.uniform(0.55, 1.0)
+        warped *= tint
+
+    # Preserve authentic page curvature lighting / cast shadows from original page luma.
+    orig_f = img_bgr.astype(np.float32)
+    orig_luma = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    med_luma = float(np.median(orig_luma[fg_bin > 0]))
+    luma_ratio = np.clip(orig_luma / (med_luma + 1e-3), 0.55, 1.25)
+    shad_w = rng.uniform(0.25, 0.50)
+    warped = np.clip(warped * ((1.0 - shad_w) + shad_w * luma_ratio)[:, :, None], 0, 255)
+
+    paste_poly = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillConvexPoly(paste_poly, np.round(dst_quad).astype(np.int32), 1)
+    eroded = cv2.erode(fg_bin, np.ones((3, 3), np.uint8), iterations=1)
+    region = ((paste_poly > 0) & (eroded > 0)).astype(np.float32)
+    if float(region.sum()) < 32.0:
+        return img_bgr.copy()
+
+    # 1px feathered inner edge strictly clipped inside the eroded mask.
+    alpha = cv2.GaussianBlur(region, (0, 0), sigmaX=0.8) * eroded.astype(np.float32)
+    out = orig_f * (1.0 - alpha[:, :, None]) + warped * alpha[:, :, None]
     return np.clip(out, 0, 255).astype(np.uint8)
 
 

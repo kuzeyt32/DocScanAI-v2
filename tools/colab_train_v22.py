@@ -141,6 +141,7 @@ def collect_pairs_and_textures(
                 )
             except Exception as exc:
                 print(f"  [warn] CORD-v2 harvest skipped ({exc})")
+        extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_abo_hard_neg_640.tar", work_dir / "clean_v22" / "abo_hard_neg_ccby", work_dir)
         extract_if_present(DRIVE_ROOT / "commercial_data_640.tar", work_dir / "commercial_data_640", work_dir)
 
     excluded_buckets, exclude_files = load_denylist()
@@ -232,6 +233,8 @@ def collect_pairs_and_textures(
     # Core REAL indoor negatives (also preloaded as JPEG bytes in RAM for anti-shortcut backgrounds!)
     add_neg_folder(work_dir / "clean_v22" / "indoor_rooms", "indoor_rooms", "indoor_rooms (MIT)", tag="indoor", repeat=1, is_real=True, max_items=1500)
     add_neg_folder(work_dir / "clean_v22" / "abo_rooms", "abo_rooms", "abo_rooms_rugs (CC-BY-4.0)", tag="abo", repeat=5, is_real=True)
+    # Real white-studio / everyday object hard negatives (DO NOT add "abo_obj" to SCENE_BG_TAGS!)
+    add_neg_folder(work_dir / "clean_v22" / "abo_hard_neg_ccby", "abo_hard_neg_ccby", "abo_hard_neg_ccby (CC-BY-4.0)", tag="abo_obj", repeat=2, is_real=True)
 
     comm_specs = {
         "sd15": ("pos", 750, 1, True, "sd15"),
@@ -664,6 +667,7 @@ def make_dataset(
     cc0_textures_ram: list[np.ndarray],
     scene_jpegs_ram: list[bytes],
     stripe_prob: float,
+    photo_page_prob: float = 0.08,
 ):
     import torch
     from torch.utils.data import Dataset
@@ -754,8 +758,13 @@ def make_dataset(
                                 unified_camera=True,
                             )
 
-                if self.is_train and m_raw is not None and rng.random() < stripe_prob:
-                    bgr = aug_hc.inject_colored_header_stripe(bgr, msk, rng)
+                if self.is_train and m_raw is not None:
+                    if scene_jpegs_ram and photo_page_prob > 0.0 and rng.random() < photo_page_prob:
+                        photo_bg = self._decode_scene_bg(rng)
+                        if photo_bg is not None:
+                            bgr = aug_hc.inject_photo_page_content(bgr, msk, photo_bg, rng)
+                    elif rng.random() < stripe_prob:
+                        bgr = aug_hc.inject_colored_header_stripe(bgr, msk, rng)
             else:
                 if will_desk_blob:
                     bgr = aug_hc.make_white_desk_distractor_negative(bgr, rng.choice(cc0_textures_ram), rng)
@@ -813,7 +822,7 @@ def train_one(
             batch_size = 32 if img_size == 256 else 16
         num_workers = min(8, os.cpu_count() or 4)
 
-    run_tag = str(getattr(args, "run_tag", "v223")).strip() or "v223"
+    run_tag = str(getattr(args, "run_tag", "v224")).strip() or "v224"
     neg_ohem_frac = float(getattr(args, "neg_ohem_frac", 0.10))
     req_neg_w = float(getattr(args, "neg_weight", -1.0))
     neg_weight = req_neg_w if req_neg_w >= 0.0 else (0.85 if dual_head else 0.65)
@@ -822,8 +831,8 @@ def train_one(
         f"bs={batch_size}, nw={num_workers}, ep={args.epochs}, negW={neg_weight:.2f}, ohem={neg_ohem_frac:.2f}, dev={device}) ===================="
     )
 
-    train_ds = make_dataset(train_pairs, img_size, True, cc0_textures_ram, scene_jpegs_ram, args.stripe_prob)
-    val_ds = make_dataset(val_pairs, img_size, False, [], [], 0.0)
+    train_ds = make_dataset(train_pairs, img_size, True, cc0_textures_ram, scene_jpegs_ram, args.stripe_prob, getattr(args, "photo_page_prob", 0.08))
+    val_ds = make_dataset(val_pairs, img_size, False, [], [], 0.0, 0.0)
 
     train_loader_kw = {
         "batch_size": batch_size,
@@ -1139,10 +1148,11 @@ def main() -> int:
     ap.add_argument("--batch-size", type=int, default=0)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--stripe-prob", type=float, default=0.08)
+    ap.add_argument("--photo-page-prob", type=float, default=0.08, help="Illustrated/photo-on-page augmentation prob on positives")
     ap.add_argument("--boundary-weight", type=float, default=1.5, help="GPU 5px morphological boundary BCE boost (0 disables)")
     ap.add_argument("--neg-weight", type=float, default=-1.0, help="Negative seg loss weight (-1 = auto: 0.85 live256 / 0.65 stage2_512)")
     ap.add_argument("--neg-ohem-frac", type=float, default=0.10, help="Top hard-pixel fraction for negative OHEM BCE")
-    ap.add_argument("--run-tag", default="v223", help="Checkpoint/ONNX version suffix on Drive (prevents overwriting v222)")
+    ap.add_argument("--run-tag", default="v224", help="Checkpoint/ONNX version suffix on Drive (prevents overwriting v223)")
     ap.add_argument("--kd-weight", type=float, default=0.25, help="Clean-room Stage-2->live256 KD BCE weight (0 disables)")
     ap.add_argument("--teacher-ckpt", type=Path, default=None, help="Optional Stage-2 .pt teacher checkpoint for live256 KD")
     ap.add_argument("--resume", action="store_true", default=False)
