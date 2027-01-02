@@ -45,11 +45,13 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 import augment_hard_cases as aug_hc  # noqa: E402
+import fetch_uvdoc_from_manifest as uvdoc_fetch  # noqa: E402
 
 DRIVE_ROOT = Path("/content/drive/MyDrive/DocScanAI-v2-private")
 DEFAULT_WORK_DIR = Path("/content/train_v22_work")
 OUT_DIR = DRIVE_ROOT / "clean_v22" / "models"
 DENYLIST_PATH = REPO_ROOT / "tools" / "v22_denylist.json"
+UVDOC_MANIFEST_PATH = REPO_ROOT / "tools" / "uvdoc_ccby_clean_manifest.json"
 TEACHER_CKPT = DRIVE_ROOT / "checkpoints" / "stage2_convnext_small_640" / "best.pt"
 
 MEAN_RGB = (0.485, 0.456, 0.406)
@@ -109,7 +111,15 @@ def collect_pairs_and_textures(
     if not skip_extract:
         extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_local_owner_and_cc0.tar", work_dir / "clean_v22" / "owner_real", work_dir)
         extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_public_640.tar", work_dir / "clean_v22" / "school_notebooks_RU", work_dir)
-        extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_uvdoc_ccby_640.tar", work_dir / "clean_v22" / "uvdoc_ccby", work_dir)
+        uv_dir = work_dir / "clean_v22" / "uvdoc_ccby"
+        uv_tar = DRIVE_ROOT / "clean_v22" / "clean_v22_uvdoc_ccby_640.tar"
+        if not extract_if_present(uv_tar, uv_dir, work_dir) and UVDOC_MANIFEST_PATH.is_file():
+            uvdoc_fetch.fetch_uvdoc_clean(
+                out_dir=uv_dir,
+                manifest_path=UVDOC_MANIFEST_PATH,
+                cache_tar_path=uv_tar if DRIVE_ROOT.is_dir() else None,
+                workers=16,
+            )
         extract_if_present(DRIVE_ROOT / "commercial_data_640.tar", work_dir / "commercial_data_640", work_dir)
 
     excluded_buckets, exclude_files = load_denylist()
@@ -279,54 +289,67 @@ def preload_scene_jpegs_ram(paths: list[Path]) -> list[bytes]:
     return blobs
 
 
+def _dataloader_worker_init(_worker_id: int) -> None:
+    """Prevents OpenCV thread oversubscription (8 workers x 12 threads) on Linux/Colab."""
+    cv2.setNumThreads(1)
+    try:
+        cv2.ocl.setUseOpenCL(False)
+    except Exception:
+        pass
+
+
 def gpu_batch_augment(x, y_m, is_train: bool):
     """
-    Vectorized GPU-side batch augmentation + ImageNet normalization (zero CPU Albumentations overhead!).
-    Expects `x`: float32 `[B, 3, H, W]` in `[0, 1]` RGB, `y_m`: float32 `[B, 1, H, W]` in `{0, 1}`.
+    Zero-sync vectorized GPU-side batch augmentation + ImageNet normalization.
+    Accepts `x` as uint8 `[0..255]` or float32 `[0, 1]` (`[B, 3, H, W]` RGB) and
+    `y_m` as uint8/float32 `{0, 1}` (`[B, 1, H, W]`). Zero `.item()` / `.any()` CUDA syncs!
     """
     import torch
     import torch.nn.functional as F
+
+    if x.dtype == torch.uint8:
+        x = x.float().mul_(1.0 / 255.0)
+    elif x.dtype != torch.float32:
+        x = x.float()
+    if y_m.dtype != torch.float32:
+        y_m = y_m.float()
 
     device = x.device
     B, _C, H, W = x.shape
 
     if is_train:
-        # 1. Per-sample horizontal/vertical flips + 90-degree rotations
-        fl_h = torch.rand(B, device=device) < 0.5
-        if fl_h.any():
-            x = x.clone()
-            y_m = y_m.clone()
-            x[fl_h] = torch.flip(x[fl_h], dims=[3])
-            y_m[fl_h] = torch.flip(y_m[fl_h], dims=[3])
-        fl_v = torch.rand(B, device=device) < 0.25
-        if fl_v.any():
-            x[fl_v] = torch.flip(x[fl_v], dims=[2])
-            y_m[fl_v] = torch.flip(y_m[fl_v], dims=[2])
-        # Vectorized batch-level rot90 (p=0.50 random k in {1,2,3}) for ultra-fast GPU parity
-        if torch.rand(1, device=device).item() < 0.50:
-            k = int(torch.randint(1, 4, (1,), device=device).item())
+        # 1. Branchless per-sample horizontal/vertical flips + CPU-coin-flip batch rot90 (zero CUDA sync!)
+        fl_h = torch.rand(B, 1, 1, 1, device=device) < 0.5
+        x = torch.where(fl_h, torch.flip(x, dims=[3]), x)
+        y_m = torch.where(fl_h, torch.flip(y_m, dims=[3]), y_m)
+
+        fl_v = torch.rand(B, 1, 1, 1, device=device) < 0.25
+        x = torch.where(fl_v, torch.flip(x, dims=[2]), x)
+        y_m = torch.where(fl_v, torch.flip(y_m, dims=[2]), y_m)
+
+        if random.random() < 0.50:
+            k = random.randint(1, 3)
             x = torch.rot90(x, k=k, dims=[2, 3])
             y_m = torch.rot90(y_m, k=k, dims=[2, 3])
 
-        # 2. Vectorized mild affine (scale 0.85..1.06, translate +-4%, rotate +-12 deg)
+        # 2. Branchless vectorized mild affine (scale 0.85..1.06, translate +-4%, rotate +-12 deg)
         do_aff = torch.rand(B, device=device) < 0.45
-        if do_aff.any():
-            angles = (torch.rand(B, device=device) * 2.0 - 1.0) * (12.0 * math.pi / 180.0)
-            scales = torch.empty(B, device=device).uniform_(0.85, 1.06)
-            tx = torch.empty(B, device=device).uniform_(-0.08, 0.08)
-            ty = torch.empty(B, device=device).uniform_(-0.08, 0.08)
-            cos_a = torch.cos(angles) / scales
-            sin_a = torch.sin(angles) / scales
-            theta = torch.zeros(B, 2, 3, device=device, dtype=x.dtype)
-            theta[:, 0, 0] = torch.where(do_aff, cos_a, torch.ones_like(cos_a))
-            theta[:, 0, 1] = torch.where(do_aff, -sin_a, torch.zeros_like(sin_a))
-            theta[:, 1, 0] = torch.where(do_aff, sin_a, torch.zeros_like(sin_a))
-            theta[:, 1, 1] = torch.where(do_aff, cos_a, torch.ones_like(cos_a))
-            theta[:, 0, 2] = torch.where(do_aff, tx, torch.zeros_like(tx))
-            theta[:, 1, 2] = torch.where(do_aff, ty, torch.zeros_like(ty))
-            grid = F.affine_grid(theta, size=x.size(), align_corners=False)
-            x = F.grid_sample(x, grid, mode="bilinear", padding_mode="reflection", align_corners=False)
-            y_m = F.grid_sample(y_m, grid, mode="nearest", padding_mode="zeros", align_corners=False)
+        angles = (torch.rand(B, device=device) * 2.0 - 1.0) * (12.0 * math.pi / 180.0)
+        scales = torch.empty(B, device=device).uniform_(0.85, 1.06)
+        tx = torch.empty(B, device=device).uniform_(-0.08, 0.08)
+        ty = torch.empty(B, device=device).uniform_(-0.08, 0.08)
+        cos_a = torch.cos(angles) / scales
+        sin_a = torch.sin(angles) / scales
+        theta = torch.zeros(B, 2, 3, device=device, dtype=x.dtype)
+        theta[:, 0, 0] = torch.where(do_aff, cos_a, torch.ones_like(cos_a))
+        theta[:, 0, 1] = torch.where(do_aff, -sin_a, torch.zeros_like(sin_a))
+        theta[:, 1, 0] = torch.where(do_aff, sin_a, torch.zeros_like(sin_a))
+        theta[:, 1, 1] = torch.where(do_aff, cos_a, torch.ones_like(cos_a))
+        theta[:, 0, 2] = torch.where(do_aff, tx, torch.zeros_like(tx))
+        theta[:, 1, 2] = torch.where(do_aff, ty, torch.zeros_like(ty))
+        grid = F.affine_grid(theta, size=x.size(), align_corners=False)
+        x = F.grid_sample(x, grid, mode="bilinear", padding_mode="reflection", align_corners=False)
+        y_m = F.grid_sample(y_m, grid, mode="nearest", padding_mode="zeros", align_corners=False)
 
         # 3. Vectorized brightness, contrast, per-channel color gain & gamma jitter
         br = torch.empty(B, 1, 1, 1, device=device).uniform_(-0.18, 0.18)
@@ -336,23 +359,22 @@ def gpu_batch_augment(x, y_m, is_train: bool):
         x = (x - mean_x) * co + mean_x + br
         x = x * cg
         x = x.clamp(0.0, 1.0)
-        if torch.rand(1, device=device).item() < 0.35:
+        if random.random() < 0.35:
             gamma = torch.empty(B, 1, 1, 1, device=device).uniform_(0.80, 1.25)
             x = x.clamp(1e-5, 1.0).pow(gamma)
 
-        # 4. Vectorized soft directional room shadow band (p=0.35)
-        do_sh = torch.rand(B, device=device) < 0.35
-        if do_sh.any():
-            ang = torch.empty(B, 1, 1, device=device).uniform_(0.0, math.pi)
-            gy = torch.linspace(-1.0, 1.0, H, device=device).view(1, H, 1)
-            gx = torch.linspace(-1.0, 1.0, W, device=device).view(1, 1, W)
-            proj = gx * torch.cos(ang) + gy * torch.sin(ang)
-            off = torch.empty(B, 1, 1, device=device).uniform_(-0.35, 0.35)
-            soft = torch.empty(B, 1, 1, device=device).uniform_(0.14, 0.30)
-            dark = torch.empty(B, 1, 1, device=device).uniform_(0.62, 0.85)
-            band = torch.sigmoid((proj - off) / soft)
-            mult = torch.where(do_sh.view(B, 1, 1), 1.0 - (1.0 - dark) * band, torch.ones_like(band))
-            x = (x * mult.unsqueeze(1)).clamp(0.0, 1.0)
+        # 4. Branchless vectorized soft directional room shadow band (p=0.35)
+        do_sh = torch.rand(B, 1, 1, device=device) < 0.35
+        ang = torch.empty(B, 1, 1, device=device).uniform_(0.0, math.pi)
+        gy = torch.linspace(-1.0, 1.0, H, device=device).view(1, H, 1)
+        gx = torch.linspace(-1.0, 1.0, W, device=device).view(1, 1, W)
+        proj = gx * torch.cos(ang) + gy * torch.sin(ang)
+        off = torch.empty(B, 1, 1, device=device).uniform_(-0.35, 0.35)
+        soft = torch.empty(B, 1, 1, device=device).uniform_(0.14, 0.30)
+        dark = torch.empty(B, 1, 1, device=device).uniform_(0.62, 0.85)
+        band = torch.sigmoid((proj - off) / soft)
+        mult = torch.where(do_sh, 1.0 - (1.0 - dark) * band, torch.ones_like(band))
+        x = (x * mult.unsqueeze(1)).clamp(0.0, 1.0)
 
     mean = torch.tensor(MEAN_RGB, device=device, dtype=x.dtype).view(1, 3, 1, 1)
     std = torch.tensor(STD_RGB, device=device, dtype=x.dtype).view(1, 3, 1, 1)
@@ -443,36 +465,31 @@ class ModelEMA:
 
 
 def compute_seg_loss(m_log, y_m, y_d, bce_none, neg_ohem_frac: float = 0.15):
-    """Positives-only Dice + BCE plus negative top-15% hard-pixel OHEM BCE."""
+    """
+    Branchless, zero-sync positives-only Dice + BCE plus negative top-15% hard-pixel OHEM BCE.
+    Mathematically identical to separate pos/neg averaging with zero `.any()` / `.item()` CUDA stalls.
+    """
     import torch
 
-    pos_mask = y_d.squeeze(1) > 0.5
-    neg_mask = ~pos_mask
-    bs = max(1, m_log.size(0))
-    total = m_log.new_zeros(())
+    lm = m_log.float()
+    ym = y_m.float()
+    pos_f = (y_d.squeeze(1) > 0.5).float()
+    neg_f = 1.0 - pos_f
 
-    if pos_mask.any():
-        lm = m_log[pos_mask].float()
-        ym = y_m[pos_mask].float()
-        bce_pos = bce_none(lm, ym).mean()
-        p = torch.sigmoid(lm)
-        inter = (p * ym).sum(dim=(1, 2, 3))
-        union = p.sum(dim=(1, 2, 3)) + ym.sum(dim=(1, 2, 3))
-        dice_pos = (1.0 - (2.0 * inter + 1.0) / (union + 1.0)).mean()
-        pos_w = float(pos_mask.sum().item()) / float(bs)
-        total = total + pos_w * (bce_pos + dice_pos)
+    bce_flat = bce_none(lm, ym).flatten(1)
+    bce_mean = bce_flat.mean(dim=1)
 
-    if neg_mask.any():
-        ln = m_log[neg_mask].float()
-        yn = y_m[neg_mask].float()
-        bn = bce_none(ln, yn).flatten(1)
-        k = max(1, int(round(bn.size(1) * neg_ohem_frac)))
-        hard_bce = bn.topk(k, dim=1).values.mean()
-        bce_neg = 0.5 * bn.mean() + 0.5 * hard_bce
-        neg_w = float(neg_mask.sum().item()) / float(bs)
-        total = total + neg_w * bce_neg
+    p = torch.sigmoid(lm)
+    inter = (p * ym).sum(dim=(1, 2, 3))
+    union = p.sum(dim=(1, 2, 3)) + ym.sum(dim=(1, 2, 3))
+    dice_per_sample = 1.0 - (2.0 * inter + 1.0) / (union + 1.0)
+    pos_loss = bce_mean + dice_per_sample
 
-    return total
+    k = max(1, int(round(bce_flat.size(1) * neg_ohem_frac)))
+    hard_bce = bce_flat.topk(k, dim=1).values.mean(dim=1)
+    neg_loss = 0.5 * bce_mean + 0.5 * hard_bce
+
+    return (pos_f * pos_loss + neg_f * neg_loss).mean()
 
 
 def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16: Path) -> dict:
@@ -495,8 +512,8 @@ def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16
 
     cpu_net = WrapProb(model.cpu().float().eval()).eval()
     dummy = torch.randn(1, 3, img_size, img_size)
-    fp32_tmp = Path("/content") / f"{out_w16.stem}_fp32.onnx"
-    fp32_tmp.parent.mkdir(parents=True, exist_ok=True)
+    out_w16.parent.mkdir(parents=True, exist_ok=True)
+    fp32_tmp = out_w16.parent / f".{out_w16.stem}_fp32_tmp.onnx"
     out_names = ["probs", "doc_prob"] if dual_head else ["probs"]
     try:
         torch.onnx.export(
@@ -537,6 +554,10 @@ def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16
         m.graph.node.extend(cast_nodes + nodes)
     out_w16.parent.mkdir(parents=True, exist_ok=True)
     onnx.save(m, str(out_w16), save_as_external_data=False)
+    try:
+        fp32_tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
 
     sess = ort.InferenceSession(str(out_w16), providers=["CPUExecutionProvider"])
     outs = sess.run(out_names, {"input": dummy.numpy()})
@@ -588,8 +609,8 @@ def make_dataset(
             bgr = cv2.imread(str(ip), decode_flag)
             if bgr is None:
                 return (
-                    torch.zeros((3, img_size, img_size), dtype=torch.float32),
-                    torch.zeros((1, img_size, img_size), dtype=torch.float32),
+                    torch.zeros((3, img_size, img_size), dtype=torch.uint8),
+                    torch.zeros((1, img_size, img_size), dtype=torch.uint8),
                     torch.tensor([0.0], dtype=torch.float32),
                 )
 
@@ -648,9 +669,9 @@ def make_dataset(
                 msk = np.zeros((bgr.shape[0], bgr.shape[1]), dtype=np.uint8)
 
             rgb = cv2.cvtColor(cv2.resize(bgr, (img_size, img_size), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
-            msk_f = (cv2.resize(msk, (img_size, img_size), interpolation=cv2.INTER_NEAREST) > 127).astype(np.float32)
-            x_t = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).float().mul_(1.0 / 255.0)
-            y_t = torch.from_numpy(msk_f).unsqueeze(0)
+            msk_u8 = (cv2.resize(msk, (img_size, img_size), interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8)
+            x_t = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)))
+            y_t = torch.from_numpy(msk_u8).unsqueeze(0)
             return x_t, y_t, torch.tensor([is_doc], dtype=torch.float32)
 
     return CleanV222Dataset()
@@ -704,27 +725,40 @@ def train_one(
     train_ds = make_dataset(train_pairs, img_size, True, cc0_textures_ram, scene_jpegs_ram, args.stripe_prob)
     val_ds = make_dataset(val_pairs, img_size, False, [], [], 0.0)
 
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=True,
-        drop_last=True,
-        num_workers=num_workers,
-        pin_memory=use_cuda,
-        persistent_workers=(num_workers > 0),
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=min(4, num_workers),
-        pin_memory=use_cuda,
-    )
+    train_loader_kw = {
+        "batch_size": batch_size,
+        "shuffle": True,
+        "drop_last": True,
+        "num_workers": num_workers,
+        "pin_memory": use_cuda,
+        "persistent_workers": (num_workers > 0),
+    }
+    if num_workers > 0:
+        train_loader_kw["worker_init_fn"] = _dataloader_worker_init
+        train_loader_kw["prefetch_factor"] = 4
+    train_loader = DataLoader(train_ds, **train_loader_kw)
+
+    val_workers = min(4, num_workers)
+    val_loader_kw = {
+        "batch_size": batch_size,
+        "shuffle": False,
+        "num_workers": val_workers,
+        "pin_memory": use_cuda,
+        "persistent_workers": (val_workers > 0),
+    }
+    if val_workers > 0:
+        val_loader_kw["worker_init_fn"] = _dataloader_worker_init
+        val_loader_kw["prefetch_factor"] = 2
+    val_loader = DataLoader(val_ds, **val_loader_kw)
 
     model = build_student_model(encoder_name, dual_head, fpn_ch, s2_ch).to(device)
     if use_cuda:
         model = model.to(memory_format=torch.channels_last)
     ema = ModelEMA(model, decay=0.996)
+    train_net = model
+    if use_cuda and getattr(args, "compile", False) and hasattr(torch, "compile"):
+        print(f"  Enabling torch.compile(mode='default') for {target_name}...")
+        train_net = torch.compile(model, mode="default")
 
     try:
         opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4, fused=use_cuda)
@@ -752,6 +786,13 @@ def train_one(
             ema.update(model)
             pos_n = int((y_d > 0.5).sum().item())
             print(f"  [DRY-RUN] step {step}/2 | loss={loss.item():.4f} | batch_pos={pos_n}/{x.size(0)} | x={tuple(x.shape)} m_log={tuple(m_log.shape)}")
+        if getattr(args, "verify_export", False):
+            import tempfile
+
+            with tempfile.TemporaryDirectory() as td:
+                tmp_w16 = Path(td) / f"{target_name}_dryrun_w16.onnx"
+                info = export_w16_with_xnnpack_audit(ema.ema, img_size, dual_head, tmp_w16)
+                print(f"  [DRY-RUN EXPORT PASS] {target_name}: {info['w16_mb']} MB, shapes={info['output_shapes']}")
         return
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -775,8 +816,12 @@ def train_one(
 
     def eval_net(net) -> tuple[float, float, float, float]:
         net.eval()
-        pos_ious, neg_fps = [], []
-        doc_fp = doc_neg = doc_fn = doc_pos = 0
+        pos_iou_sum = torch.zeros((), device=device, dtype=torch.float64)
+        pos_cnt = torch.zeros((), device=device, dtype=torch.long)
+        neg_fp_sum = torch.zeros((), device=device, dtype=torch.float64)
+        neg_cnt = torch.zeros((), device=device, dtype=torch.long)
+        doc_fp_t = torch.zeros((), device=device, dtype=torch.long)
+        doc_fn_t = torch.zeros((), device=device, dtype=torch.long)
         with torch.no_grad():
             for x, y_m, y_d in val_loader:
                 x = x.to(device, non_blocking=True)
@@ -790,32 +835,36 @@ def train_one(
                     m_log = out[0] if dual_head else out
                 pred = torch.sigmoid(m_log.float()) >= 0.5
                 tgt = y_m >= 0.5
-                d_prob = torch.sigmoid(out[1].float()) if dual_head else None
-                for b in range(x.size(0)):
-                    if y_d[b].item() > 0.5:
-                        inter = (pred[b] & tgt[b]).sum().item()
-                        union = (pred[b] | tgt[b]).sum().item()
-                        pos_ious.append(inter / union if union > 0 else 0.0)
-                        if d_prob is not None:
-                            doc_pos += 1
-                            if d_prob[b].item() < 0.5:
-                                doc_fn += 1
-                    else:
-                        neg_fps.append(pred[b].float().mean().item())
-                        if d_prob is not None:
-                            doc_neg += 1
-                            if d_prob[b].item() >= 0.5:
-                                doc_fp += 1
-        mean_iou = float(np.mean(pos_ious)) if pos_ious else 0.0
-        mean_neg = float(np.mean(neg_fps)) if neg_fps else 0.0
-        doc_fpr = (doc_fp / doc_neg) if doc_neg > 0 else 0.0
-        doc_fnr = (doc_fn / doc_pos) if doc_pos > 0 else 0.0
+                is_pos = y_d.squeeze(1) > 0.5
+                is_neg = ~is_pos
+
+                inter = (pred & tgt).sum(dim=(1, 2, 3)).double()
+                union = (pred | tgt).sum(dim=(1, 2, 3)).double()
+                ious = torch.where(union > 0, inter / union.clamp(min=1.0), torch.zeros_like(inter))
+                pos_iou_sum += torch.where(is_pos, ious, torch.zeros_like(ious)).sum()
+                pos_cnt += is_pos.sum()
+
+                neg_fp = pred.float().mean(dim=(1, 2, 3)).double()
+                neg_fp_sum += torch.where(is_neg, neg_fp, torch.zeros_like(neg_fp)).sum()
+                neg_cnt += is_neg.sum()
+
+                if dual_head:
+                    d_prob = torch.sigmoid(out[1].float()).squeeze(1)
+                    doc_fn_t += (is_pos & (d_prob < 0.5)).sum()
+                    doc_fp_t += (is_neg & (d_prob >= 0.5)).sum()
+
+        pn = int(pos_cnt.item())
+        nn_ = int(neg_cnt.item())
+        mean_iou = float(pos_iou_sum.item() / pn) if pn > 0 else 0.0
+        mean_neg = float(neg_fp_sum.item() / nn_) if nn_ > 0 else 0.0
+        doc_fpr = (int(doc_fp_t.item()) / nn_) if (dual_head and nn_ > 0) else 0.0
+        doc_fnr = (int(doc_fn_t.item()) / pn) if (dual_head and pn > 0) else 0.0
         return mean_iou, mean_neg, doc_fpr, doc_fnr
 
     for ep in range(start_epoch, args.epochs + 1):
         t0 = time.time()
-        model.train()
-        loss_sum = 0.0
+        train_net.train()
+        loss_sum_t = torch.zeros((), device=device, dtype=torch.float64)
         for x, y_m, y_d in train_loader:
             x = x.to(device, non_blocking=True)
             y_m = y_m.to(device, non_blocking=True)
@@ -825,7 +874,7 @@ def train_one(
                 x = x.to(memory_format=torch.channels_last)
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
-                out = model(x)
+                out = train_net(x)
                 m_log = out[0] if dual_head else out
                 loss = compute_seg_loss(m_log, y_m, y_d, bce_none)
                 if dual_head:
@@ -834,8 +883,9 @@ def train_one(
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
             ema.update(model)
-            loss_sum += float(loss.item())
+            loss_sum_t += loss.detach().double()
         sched.step()
+        loss_sum = float(loss_sum_t.item())
 
         r_iou, r_neg, r_fpr, r_fnr = eval_net(model)
         e_iou, e_neg, e_fpr, e_fnr = eval_net(ema.ema)
@@ -895,7 +945,9 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--stripe-prob", type=float, default=0.08)
     ap.add_argument("--resume", action="store_true", default=False)
+    ap.add_argument("--compile", action="store_true", default=False, help="Enable torch.compile on CUDA for faster A100/L4 epochs")
     ap.add_argument("--dry-run", action="store_true", default=False)
+    ap.add_argument("--verify-export", action="store_true", default=False, help="Also verify w16 ONNX + XNNPACK op purity during --dry-run")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -917,7 +969,10 @@ def main() -> int:
         scene_jpegs_ram = preload_scene_jpegs_ram(train_scene_bgs)
 
         if args.dry_run:
-            train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
+            if args.target in ("live256", "both"):
+                train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
+            if args.target in ("stage2_512", "both"):
+                train_one("stage2_512_mnv4", args.stage2_encoder, 512, False, 128, 48, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
             print("DRY-RUN COMPLETE: OK!")
             return 0
 
