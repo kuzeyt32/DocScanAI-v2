@@ -7,6 +7,7 @@ import android.os.Debug
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.docscanai.v2.models.ModelRegistry
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.FloatBuffer
@@ -17,93 +18,102 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * On-device Galaxy S25 FE (Exynos 2400) benchmark comparing bundled Stage-2 ConvNeXt-Small 640
- * W16 (98.56 MB) against Static INT8 QDQ (51.05 MB) on Plain CPU EP and XNNPACK+CPU EP.
+ * On-device Galaxy S25 FE (Exynos 2400) benchmark comparing the bundled Stage-2 model
+ * ([ModelRegistry.BUNDLED_STAGE2_ASSET_PATH]) against any pushed candidate ONNX model under
+ * `bench_models/` (`stage2_candidate.onnx`, `stage2_static_qdq_u8s8_minmax.onnx`, or
+ * `stage2_convnext_small_640_w16.onnx`) on Plain CPU EP and XNNPACK+CPU EP.
  *
- * Skips cleanly when `bench_models/stage2_static_qdq_u8s8_minmax.onnx` is not pushed to the
- * device's external files directory.
+ * Skips cleanly when no candidate file is pushed.
  */
 @RunWith(AndroidJUnit4::class)
 class Stage2QuantBenchTest {
 
     private val mean = floatArrayOf(123.675f, 116.28f, 103.53f)
     private val std = floatArrayOf(58.395f, 57.12f, 57.375f)
-    private val imgSize = 640
 
     private data class BenchResult(
         val label: String,
+        val imgSize: Int,
         val fileMb: Double,
-        val beforeNativeMb: Double,
         val createMs: Long,
         val runsMs: List<Long>,
         val meanMs: Double,
         val minMs: Long,
         val peakNativeMb: Double,
         val afterCloseNativeMb: Double,
-        val vsW16MaskIou: Double,
-        val vsW16ProbMae: Double,
+        val vsBaseMaskIou: Double,
+        val vsBaseProbMae: Double,
         val probs: FloatArray?
     )
 
     @Test
-    fun benchmarkW16VsStaticInt8() {
+    fun benchmarkBundledVsCandidate() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val benchDir = ctx.getExternalFilesDir("bench_models") ?: File(ctx.filesDir, "bench_models")
-        val int8File = File(benchDir, "stage2_static_qdq_u8s8_minmax.onnx")
-        assumeTrue("bench int8 file missing: ${int8File.absolutePath}", int8File.isFile && int8File.length() > 0L)
+        val candidateFile = listOf(
+            "stage2_candidate.onnx",
+            "stage2_static_qdq_u8s8_minmax.onnx",
+            "stage2_convnext_small_640_w16.onnx"
+        ).map { File(benchDir, it) }.firstOrNull { it.isFile && it.length() > 0L }
+        assumeTrue("No candidate ONNX found in ${benchDir.absolutePath}", candidateFile != null)
+        val cand = candidateFile!!
 
-        // Copy bundled W16 asset into cache for direct OrtSessionFactory loading.
-        val w16File = File(ctx.cacheDir, "bench_stage2_w16.onnx")
-        if (!w16File.isFile || w16File.length() == 0L) {
-            ctx.assets.open("models/stage2_convnext_small_640_w16.onnx").use { inp ->
-                FileOutputStream(w16File).use { out -> inp.copyTo(out) }
-            }
+        // Copy bundled Stage-2 asset into cache for direct OrtSessionFactory loading.
+        val bundledAsset = ModelRegistry.BUNDLED_STAGE2_ASSET_PATH
+        val bundledFile = File(ctx.cacheDir, "bench_bundled_stage2.onnx")
+        ctx.assets.open(bundledAsset).use { inp ->
+            FileOutputStream(bundledFile).use { out -> inp.copyTo(out) }
         }
 
         val sampleFile = File(benchDir, "sample.jpg")
-        val inputArray = buildInputTensor(sampleFile)
+        val tensorCache = HashMap<Int, FloatArray>()
 
         val sb = StringBuilder()
-        sb.appendLine("=== S25 FE Stage-2 Quantization Benchmark ===")
-        sb.appendLine("device=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} soc=${if (android.os.Build.VERSION.SDK_INT >= 31) android.os.Build.SOC_MODEL else "n/a"} sample=${if (sampleFile.isFile) sampleFile.name else "synthetic"}")
-        sb.appendLine(String.format(Locale.US, "%-22s %7s %8s %9s %8s %8s %9s %9s %9s %9s",
-            "config", "sizeMB", "createMs", "infRuns", "meanMs", "minMs", "peakNatMB", "aftClsMB", "vsW16IoU", "vsW16MAE"))
+        sb.appendLine("=== S25 FE Stage-2 Benchmark ===")
+        sb.appendLine("device=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} soc=${if (android.os.Build.VERSION.SDK_INT >= 31) android.os.Build.SOC_MODEL else "n/a"} bundled=$bundledAsset candidate=${cand.name}")
+        sb.appendLine(String.format(Locale.US, "%-24s %4s %7s %8s %14s %8s %8s %9s %9s %9s %9s",
+            "config", "sz", "sizeMB", "createMs", "infRuns", "meanMs", "minMs", "peakNatMB", "aftClsMB", "vsBaseIoU", "vsBaseMAE"))
 
-        val w16Res = runConfig("W16_CPU_4T", w16File, allowXnnpack = false, inputArray = inputArray, baseProbs = null)
-        sb.appendLine(formatRow(w16Res))
+        val baseRes = runConfig("BUNDLED_CPU_4T", bundledFile, false, sampleFile, tensorCache, null, 0)
+        sb.appendLine(formatRow(baseRes))
 
-        val int8CpuRes = runConfig("INT8_QDQ_CPU_4T", int8File, allowXnnpack = false, inputArray = inputArray, baseProbs = w16Res.probs)
-        sb.appendLine(formatRow(int8CpuRes))
+        val candCpuRes = runConfig("CAND_CPU_4T", cand, false, sampleFile, tensorCache, baseRes.probs, baseRes.imgSize)
+        sb.appendLine(formatRow(candCpuRes))
 
-        val int8XnnRes = runConfig("INT8_QDQ_XNNPACK_4T", int8File, allowXnnpack = true, inputArray = inputArray, baseProbs = w16Res.probs)
-        sb.appendLine(formatRow(int8XnnRes))
+        val candXnnRes = runConfig("CAND_XNNPACK_4T", cand, true, sampleFile, tensorCache, baseRes.probs, baseRes.imgSize)
+        sb.appendLine(formatRow(candXnnRes))
 
         val report = sb.toString()
         report.lineSequence().forEach { Log.i(TAG, it) }
         benchDir.mkdirs()
         File(benchDir, "bench_report.txt").writeText(report)
-        runCatching { w16File.delete() }
+        runCatching { bundledFile.delete() }
     }
 
     private fun runConfig(
         label: String,
         modelFile: File,
         allowXnnpack: Boolean,
-        inputArray: FloatArray,
-        baseProbs: FloatArray?
+        sampleFile: File,
+        tensorCache: MutableMap<Int, FloatArray>,
+        baseProbs: FloatArray?,
+        baseSize: Int
     ): BenchResult {
         System.gc()
         Thread.sleep(600)
-        val beforeNativeMb = nativeMb()
         val factory = OrtSessionFactory(intraOpThreads = 4, deterministicCompute = false, allowXnnpack = allowXnnpack)
         val tCreate0 = System.currentTimeMillis()
         val session = factory.createSession(modelFile)
         val createMs = System.currentTimeMillis() - tCreate0
         checkNotNull(session) { "Failed to create ORT session for $label (${modelFile.name})" }
 
-        val inputShape = longArrayOf(1L, 3L, imgSize.toLong(), imgSize.toLong())
         val inName = session.inputNames.first()
-        val outName = session.outputNames.first()
+        val outName = if (session.outputNames.contains("probs")) "probs" else session.outputNames.first()
+        val info = session.inputInfo[inName]?.info as? ai.onnxruntime.TensorInfo
+        val imgSize = info?.shape?.getOrNull(2)?.toInt()?.takeIf { it in 64..2048 } ?: 640
+        val inputArray = tensorCache.getOrPut(imgSize) { buildInputTensor(sampleFile, imgSize) }
+        val inputShape = longArrayOf(1L, 3L, imgSize.toLong(), imgSize.toLong())
+
         var peakNativeMb = nativeMb()
         val runsMs = ArrayList<Long>(3)
         var lastProbs: FloatArray? = null
@@ -127,9 +137,7 @@ class Stage2QuantBenchTest {
         Thread.sleep(600)
         val afterCloseNativeMb = nativeMb()
 
-        val vsIou: Double
-        val vsMae: Double
-        if (baseProbs != null && lastProbs != null && baseProbs.size == lastProbs.size) {
+        val (vsIou, vsMae) = if (baseProbs != null && lastProbs != null && baseSize == imgSize && baseProbs.size == lastProbs.size) {
             var inter = 0L
             var union = 0L
             var absSum = 0.0
@@ -140,25 +148,25 @@ class Stage2QuantBenchTest {
                 if (a || b) union++
                 absSum += abs(baseProbs[i] - lastProbs[i])
             }
-            vsIou = if (union > 0L) inter.toDouble() / union.toDouble() else 1.0
-            vsMae = absSum / baseProbs.size.toDouble()
+            (if (union > 0L) inter.toDouble() / union.toDouble() else 1.0) to (absSum / baseProbs.size.toDouble())
+        } else if (baseProbs == null) {
+            1.0 to 0.0
         } else {
-            vsIou = 1.0
-            vsMae = 0.0
+            Double.NaN to Double.NaN
         }
 
         return BenchResult(
             label = label,
+            imgSize = imgSize,
             fileMb = modelFile.length() / (1024.0 * 1024.0),
-            beforeNativeMb = beforeNativeMb,
             createMs = createMs,
             runsMs = runsMs,
             meanMs = if (runsMs.isNotEmpty()) runsMs.average() else 0.0,
             minMs = runsMs.minOrNull() ?: 0L,
             peakNativeMb = peakNativeMb,
             afterCloseNativeMb = afterCloseNativeMb,
-            vsW16MaskIou = vsIou,
-            vsW16ProbMae = vsMae,
+            vsBaseMaskIou = vsIou,
+            vsBaseProbMae = vsMae,
             probs = lastProbs
         )
     }
@@ -185,7 +193,7 @@ class Stage2QuantBenchTest {
         }
     }
 
-    private fun buildInputTensor(sampleFile: File): FloatArray {
+    private fun buildInputTensor(sampleFile: File, imgSize: Int): FloatArray {
         val plane = imgSize * imgSize
         val arr = FloatArray(3 * plane)
         if (sampleFile.isFile) {
@@ -206,7 +214,6 @@ class Stage2QuantBenchTest {
                 return arr
             }
         }
-        // Deterministic fallback input if no sample photo was pushed.
         for (i in 0 until plane) {
             val v = ((i % imgSize) / imgSize.toFloat()) * 255f
             arr[i] = (v - mean[0]) / std[0]
@@ -219,8 +226,9 @@ class Stage2QuantBenchTest {
     private fun formatRow(r: BenchResult): String =
         String.format(
             Locale.US,
-            "%-22s %7.2f %8d %9s %8.1f %8d %9.1f %9.1f %9.4f %9.5f",
+            "%-24s %4d %7.2f %8d %14s %8.1f %8d %9.1f %9.1f %9.4f %9.5f",
             r.label,
+            r.imgSize,
             r.fileMb,
             r.createMs,
             r.runsMs.joinToString("/"),
@@ -228,8 +236,8 @@ class Stage2QuantBenchTest {
             r.minMs,
             r.peakNativeMb,
             r.afterCloseNativeMb,
-            r.vsW16MaskIou,
-            r.vsW16ProbMae
+            r.vsBaseMaskIou,
+            r.vsBaseProbMae
         )
 
     private fun nativeMb(): Double = Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0)

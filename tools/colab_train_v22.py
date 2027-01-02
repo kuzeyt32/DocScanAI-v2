@@ -71,7 +71,7 @@ def is_clean_cc0_texture(img_path: Path) -> bool:
     return True
 
 
-def collect_pairs_and_textures() -> tuple[list[tuple[Path, Path | None, float]], list[Path]]:
+def collect_pairs_and_textures() -> tuple[dict[str, list[tuple[Path, Path | None, float, int]]], list[Path]]:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_local_owner_and_cc0.tar", WORK_DIR / "clean_v22" / "owner_real")
     extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_public_640.tar", WORK_DIR / "clean_v22" / "school_notebooks_RU")
@@ -83,33 +83,34 @@ def collect_pairs_and_textures() -> tuple[list[tuple[Path, Path | None, float]],
     cc0_textures = [p for p in sorted(tex_dir.glob("*.jpg")) if is_clean_cc0_texture(p)] if tex_dir.is_dir() else []
     print(f"Clean CC0 flat textures loaded: {len(cc0_textures)}")
 
-    pairs: list[tuple[Path, Path | None, float]] = []
+    # Keep buckets of UNIQUE paths; repeat factor is applied STRICTLY AFTER train/val split.
+    buckets: dict[str, list[tuple[Path, Path | None, float, int]]] = {}
 
     def add_pos_folder(folder: Path, repeat: int = 1, label: str = "") -> int:
         im_dir, mk_dir = folder / "images", folder / "masks"
         if not im_dir.is_dir() or not mk_dir.is_dir():
             return 0
-        added = 0
+        key = label or folder.name
+        items: list[tuple[Path, Path | None, float, int]] = []
         for ip in sorted(im_dir.glob("*.jpg")):
             mp = mk_dir / f"{ip.stem}.png"
             if mp.is_file():
-                for _ in range(repeat):
-                    pairs.append((ip, mp, 1.0))
-                added += 1
-        print(f"  [+] {label or folder.name:28s}: {added:5d} unique x{repeat}")
-        return added
+                items.append((ip, mp, 1.0, repeat))
+        if items:
+            buckets[key] = items
+        print(f"  [+] {key:28s}: {len(items):5d} unique (train x{repeat})")
+        return len(items)
 
     def add_neg_folder(folder: Path, repeat: int = 1, label: str = "") -> int:
         im_dir = folder / "images" if (folder / "images").is_dir() else folder
         if not im_dir.is_dir():
             return 0
-        added = 0
-        for ip in sorted(im_dir.glob("*.jpg")):
-            for _ in range(repeat):
-                pairs.append((ip, None, 0.0))
-            added += 1
-        print(f"  [-] {label or folder.name:28s}: {added:5d} unique x{repeat}")
-        return added
+        key = label or folder.name
+        items = [(ip, None, 0.0, repeat) for ip in sorted(im_dir.glob("*.jpg"))]
+        if items:
+            buckets[key] = items
+        print(f"  [-] {key:28s}: {len(items):5d} unique (train x{repeat})")
+        return len(items)
 
     add_pos_folder(WORK_DIR / "clean_v22" / "owner_real", repeat=4, label="owner_real (v2.2)")
     add_pos_folder(WORK_DIR / "clean_v22" / "school_notebooks_RU", repeat=2, label="school_notebooks_RU (MIT)")
@@ -127,7 +128,33 @@ def collect_pairs_and_textures() -> tuple[list[tuple[Path, Path | None, float]],
             else:
                 add_pos_folder(sub, repeat=1, label=f"{root_name}/{sub.name}")
 
-    return pairs, cc0_textures
+    return buckets, cc0_textures
+
+
+def stratified_unique_split(
+    buckets: dict[str, list[tuple[Path, Path | None, float, int]]],
+    val_frac: float = 0.05,
+    seed: int = 42,
+) -> tuple[list[tuple[Path, Path | None, float]], list[tuple[Path, Path | None, float]]]:
+    """Splits strictly on unique image paths per bucket BEFORE applying train repeat factors."""
+    rng = random.Random(seed)
+    train_pairs: list[tuple[Path, Path | None, float]] = []
+    val_pairs: list[tuple[Path, Path | None, float]] = []
+    for key in sorted(buckets.keys()):
+        items = list(buckets[key])
+        rng.shuffle(items)
+        n_val = max(1, int(round(len(items) * val_frac))) if len(items) >= 20 else 0
+        for ip, mp, is_doc, _rep in items[:n_val]:
+            val_pairs.append((ip, mp, is_doc))
+        for ip, mp, is_doc, rep in items[n_val:]:
+            for _ in range(rep):
+                train_pairs.append((ip, mp, is_doc))
+    rng.shuffle(train_pairs)
+    rng.shuffle(val_pairs)
+    train_set = {p[0] for p in train_pairs}
+    val_set = {p[0] for p in val_pairs}
+    assert train_set.isdisjoint(val_set), f"Train/val leakage detected: {len(train_set & val_set)} overlapping files!"
+    return train_pairs, val_pairs
 
 
 def build_student_model(encoder_name: str, dual_head: bool, fpn_ch: int, s2_ch: int):
@@ -307,14 +334,26 @@ def train_one(
             rng = random.Random(idx + random.randint(0, 1_000_000)) if self.is_train else random.Random(idx)
             ip, mp, is_doc = self.pairs[idx]
             bgr = cv2.imread(str(ip), cv2.IMREAD_COLOR)
+            if bgr is None:
+                print(f"  [warn] unreadable image skipped safely: {ip}")
+                rgb = np.zeros((img_size, img_size, 3), dtype=np.uint8)
+                msk_f = np.zeros((img_size, img_size), dtype=np.float32)
+                aug = self.tf(image=rgb, mask=msk_f)
+                return aug["image"], aug["mask"].unsqueeze(0), torch.tensor([0.0], dtype=torch.float32)
             h, w = bgr.shape[:2]
             if mp is not None:
-                msk = (cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE) > 127).astype(np.uint8) * 255
-                if self.is_train and cc0_textures and rng.random() < args.cc0_swap_prob:
+                m_raw = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
+                if m_raw is None:
+                    print(f"  [warn] unreadable mask treated as empty: {mp}")
+                    msk = np.zeros((h, w), dtype=np.uint8)
+                    is_doc = 0.0
+                else:
+                    msk = (m_raw > 127).astype(np.uint8) * 255
+                if self.is_train and cc0_textures and rng.random() < args.cc0_swap_prob and mp is not None and m_raw is not None:
                     bg = cv2.imread(str(rng.choice(cc0_textures)), cv2.IMREAD_COLOR)
                     if bg is not None:
                         bgr, msk = aug_hc.composite_on_background(bgr, msk, bg, rng, vivid=(rng.random() < 0.45), add_cast_shadow=(rng.random() < 0.35))
-                if self.is_train and rng.random() < args.stripe_prob:
+                if self.is_train and rng.random() < args.stripe_prob and mp is not None and m_raw is not None:
                     bgr = aug_hc.inject_colored_header_stripe(bgr, msk, rng)
             else:
                 msk = np.zeros((h, w), dtype=np.uint8)
@@ -328,6 +367,30 @@ def train_one(
     val_loader = DataLoader(CleanV22Dataset(val_pairs, val_tf, False), batch_size=batch_size, shuffle=False, num_workers=2, pin_memory=True)
 
     model = build_student_model(encoder_name, dual_head, fpn_ch, s2_ch).to(device)
+    teacher = None
+    if args.use_kd:
+        if TEACHER_CKPT.is_file():
+            try:
+                import segmentation_models_pytorch as smp
+                teacher = smp.FPN(
+                    encoder_name="tu-convnext_small.fb_in22k_ft_in1k_384",
+                    encoder_weights=None,
+                    in_channels=3,
+                    classes=1,
+                ).to(device)
+                t_ck = torch.load(TEACHER_CKPT, map_location=device, weights_only=False)
+                state = t_ck.get("model", t_ck) if isinstance(t_ck, dict) else t_ck
+                teacher.load_state_dict(state, strict=False)
+                teacher.eval()
+                for p in teacher.parameters():
+                    p.requires_grad_(False)
+                print(f"  Teacher KD ENABLED from {TEACHER_CKPT}")
+            except Exception as e:
+                print(f"  [warn] Teacher KD unavailable ({e}); falling back to hard-GT only")
+                teacher = None
+        else:
+            print(f"  [warn] --use-kd requested but checkpoint missing: {TEACHER_CKPT}; using hard-GT only")
+
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=args.lr * 0.05)
     bce = nn.BCEWithLogitsLoss()
@@ -351,11 +414,19 @@ def train_one(
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=torch.cuda.is_available()):
                 out = model(x)
-                if dual_head:
-                    m_log, d_log = out
-                    loss = bce(m_log, y_m) + dice_loss(m_log, y_m) + 0.35 * bce(d_log, y_d)
+                m_log = out[0] if dual_head else out
+                hard_loss = bce(m_log, y_m) + dice_loss(m_log, y_m)
+                if teacher is not None:
+                    with torch.no_grad():
+                        tx = torch.nn.functional.interpolate(x, size=(640, 640), mode="bilinear", align_corners=False) if img_size != 640 else x
+                        t_prob = torch.sigmoid(teacher(tx))
+                        if t_prob.shape[-2:] != (img_size, img_size):
+                            t_prob = torch.nn.functional.interpolate(t_prob, size=(img_size, img_size), mode="bilinear", align_corners=False)
+                    loss = 0.65 * hard_loss + 0.35 * bce(m_log, t_prob)
                 else:
-                    loss = bce(out, y_m) + dice_loss(out, y_m)
+                    loss = hard_loss
+                if dual_head:
+                    loss = loss + 0.35 * bce(out[1], y_d)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
@@ -420,11 +491,9 @@ def main() -> int:
     random.seed(args.seed)
     np.random.seed(args.seed)
     try:
-        pairs, cc0_textures = collect_pairs_and_textures()
-        random.shuffle(pairs)
-        n_val = max(200, int(0.05 * len(pairs)))
-        val_pairs, train_pairs = pairs[:n_val], pairs[n_val:]
-        print(f"Split -> train={len(train_pairs)}, val={len(val_pairs)}")
+        buckets, cc0_textures = collect_pairs_and_textures()
+        train_pairs, val_pairs = stratified_unique_split(buckets, val_frac=0.05, seed=args.seed)
+        print(f"Leak-free stratified split -> train={len(train_pairs)} (with repeats), val={len(val_pairs)} (unique only)")
 
         if args.target in ("live256", "both"):
             train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures, args)
