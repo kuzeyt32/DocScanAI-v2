@@ -191,8 +191,9 @@ def _scale_and_place_foreground(
     scale_range: tuple[float, float],
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Crops tightly around mask, optionally rotates (-18..18 deg) & scales so max side equals
-    clamp(s, 0.32, 0.96) * max(h, w), then places at a random valid offset inside the canvas.
+    Crops tightly around mask, applies subtle 3D projective tilt (+-5% corners) and random
+    rotation (-18..18 deg), scales so max side equals clamp(s, 0.32, 0.96) * max(h, w),
+    and places at a random valid offset inside the canvas.
     """
     h, w = img_bgr.shape[:2]
     fg_bin = (mask_u8 > 127).astype(np.uint8)
@@ -217,7 +218,25 @@ def _scale_and_place_foreground(
     rot_im = cv2.warpAffine(crop_im, M, (nw, nh), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
     rot_mk = cv2.warpAffine(crop_mk, M, (nw, nh), flags=cv2.INTER_NEAREST, borderValue=0)
 
-    # Re-tighten after rotation.
+    # Subtle 3D projective perspective tilt (+-5% corner displacement) applied identically to RGB & mask.
+    if rng.random() < 0.70 and min(nw, nh) >= 24:
+        px = 0.05 * nw
+        py = 0.05 * nh
+        pad_x = int(math.ceil(px)) + 2
+        pad_y = int(math.ceil(py)) + 2
+        pw, ph = nw + 2 * pad_x, nh + 2 * pad_y
+        src = np.float32([[0, 0], [nw - 1, 0], [nw - 1, nh - 1], [0, nh - 1]])
+        dst = np.float32([
+            [pad_x + rng.uniform(-px, px), pad_y + rng.uniform(-py, py)],
+            [pad_x + nw - 1 + rng.uniform(-px, px), pad_y + rng.uniform(-py, py)],
+            [pad_x + nw - 1 + rng.uniform(-px, px), pad_y + nh - 1 + rng.uniform(-py, py)],
+            [pad_x + rng.uniform(-px, px), pad_y + nh - 1 + rng.uniform(-py, py)],
+        ])
+        Hp = cv2.getPerspectiveTransform(src, dst)
+        rot_im = cv2.warpPerspective(rot_im, Hp, (pw, ph), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+        rot_mk = cv2.warpPerspective(rot_mk, Hp, (pw, ph), flags=cv2.INTER_NEAREST, borderValue=0)
+
+    # Re-tighten after rotation + perspective tilt.
     rys, rxs = np.where(rot_mk > 0)
     if rys.size < 64:
         return img_bgr, fg_bin
@@ -253,6 +272,122 @@ def _scale_and_place_foreground(
     return canvas_im, canvas_mk
 
 
+def _harmonize_to_background(
+    fg_bgr_f: np.ndarray,
+    bg_bgr_f: np.ndarray,
+    fg_bin: np.ndarray,
+    rng: random.Random,
+) -> np.ndarray:
+    """
+    Softly harmonizes foreground Lab color temperature (a, b) and exposure (L) toward
+    the local background region under the page so pasted pages match ambient room light.
+    """
+    ys, xs = np.where(fg_bin > 0)
+    if ys.size < 64:
+        return fg_bgr_f
+    bg_u8 = np.clip(bg_bgr_f, 0, 255).astype(np.uint8)
+    fg_u8 = np.clip(fg_bgr_f, 0, 255).astype(np.uint8)
+    bg_lab = cv2.cvtColor(bg_u8, cv2.COLOR_BGR2LAB).astype(np.float32)
+    fg_lab = cv2.cvtColor(fg_u8, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    bg_patch = bg_lab[y0:y1, x0:x1]
+    bg_l_m = float(bg_patch[:, :, 0].mean())
+    bg_a_m = float(bg_patch[:, :, 1].mean())
+    bg_b_m = float(bg_patch[:, :, 2].mean())
+
+    fg_sel = fg_lab[fg_bin > 0]
+    fg_l_m = float(fg_sel[:, 0].mean())
+    fg_a_m = float(fg_sel[:, 1].mean())
+    fg_b_m = float(fg_sel[:, 2].mean())
+
+    w_l = rng.uniform(0.08, 0.18)
+    w_ab = rng.uniform(0.18, 0.35)
+    fg_lab[:, :, 0] = np.clip(fg_lab[:, :, 0] + w_l * (bg_l_m - fg_l_m), 0, 255)
+    fg_lab[:, :, 1] = np.clip(fg_lab[:, :, 1] + w_ab * (bg_a_m - fg_a_m), 0, 255)
+    fg_lab[:, :, 2] = np.clip(fg_lab[:, :, 2] + w_ab * (bg_b_m - fg_b_m), 0, 255)
+    return cv2.cvtColor(fg_lab.astype(np.uint8), cv2.COLOR_LAB2BGR).astype(np.float32)
+
+
+def _apply_unified_camera_pipeline(img_bgr: np.ndarray, rng: random.Random) -> np.ndarray:
+    """
+    Applies shared optical blur, ISO Gaussian sensor noise, and JPEG re-encoding across the
+    ENTIRE composited image so foreground and background share identical frequency/noise cues.
+    """
+    out = img_bgr
+    if rng.random() < 0.55:
+        sigma = rng.uniform(0.25, 0.85)
+        out = cv2.GaussianBlur(out, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    if rng.random() < 0.65:
+        std = rng.uniform(1.5, 5.5)
+        noise = np.random.normal(0.0, std, size=out.shape).astype(np.float32)
+        out = np.clip(out.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+    if rng.random() < 0.60:
+        q = rng.randint(62, 92)
+        ok, enc = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, q])
+        if ok:
+            dec = cv2.imdecode(enc, cv2.IMREAD_COLOR)
+            if dec is not None:
+                out = dec
+    return out
+
+
+def make_white_desk_distractor_negative(
+    desk_bgr: np.ndarray,
+    obj_tex_bgr: np.ndarray,
+    rng: random.Random,
+) -> np.ndarray:
+    """
+    Synthesizes an irregular crumpled non-document object (sock/cloth/cable/shadow blob)
+    on a bright white desk to crush false positives like `20261222_sock_on_desk`.
+    Returns image BGR (caller uses an all-zero negative mask).
+    """
+    h, w = desk_bgr.shape[:2]
+    bg = desk_bgr.astype(np.float32).copy()
+    obj_tex = warp_background_surface(obj_tex_bgr, w, h, rng, vivid=False).astype(np.float32)
+
+    # Generate organic multi-lobed irregular polygon blob (explicitly non-rectangular).
+    cx = rng.uniform(0.25, 0.75) * w
+    cy = rng.uniform(0.25, 0.75) * h
+    rx = rng.uniform(0.08, 0.24) * w
+    ry = rng.uniform(0.06, 0.20) * h
+    n_pts = rng.randint(14, 24)
+    ang0 = rng.uniform(0, 2 * math.pi)
+    ph1 = rng.uniform(0, 2 * math.pi)
+    ph2 = rng.uniform(0, 2 * math.pi)
+    pts = []
+    for k in range(n_pts):
+        th = ang0 + 2 * math.pi * k / n_pts
+        wobble = 1.0 + 0.26 * math.sin(2 * th + ph1) + 0.16 * math.cos(3 * th + ph2) + rng.uniform(-0.12, 0.12)
+        px = cx + math.cos(th) * rx * wobble
+        py = cy + math.sin(th) * ry * wobble
+        pts.append([int(round(px)), int(round(py))])
+    poly = np.array(pts, dtype=np.int32)
+    blob_u8 = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillPoly(blob_u8, [poly], 1)
+
+    # Soft offset contact shadow on desk.
+    dx = rng.randint(6, 18) * rng.choice((-1, 1))
+    dy = rng.randint(6, 18) * rng.choice((-1, 1))
+    M_sh = np.float32([[1, 0, dx], [0, 1, dy]])
+    shifted = cv2.warpAffine(blob_u8.astype(np.float32), M_sh, (w, h), borderValue=0.0)
+    shadow = cv2.GaussianBlur(shifted, (0, 0), sigmaX=rng.uniform(8.0, 20.0))
+    bg *= (1.0 - rng.uniform(0.22, 0.45) * np.clip(shadow, 0.0, 1.0))[:, :, None]
+
+    # Soft crumpled shading across the blob texture.
+    gx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    gy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+    freq = rng.uniform(4.0, 9.0)
+    folds = 0.85 + 0.22 * np.sin(freq * (gx * math.cos(ang0) + gy * math.sin(ang0)) + ph1)
+    obj_tex = np.clip(obj_tex * folds[:, :, None], 0, 255)
+
+    # Soft feathered edge for natural cloth/object contour.
+    alpha = cv2.GaussianBlur(blob_u8.astype(np.float32), (0, 0), sigmaX=rng.uniform(1.5, 3.2))
+    out = np.clip(obj_tex * alpha[:, :, None] + bg * (1.0 - alpha[:, :, None]), 0, 255).astype(np.uint8)
+    return _apply_unified_camera_pipeline(out, rng)
+
+
 def composite_on_background(
     img_bgr: np.ndarray,
     mask_u8: np.ndarray,
@@ -262,12 +397,13 @@ def composite_on_background(
     add_cast_shadow: bool = False,
     is_scene_bg: bool = False,
     scale_range: tuple[float, float] = (1.0, 1.0),
+    unified_camera: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Replaces background outside `mask_u8` with either a warped CC0 texture (`is_scene_bg=False`)
     or a natural aspect-preserving crop of a real room/carpet scene (`is_scene_bg=True`), with
-    optional random foreground scaling/placement (`scale_range`), soft contact shadow, feathered
-    edge alpha, and optional cast shadow.
+    optional random foreground scaling/3D tilt (`scale_range`), 1px halo erosion, Lab color
+    harmonization, soft contact shadow, feathered edge alpha, and shared camera sensor pipeline.
     """
     h, w = img_bgr.shape[:2]
     if scale_range[0] < 0.98:
@@ -291,23 +427,22 @@ def composite_on_background(
     shadow_strength = rng.uniform(0.18, 0.45)
     bg *= (1.0 - shadow_strength * np.clip(shadow, 0.0, 1.0))[:, :, None]
 
-    # Distance-based feathered edge alpha (1.5..3.0 px transition) to eliminate cutout halo.
+    # Erode 1px before distance-transform feathering to strip bright white-desk cutout halos.
+    fg_eroded = cv2.erode(fg_bin, np.ones((3, 3), np.uint8), iterations=1)
     feather_px = rng.uniform(1.5, 3.0)
-    dist_in = cv2.distanceTransform(fg_bin, cv2.DIST_L2, 3)
+    dist_in = cv2.distanceTransform(fg_eroded, cv2.DIST_L2, 3)
     alpha = np.clip(dist_in / feather_px, 0.0, 1.0).astype(np.float32)
 
-    # Subtle ambient color bleed (match a tiny fraction of background warmth onto page).
-    fg = fg_src.astype(np.float32)
-    bg_mean = bg.mean(axis=(0, 1))
-    tint_strength = rng.uniform(0.0, 0.06)
-    tint = (bg_mean / (bg_mean.mean() + 1e-5)) - 1.0
-    fg = np.clip(fg * (1.0 + tint_strength * tint[None, None, :]), 0, 255)
+    # Lab color-temperature & exposure harmonization to background room lighting.
+    fg = _harmonize_to_background(fg_src.astype(np.float32), bg, fg_bin, rng)
 
     comp = fg * alpha[:, :, None] + bg * (1.0 - alpha[:, :, None])
     out = np.clip(comp, 0, 255).astype(np.uint8)
 
     if add_cast_shadow:
         out = _apply_cast_shadow(out, rng)
+    if unified_camera and rng.random() < 0.65:
+        out = _apply_unified_camera_pipeline(out, rng)
     return out, (fg_bin * 255).astype(np.uint8)
 
 
@@ -567,14 +702,111 @@ def run_demo_v221(out_path: Path, seed: int = 42) -> None:
     print(f"OK: generated 16 v2.2.1 anti-shortcut augment samples -> {out_path}")
 
 
+def run_demo_v222(out_path: Path, seed: int = 42) -> None:
+    import json
+
+    rng = random.Random(seed)
+    np.random.seed(seed)
+    ext = Path(r"E:\DocScanAI-cache\clean_v22_audit\extracted")
+    deny_path = REPO_ROOT / "tools" / "v22_denylist.json"
+    deny = json.loads(deny_path.read_text(encoding="utf-8")).get("exclude_files", {}) if deny_path.is_file() else {}
+
+    def pick_pairs(rel: str, deny_key: str) -> list[tuple[str, Path, Path]]:
+        im_d = ext / rel / "images"
+        mk_d = ext / rel / "masks"
+        skip = set(deny.get(deny_key, []))
+        return [
+            (deny_key, ip, mk_d / f"{ip.stem}.png")
+            for ip in sorted(im_d.glob("*.jpg"))
+            if ip.name not in skip and (mk_d / f"{ip.stem}.png").is_file()
+        ]
+
+    def pick_bgs(rel: str, deny_key: str) -> list[Path]:
+        d = ext / rel / "images" if (ext / rel / "images").is_dir() else (ext / rel)
+        skip = set(deny.get(deny_key, []))
+        return [p for p in sorted(d.glob("*.jpg")) if p.name not in skip]
+
+    uv_pool = pick_pairs("clean_v22/uvdoc_ccby", "uvdoc_ccby")
+    own_pool = pick_pairs("clean_v22/owner_real", "owner_real")
+    sn_pool = pick_pairs("clean_v22/school_notebooks_RU", "school_notebooks_RU")
+    rug_bgs = pick_bgs("clean_v22/abo_rooms", "abo_rooms")
+    room_bgs = pick_bgs("clean_v22/indoor_rooms", "indoor_rooms")
+    cc0_bgs = pick_bgs("clean_v22/cc0_textures_flat", "cc0_textures_flat")
+    desk_negs = pick_bgs("commercial_data_640/synth_white_desk_neg", "commercial_data_640/synth_white_desk_neg")
+    rng.shuffle(uv_pool)
+    rng.shuffle(own_pool)
+    rng.shuffle(sn_pool)
+    rng.shuffle(rug_bgs)
+    rng.shuffle(room_bgs)
+    rng.shuffle(cc0_bgs)
+    rng.shuffle(desk_negs)
+
+    pos_sources = uv_pool[:6] + own_pool[:3] + sn_pool[:3]
+    tiles = []
+    tile_sz = 320
+    for i in range(16):
+        if i < 12:
+            src_tag, ip, mp = pos_sources[i % len(pos_sources)]
+            im = cv2.imread(str(ip), cv2.IMREAD_COLOR)
+            mk = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
+            sc = 640.0 / max(im.shape[:2])
+            im = cv2.resize(im, (int(round(im.shape[1] * sc)), int(round(im.shape[0] * sc))), interpolation=cv2.INTER_AREA)
+            mk = cv2.resize(mk, (im.shape[1], im.shape[0]), interpolation=cv2.INTER_NEAREST)
+            if i % 3 == 0:
+                bg_p, is_sc, btag = rug_bgs[i % len(rug_bgs)], True, "RUG"
+            elif i % 3 == 1:
+                bg_p, is_sc, btag = room_bgs[i % len(room_bgs)], True, "ROOM"
+            else:
+                bg_p, is_sc, btag = cc0_bgs[i % len(cc0_bgs)], False, "CC0"
+            bg = cv2.imread(str(bg_p), cv2.IMREAD_COLOR)
+            aug_im, aug_mk = composite_on_background(
+                im, mk, bg, rng,
+                vivid=(not is_sc and i % 2 == 0),
+                add_cast_shadow=(i % 2 == 1),
+                is_scene_bg=is_sc,
+                scale_range=(0.40, 0.94),
+                unified_camera=True,
+            )
+            lbl = f"{i+1:02d} {src_tag[:4].upper()}->{btag} a={100*(aug_mk>127).mean():.0f}%"
+        else:
+            desk = cv2.imread(str(desk_negs[i % len(desk_negs)]), cv2.IMREAD_COLOR)
+            tex = cv2.imread(str(cc0_bgs[(i * 7) % len(cc0_bgs)]), cv2.IMREAD_COLOR)
+            aug_im = make_white_desk_distractor_negative(desk, tex, rng)
+            aug_mk = np.zeros(aug_im.shape[:2], dtype=np.uint8)
+            lbl = f"{i+1:02d} NEG_DESK_BLOB"
+
+        sc2 = tile_sz / float(max(aug_im.shape[:2]))
+        nw, nh = max(1, int(round(aug_im.shape[1] * sc2))), max(1, int(round(aug_im.shape[0] * sc2)))
+        canvas = np.full((tile_sz, tile_sz, 3), 24, dtype=np.uint8)
+        ox, oy = (tile_sz - nw) // 2, (tile_sz - nh) // 2
+        sm = cv2.resize(aug_im, (nw, nh), interpolation=cv2.INTER_AREA)
+        if np.any(aug_mk > 127):
+            sm_mk = cv2.resize(aug_mk, (nw, nh), interpolation=cv2.INTER_NEAREST)
+            contours, _ = cv2.findContours((sm_mk > 127).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(sm, contours, -1, (0, 235, 60), 2)
+        canvas[oy : oy + nh, ox : ox + nw] = sm
+        cv2.putText(canvas, lbl, (5, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(canvas, lbl, (5, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+        tiles.append(canvas)
+
+    sheet = np.vstack([np.hstack(tiles[r * 4 : (r + 1) * 4]) for r in range(4)])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_path), sheet, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    print(f"OK: generated 16 v2.2.2 realism+neg samples -> {out_path}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true", help="Generate 4x4 visual QC sheet using verified SAM-GT pairs + CC0 textures")
     ap.add_argument("--demo-v221", action="store_true", help="Generate 4x4 visual QC sheet with real RUG/ROOM/CC0 backgrounds + varied scales")
+    ap.add_argument("--demo-v222", action="store_true", help="Generate 4x4 anti-cutout-cheat + white-desk distractor negative preview")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
-    if args.demo_v221:
+    if args.demo_v222:
+        out_p = args.out or (REPO_ROOT / "eval_out" / "augment_qc_v222" / "v222_realism_preview_16.jpg")
+        run_demo_v222(out_p, seed=args.seed)
+    elif args.demo_v221:
         out_p = args.out or (REPO_ROOT / "eval_out" / "augment_qc_v221" / "v221_aug_preview_16.jpg")
         run_demo_v221(out_p, seed=args.seed)
     elif args.demo:

@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """
-Clean v2.2.1 Colab A100/L4 Trainer (Apache-2.0, 100% pure-XNNPACK ONNX export).
+Clean v2.2.2 Colab A100/L4 Trainer (Apache-2.0, 100% pure-XNNPACK ONNX export).
 
-Major v2.2.1 fixes (verified via full 25k-image audit + MobileCLIP2-S0 realism audit + FairScan val/):
-  1. Loads `tools/v22_denylist.json` -> drops broken `distractor_pack_640`, contradictory
-     `synth_curved_spread`, fake-graphic `synth_dark_cover` & `synth_white_desk_pos`,
-     mixed `comm_val`, 1,645 outdoor/leaky `coco_neg`, and 21 individual bad files.
-  2. Real-weighted, ~21%-negative balanced mix (~83% of positives are real camera photos).
-  3. Anti-shortcut background swap: composites real positives onto BOTH clean CC0 flat textures
-     (preloaded into RAM) AND training-split real `indoor_rooms`/`abo_rooms`/`coco_neg` scenes
-     with varied small/medium/large foreground scaling (`0.38..0.98`) so the model learns true
-     document geometry instead of "flat desk=doc, messy room/carpet=0".
-  4. Positives-only Dice loss + Negative top-15% hard-pixel OHEM BCE (eliminates the 45/180
-     FairScan empty-mask collapse caused by computing Dice on all-zero negative masks!).
-  5. ModelEMA (decay=0.996), GPU speedups (cudnn.benchmark, TF32, channels_last, fused AdamW,
-     large L4/A100 batches), per-epoch Drive `--resume`, and KeyboardInterrupt GPU protection.
+Major v2.2.2 upgrades:
+  1. Adds `uvdoc_ccby` (2,565 unique-geometry CC-BY-4.0 ETH Zurich 3D crumpled/curved colored
+     magazines, posters, books, flyers, receipts) & trims `school_notebooks_RU` to 450 x 1
+     (eliminates white-lined-notebook dominance that blinded v2.2.1 on colored covers!).
+  2. Anti-cutout-cheat realism pipeline (`tools/augment_hard_cases.py`):
+     - 3D perspective tilt (+-5%), 1px halo erosion, Lab color-temp/exposure harmonization,
+       shared post-composite blur/ISO/JPEG noise, and white-desk organic non-doc distractor blobs
+       (crushing `20261222_sock_on_desk` false positives!).
+  3. TRUE software speedups (removes CPU Albumentations bottleneck completely!):
+     - Preloads `train_scene_bgs` as compressed JPEG bytes in RAM (~100 MB, zero disk seeks).
+     - Uses `cv2.IMREAD_REDUCED_COLOR_2` fast libjpeg DCT decode when `img_size <= 256`.
+     - Vectorized GPU batch augmentation (`gpu_batch_augment`: rot90, hflip, vflip,
+       `F.affine_grid`/`grid_sample`, brightness/contrast/gamma/channel-gain jitter, directional
+       shadow band, ImageNet normalize directly on CUDA!).
+  4. Positives-only Dice + negative top-15% hard-pixel OHEM BCE + ModelEMA(0.996) +
+     per-epoch Drive `--resume` + `KeyboardInterrupt` GPU safety + `dynamo=False` ONNX export.
 
 Supports:
   --target live256     -> MobileNetV4-Small + LiteBNFPN(64, 32) dual-head (probs + doc_prob)
@@ -27,9 +30,9 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import os
 import random
-import shutil
 import subprocess
 import sys
 import time
@@ -49,10 +52,20 @@ OUT_DIR = DRIVE_ROOT / "clean_v22" / "models"
 DENYLIST_PATH = REPO_ROOT / "tools" / "v22_denylist.json"
 TEACHER_CKPT = DRIVE_ROOT / "checkpoints" / "stage2_convnext_small_640" / "best.pt"
 
-MEAN = (0.485, 0.456, 0.406)
-STD = (0.229, 0.224, 0.225)
+MEAN_RGB = (0.485, 0.456, 0.406)
+STD_RGB = (0.229, 0.224, 0.225)
 BANNED_XNNPACK_OPS = {"LayerNormalization", "InstanceNormalization", "Erf", "Shape", "Slice"}
-SCENE_BG_BUCKETS = {"indoor_rooms (MIT)", "abo_rooms_rugs (CC-BY-4.0)", "commercial_data_640/coco_neg"}
+SCENE_BG_TAGS = {"indoor", "abo", "coco"}
+
+# Swap probabilities per positive bucket tag (balances native camera edges vs room/rug diversity)
+BUCKET_SWAP_PROB = {
+    "uvdoc": 0.30,    # 70% native UVDoc 3D lighting/shadows, 30% placed on real room/rug scenes
+    "owner": 0.55,    # 45% native owner camera, 55% room/rug/CC0 swap
+    "snru": 0.65,     # mostly swapped off plain white desk
+    "sd15": 0.50,     # diversify the 3-4 office tables
+    "receipt": 0.25,  # synthetic receipt/PDF placed on real room/rug scenes
+    "spiral": 0.25,   # synthetic spiral sliver placed on real room/rug scenes
+}
 
 
 def load_denylist() -> tuple[set[str], dict[str, set[str]]]:
@@ -96,6 +109,7 @@ def collect_pairs_and_textures(
     if not skip_extract:
         extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_local_owner_and_cc0.tar", work_dir / "clean_v22" / "owner_real", work_dir)
         extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_public_640.tar", work_dir / "clean_v22" / "school_notebooks_RU", work_dir)
+        extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_uvdoc_ccby_640.tar", work_dir / "clean_v22" / "uvdoc_ccby", work_dir)
         extract_if_present(DRIVE_ROOT / "commercial_data_640.tar", work_dir / "commercial_data_640", work_dir)
 
     excluded_buckets, exclude_files = load_denylist()
@@ -117,13 +131,14 @@ def collect_pairs_and_textures(
             cc0_textures_ram.append(im)
     print(f"Clean CC0 flat textures preloaded into RAM: {len(cc0_textures_ram)}")
 
-    # Bucket tuple: (image_path, mask_path_or_none, is_doc, repeat, is_real, bucket_key)
+    # Bucket tuple: (image_path, mask_path_or_none, is_doc, repeat, is_real, tag)
     buckets: dict[str, list[tuple[Path, Path | None, float, int, bool, str]]] = {}
 
     def add_pos_folder(
         folder: Path,
         deny_key: str,
         label: str,
+        tag: str,
         repeat: int = 1,
         is_real: bool = True,
         max_items: int = 0,
@@ -140,19 +155,20 @@ def collect_pairs_and_textures(
                 continue
             mp = mk_dir / f"{ip.stem}.png"
             if mp.is_file():
-                items.append((ip, mp, 1.0, repeat, is_real, label))
+                items.append((ip, mp, 1.0, repeat, is_real, tag))
         if max_items > 0 and len(items) > max_items:
             items = random.Random(42).sample(items, max_items)
             items.sort(key=lambda t: t[0])
         if items:
             buckets[label] = items
-        print(f"  [+] {label:40s}: {len(items):5d} unique (deny={skipped_n:4d}, x{repeat:2d}, real={is_real})")
+        print(f"  [+] {label:40s}: {len(items):5d} unique (deny={skipped_n:4d}, x{repeat:2d}, tag={tag})")
         return len(items)
 
     def add_neg_folder(
         folder: Path,
         deny_key: str,
         label: str,
+        tag: str,
         repeat: int = 1,
         is_real: bool = True,
         max_items: int = 0,
@@ -167,31 +183,30 @@ def collect_pairs_and_textures(
             if ip.name in skip:
                 skipped_n += 1
                 continue
-            items.append((ip, None, 0.0, repeat, is_real, label))
+            items.append((ip, None, 0.0, repeat, is_real, tag))
         if max_items > 0 and len(items) > max_items:
             items = random.Random(42).sample(items, max_items)
             items.sort(key=lambda t: t[0])
         if items:
             buckets[label] = items
-        print(f"  [-] {label:40s}: {len(items):5d} unique (deny={skipped_n:4d}, x{repeat:2d}, real={is_real})")
+        print(f"  [-] {label:40s}: {len(items):5d} unique (deny={skipped_n:4d}, x{repeat:2d}, tag={tag})")
         return len(items)
 
-    # Core REAL positives (~83% of all training positives)
-    add_pos_folder(work_dir / "clean_v22" / "owner_real", "owner_real", "owner_real (v2.2)", repeat=14, is_real=True)
-    add_pos_folder(work_dir / "clean_v22" / "school_notebooks_RU", "school_notebooks_RU", "school_notebooks_RU (MIT)", repeat=3, is_real=True)
+    # Core v2.2.2 diverse real positives (UVDoc colored covers/magazines + owner real + trimmed notebooks)
+    add_pos_folder(work_dir / "clean_v22" / "uvdoc_ccby", "uvdoc_ccby", "uvdoc_ccby (CC-BY-4.0)", tag="uvdoc", repeat=2, is_real=True)
+    add_pos_folder(work_dir / "clean_v22" / "owner_real", "owner_real", "owner_real (v2.2)", tag="owner", repeat=14, is_real=True)
+    add_pos_folder(work_dir / "clean_v22" / "school_notebooks_RU", "school_notebooks_RU", "school_notebooks_RU (MIT)", tag="snru", repeat=1, is_real=True, max_items=450)
 
-    # Core REAL indoor negatives (also serve as training-split anti-shortcut backgrounds!)
-    add_neg_folder(work_dir / "clean_v22" / "indoor_rooms", "indoor_rooms", "indoor_rooms (MIT)", repeat=1, is_real=True, max_items=1500)
-    add_neg_folder(work_dir / "clean_v22" / "abo_rooms", "abo_rooms", "abo_rooms_rugs (CC-BY-4.0)", repeat=5, is_real=True)
+    # Core REAL indoor negatives (also preloaded as JPEG bytes in RAM for anti-shortcut backgrounds!)
+    add_neg_folder(work_dir / "clean_v22" / "indoor_rooms", "indoor_rooms", "indoor_rooms (MIT)", tag="indoor", repeat=1, is_real=True, max_items=1500)
+    add_neg_folder(work_dir / "clean_v22" / "abo_rooms", "abo_rooms", "abo_rooms_rugs (CC-BY-4.0)", tag="abo", repeat=5, is_real=True)
 
-    # Strictly curated commercial_data_640 buckets (distractor_pack_640 permanently excluded)
     comm_specs = {
-        "sd15": ("pos", 800, 2, True),
-        "synth_flat_receipt": ("pos", 700, 1, False),
-        "synth_spiral_sliver": ("pos", 700, 1, False),
-        "synth_white_on_white": ("pos", 400, 1, False),
-        "coco_neg": ("neg", 0, 1, True),
-        "synth_white_desk_neg": ("neg", 350, 1, False),
+        "sd15": ("pos", 750, 1, True, "sd15"),
+        "synth_flat_receipt": ("pos", 450, 1, False, "receipt"),
+        "synth_spiral_sliver": ("pos", 500, 1, False, "spiral"),
+        "coco_neg": ("neg", 0, 1, True, "coco"),
+        "synth_white_desk_neg": ("neg", 350, 1, False, "desk_neg"),
     }
     comm_root = work_dir / "commercial_data_640"
     if comm_root.is_dir():
@@ -202,13 +217,13 @@ def collect_pairs_and_textures(
                 continue
             spec = comm_specs.get(sub.name)
             if spec is None:
-                print(f"  [skip] {rel_key} (not in v2.2.1 curated recipe)")
+                print(f"  [skip] {rel_key} (not in v2.2.2 curated recipe)")
                 continue
-            kind, cap, rep, is_real = spec
+            kind, cap, rep, is_real, tag = spec
             if kind == "pos":
-                add_pos_folder(sub, rel_key, rel_key, repeat=rep, is_real=is_real, max_items=cap)
+                add_pos_folder(sub, rel_key, rel_key, tag=tag, repeat=rep, is_real=is_real, max_items=cap)
             else:
-                add_neg_folder(sub, rel_key, rel_key, repeat=rep, is_real=is_real, max_items=cap)
+                add_neg_folder(sub, rel_key, rel_key, tag=tag, repeat=rep, is_real=is_real, max_items=cap)
 
     return buckets, cc0_textures_ram
 
@@ -218,29 +233,25 @@ def stratified_unique_split(
     val_frac: float = 0.05,
     seed: int = 42,
 ) -> tuple[
-    list[tuple[Path, Path | None, float, bool]],
-    list[tuple[Path, Path | None, float, bool]],
+    list[tuple[Path, Path | None, float, bool, str]],
+    list[tuple[Path, Path | None, float, bool, str]],
     list[Path],
 ]:
-    """
-    Splits strictly on unique image paths per bucket BEFORE applying train repeat factors.
-    Returns (train_pairs, val_pairs, train_scene_bgs) with asserted zero leakage.
-    """
     rng = random.Random(seed)
-    train_pairs: list[tuple[Path, Path | None, float, bool]] = []
-    val_pairs: list[tuple[Path, Path | None, float, bool]] = []
+    train_pairs: list[tuple[Path, Path | None, float, bool, str]] = []
+    val_pairs: list[tuple[Path, Path | None, float, bool, str]] = []
     train_scene_bg_set: set[Path] = set()
 
     for key in sorted(buckets.keys()):
         items = list(buckets[key])
         rng.shuffle(items)
         n_val = max(1, int(round(len(items) * val_frac))) if len(items) >= 20 else 0
-        for ip, mp, is_doc, _rep, is_real, _bk in items[:n_val]:
-            val_pairs.append((ip, mp, is_doc, is_real))
-        for ip, mp, is_doc, rep, is_real, bk in items[n_val:]:
+        for ip, mp, is_doc, _rep, is_real, tag in items[:n_val]:
+            val_pairs.append((ip, mp, is_doc, is_real, tag))
+        for ip, mp, is_doc, rep, is_real, tag in items[n_val:]:
             for _ in range(rep):
-                train_pairs.append((ip, mp, is_doc, is_real))
-            if bk in SCENE_BG_BUCKETS and mp is None:
+                train_pairs.append((ip, mp, is_doc, is_real, tag))
+            if tag in SCENE_BG_TAGS and mp is None:
                 train_scene_bg_set.add(ip)
 
     rng.shuffle(train_pairs)
@@ -249,9 +260,103 @@ def stratified_unique_split(
 
     train_set = {p[0] for p in train_pairs}
     val_set = {p[0] for p in val_pairs}
-    assert train_set.isdisjoint(val_set), f"Train/val leakage detected: {len(train_set & val_set)} overlaps!"
-    assert train_scene_bg_set.isdisjoint(val_set), f"Scene-bg/val leakage detected: {len(train_scene_bg_set & val_set)} overlaps!"
+    assert train_set.isdisjoint(val_set), f"Train/val leakage: {len(train_set & val_set)} overlaps!"
+    assert train_scene_bg_set.isdisjoint(val_set), f"Scene-bg/val leakage: {len(train_scene_bg_set & val_set)} overlaps!"
     return train_pairs, val_pairs, train_scene_bgs
+
+
+def preload_scene_jpegs_ram(paths: list[Path]) -> list[bytes]:
+    blobs: list[bytes] = []
+    total_b = 0
+    for p in paths:
+        try:
+            b = p.read_bytes()
+            blobs.append(b)
+            total_b += len(b)
+        except OSError:
+            continue
+    print(f"Preloaded {len(blobs)} train scene backgrounds as compressed JPEG bytes in RAM ({total_b / (1024*1024):.1f} MB)")
+    return blobs
+
+
+def gpu_batch_augment(x, y_m, is_train: bool):
+    """
+    Vectorized GPU-side batch augmentation + ImageNet normalization (zero CPU Albumentations overhead!).
+    Expects `x`: float32 `[B, 3, H, W]` in `[0, 1]` RGB, `y_m`: float32 `[B, 1, H, W]` in `{0, 1}`.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    device = x.device
+    B, _C, H, W = x.shape
+
+    if is_train:
+        # 1. Per-sample horizontal/vertical flips + 90-degree rotations
+        fl_h = torch.rand(B, device=device) < 0.5
+        if fl_h.any():
+            x = x.clone()
+            y_m = y_m.clone()
+            x[fl_h] = torch.flip(x[fl_h], dims=[3])
+            y_m[fl_h] = torch.flip(y_m[fl_h], dims=[3])
+        fl_v = torch.rand(B, device=device) < 0.25
+        if fl_v.any():
+            x[fl_v] = torch.flip(x[fl_v], dims=[2])
+            y_m[fl_v] = torch.flip(y_m[fl_v], dims=[2])
+        # Vectorized batch-level rot90 (p=0.50 random k in {1,2,3}) for ultra-fast GPU parity
+        if torch.rand(1, device=device).item() < 0.50:
+            k = int(torch.randint(1, 4, (1,), device=device).item())
+            x = torch.rot90(x, k=k, dims=[2, 3])
+            y_m = torch.rot90(y_m, k=k, dims=[2, 3])
+
+        # 2. Vectorized mild affine (scale 0.85..1.06, translate +-4%, rotate +-12 deg)
+        do_aff = torch.rand(B, device=device) < 0.45
+        if do_aff.any():
+            angles = (torch.rand(B, device=device) * 2.0 - 1.0) * (12.0 * math.pi / 180.0)
+            scales = torch.empty(B, device=device).uniform_(0.85, 1.06)
+            tx = torch.empty(B, device=device).uniform_(-0.08, 0.08)
+            ty = torch.empty(B, device=device).uniform_(-0.08, 0.08)
+            cos_a = torch.cos(angles) / scales
+            sin_a = torch.sin(angles) / scales
+            theta = torch.zeros(B, 2, 3, device=device, dtype=x.dtype)
+            theta[:, 0, 0] = torch.where(do_aff, cos_a, torch.ones_like(cos_a))
+            theta[:, 0, 1] = torch.where(do_aff, -sin_a, torch.zeros_like(sin_a))
+            theta[:, 1, 0] = torch.where(do_aff, sin_a, torch.zeros_like(sin_a))
+            theta[:, 1, 1] = torch.where(do_aff, cos_a, torch.ones_like(cos_a))
+            theta[:, 0, 2] = torch.where(do_aff, tx, torch.zeros_like(tx))
+            theta[:, 1, 2] = torch.where(do_aff, ty, torch.zeros_like(ty))
+            grid = F.affine_grid(theta, size=x.size(), align_corners=False)
+            x = F.grid_sample(x, grid, mode="bilinear", padding_mode="reflection", align_corners=False)
+            y_m = F.grid_sample(y_m, grid, mode="nearest", padding_mode="zeros", align_corners=False)
+
+        # 3. Vectorized brightness, contrast, per-channel color gain & gamma jitter
+        br = torch.empty(B, 1, 1, 1, device=device).uniform_(-0.18, 0.18)
+        co = torch.empty(B, 1, 1, 1, device=device).uniform_(0.78, 1.24)
+        cg = torch.empty(B, 3, 1, 1, device=device).uniform_(0.90, 1.10)
+        mean_x = x.mean(dim=(2, 3), keepdim=True)
+        x = (x - mean_x) * co + mean_x + br
+        x = x * cg
+        x = x.clamp(0.0, 1.0)
+        if torch.rand(1, device=device).item() < 0.35:
+            gamma = torch.empty(B, 1, 1, 1, device=device).uniform_(0.80, 1.25)
+            x = x.clamp(1e-5, 1.0).pow(gamma)
+
+        # 4. Vectorized soft directional room shadow band (p=0.35)
+        do_sh = torch.rand(B, device=device) < 0.35
+        if do_sh.any():
+            ang = torch.empty(B, 1, 1, device=device).uniform_(0.0, math.pi)
+            gy = torch.linspace(-1.0, 1.0, H, device=device).view(1, H, 1)
+            gx = torch.linspace(-1.0, 1.0, W, device=device).view(1, 1, W)
+            proj = gx * torch.cos(ang) + gy * torch.sin(ang)
+            off = torch.empty(B, 1, 1, device=device).uniform_(-0.35, 0.35)
+            soft = torch.empty(B, 1, 1, device=device).uniform_(0.14, 0.30)
+            dark = torch.empty(B, 1, 1, device=device).uniform_(0.62, 0.85)
+            band = torch.sigmoid((proj - off) / soft)
+            mult = torch.where(do_sh.view(B, 1, 1), 1.0 - (1.0 - dark) * band, torch.ones_like(band))
+            x = (x * mult.unsqueeze(1)).clamp(0.0, 1.0)
+
+    mean = torch.tensor(MEAN_RGB, device=device, dtype=x.dtype).view(1, 3, 1, 1)
+    std = torch.tensor(STD_RGB, device=device, dtype=x.dtype).view(1, 3, 1, 1)
+    return (x - mean) / std, y_m
 
 
 def build_student_model(encoder_name: str, dual_head: bool, fpn_ch: int, s2_ch: int):
@@ -338,10 +443,7 @@ class ModelEMA:
 
 
 def compute_seg_loss(m_log, y_m, y_d, bce_none, neg_ohem_frac: float = 0.15):
-    """
-    Positives-only Dice + BCE (NEVER computes Dice on all-zero negative masks!)
-    plus negative hard-pixel OHEM BCE (50% full mean + 50% top-15% hardest pixels).
-    """
+    """Positives-only Dice + BCE plus negative top-15% hard-pixel OHEM BCE."""
     import torch
 
     pos_mask = y_d.squeeze(1) > 0.5
@@ -448,36 +550,48 @@ def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16
 
 
 def make_dataset(
-    pairs: list[tuple[Path, Path | None, float, bool]],
+    pairs: list[tuple[Path, Path | None, float, bool, str]],
     img_size: int,
-    tf,
     is_train: bool,
     cc0_textures_ram: list[np.ndarray],
-    train_scene_bgs: list[Path],
-    cc0_swap_prob: float,
+    scene_jpegs_ram: list[bytes],
     stripe_prob: float,
 ):
     import torch
     from torch.utils.data import Dataset
 
-    class CleanV221Dataset(Dataset):
+    class CleanV222Dataset(Dataset):
         def __init__(self):
             self.pairs = pairs
-            self.tf = tf
             self.is_train = is_train
 
         def __len__(self):
             return len(self.pairs)
 
+        def _decode_scene_bg(self, rng: random.Random) -> np.ndarray | None:
+            if not scene_jpegs_ram:
+                return None
+            blob = rng.choice(scene_jpegs_ram)
+            arr = np.frombuffer(blob, dtype=np.uint8)
+            return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
         def __getitem__(self, idx):
             rng = random.Random() if self.is_train else random.Random(idx)
-            ip, mp, is_doc, is_real = self.pairs[idx]
-            bgr = cv2.imread(str(ip), cv2.IMREAD_COLOR)
+            ip, mp, is_doc, is_real, tag = self.pairs[idx]
+
+            swap_p = BUCKET_SWAP_PROB.get(tag, 0.30) if (self.is_train and mp is not None) else 0.0
+            will_swap = (mp is not None) and self.is_train and (rng.random() < swap_p)
+            will_desk_blob = (mp is None) and self.is_train and (tag == "desk_neg") and cc0_textures_ram and (rng.random() < 0.35)
+
+            # Fast libjpeg 1/2 DCT decode when 256px and no full-res compositing needed!
+            decode_flag = cv2.IMREAD_REDUCED_COLOR_2 if (img_size <= 256 and not will_swap and not will_desk_blob) else cv2.IMREAD_COLOR
+            bgr = cv2.imread(str(ip), decode_flag)
             if bgr is None:
-                rgb = np.zeros((img_size, img_size, 3), dtype=np.uint8)
-                msk_f = np.zeros((img_size, img_size), dtype=np.float32)
-                aug = self.tf(image=rgb, mask=msk_f)
-                return aug["image"], aug["mask"].unsqueeze(0), torch.tensor([0.0], dtype=torch.float32)
+                return (
+                    torch.zeros((3, img_size, img_size), dtype=torch.float32),
+                    torch.zeros((1, img_size, img_size), dtype=torch.float32),
+                    torch.tensor([0.0], dtype=torch.float32),
+                )
 
             h, w = bgr.shape[:2]
             if mp is not None:
@@ -486,54 +600,60 @@ def make_dataset(
                     msk = np.zeros((h, w), dtype=np.uint8)
                     is_doc = 0.0
                 else:
+                    if m_raw.shape[:2] != (h, w):
+                        m_raw = cv2.resize(m_raw, (w, h), interpolation=cv2.INTER_NEAREST)
                     msk = (m_raw > 127).astype(np.uint8) * 255
 
-                if self.is_train and m_raw is not None:
-                    if is_real and rng.random() < cc0_swap_prob:
-                        use_scene = bool(train_scene_bgs) and (rng.random() < 0.55 or not cc0_textures_ram)
+                if will_swap and m_raw is not None:
+                    if tag in ("uvdoc", "receipt", "spiral"):
+                        bg = self._decode_scene_bg(rng)
+                        if bg is not None:
+                            bgr, msk = aug_hc.composite_on_background(
+                                bgr, msk, bg, rng,
+                                vivid=(rng.random() < 0.25),
+                                add_cast_shadow=(rng.random() < 0.35),
+                                is_scene_bg=True,
+                                scale_range=(0.38, 0.98) if rng.random() < 0.70 else (1.0, 1.0),
+                                unified_camera=True,
+                            )
+                    else:
+                        use_scene = bool(scene_jpegs_ram) and (rng.random() < 0.58 or not cc0_textures_ram)
                         if use_scene:
-                            bg = cv2.imread(str(rng.choice(train_scene_bgs)), cv2.IMREAD_COLOR)
+                            bg = self._decode_scene_bg(rng)
                             if bg is not None:
-                                sr = (0.38, 0.98) if rng.random() < 0.60 else (1.0, 1.0)
                                 bgr, msk = aug_hc.composite_on_background(
                                     bgr, msk, bg, rng,
                                     vivid=(rng.random() < 0.30),
                                     add_cast_shadow=(rng.random() < 0.35),
                                     is_scene_bg=True,
-                                    scale_range=sr,
+                                    scale_range=(0.38, 0.98) if rng.random() < 0.65 else (1.0, 1.0),
+                                    unified_camera=True,
                                 )
                         elif cc0_textures_ram:
                             bg = rng.choice(cc0_textures_ram)
-                            sr = (0.42, 0.98) if rng.random() < 0.45 else (1.0, 1.0)
                             bgr, msk = aug_hc.composite_on_background(
                                 bgr, msk, bg, rng,
                                 vivid=(rng.random() < 0.50),
                                 add_cast_shadow=(rng.random() < 0.35),
                                 is_scene_bg=False,
-                                scale_range=sr,
-                            )
-                    elif (not is_real) and train_scene_bgs and rng.random() < 0.15:
-                        bg = cv2.imread(str(rng.choice(train_scene_bgs)), cv2.IMREAD_COLOR)
-                        if bg is not None:
-                            bgr, msk = aug_hc.composite_on_background(
-                                bgr, msk, bg, rng,
-                                vivid=(rng.random() < 0.25),
-                                add_cast_shadow=(rng.random() < 0.30),
-                                is_scene_bg=True,
-                                scale_range=(0.45, 0.98),
+                                scale_range=(0.42, 0.98) if rng.random() < 0.50 else (1.0, 1.0),
+                                unified_camera=True,
                             )
 
-                    if rng.random() < stripe_prob:
-                        bgr = aug_hc.inject_colored_header_stripe(bgr, msk, rng)
+                if self.is_train and m_raw is not None and rng.random() < stripe_prob:
+                    bgr = aug_hc.inject_colored_header_stripe(bgr, msk, rng)
             else:
-                msk = np.zeros((h, w), dtype=np.uint8)
+                if will_desk_blob:
+                    bgr = aug_hc.make_white_desk_distractor_negative(bgr, rng.choice(cc0_textures_ram), rng)
+                msk = np.zeros((bgr.shape[0], bgr.shape[1]), dtype=np.uint8)
 
             rgb = cv2.cvtColor(cv2.resize(bgr, (img_size, img_size), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
             msk_f = (cv2.resize(msk, (img_size, img_size), interpolation=cv2.INTER_NEAREST) > 127).astype(np.float32)
-            aug = self.tf(image=rgb, mask=msk_f)
-            return aug["image"], aug["mask"].unsqueeze(0), torch.tensor([is_doc], dtype=torch.float32)
+            x_t = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).float().mul_(1.0 / 255.0)
+            y_t = torch.from_numpy(msk_f).unsqueeze(0)
+            return x_t, y_t, torch.tensor([is_doc], dtype=torch.float32)
 
-    return CleanV221Dataset()
+    return CleanV222Dataset()
 
 
 def train_one(
@@ -543,14 +663,12 @@ def train_one(
     dual_head: bool,
     fpn_ch: int,
     s2_ch: int,
-    train_pairs: list[tuple[Path, Path | None, float, bool]],
-    val_pairs: list[tuple[Path, Path | None, float, bool]],
+    train_pairs: list[tuple[Path, Path | None, float, bool, str]],
+    val_pairs: list[tuple[Path, Path | None, float, bool, str]],
     cc0_textures_ram: list[np.ndarray],
-    train_scene_bgs: list[Path],
+    scene_jpegs_ram: list[bytes],
     args: argparse.Namespace,
 ) -> None:
-    import albumentations as A
-    from albumentations.pytorch import ToTensorV2
     import torch
     import torch.nn as nn
     from torch.utils.data import DataLoader
@@ -579,26 +697,12 @@ def train_one(
         num_workers = min(8, os.cpu_count() or 4)
 
     print(
-        f"\n==================== TRAIN v2.2.1 {target_name} ({encoder_name}, {img_size}px, "
+        f"\n==================== TRAIN v2.2.2 {target_name} ({encoder_name}, {img_size}px, "
         f"bs={batch_size}, nw={num_workers}, ep={args.epochs}, dev={device}) ===================="
     )
 
-    train_tf = A.Compose([
-        A.RandomRotate90(p=0.75),
-        A.HorizontalFlip(p=0.5),
-        A.VerticalFlip(p=0.25),
-        A.Affine(scale=(0.82, 1.06), translate_percent=(-0.04, 0.04), rotate=(-12, 12), border_mode=cv2.BORDER_REFLECT_101, p=0.45),
-        A.RandomShadow(shadow_roi=(0, 0, 1, 1), num_shadows_limit=(1, 3), shadow_dimension=5, p=0.35),
-        A.RandomBrightnessContrast(brightness_limit=0.24, contrast_limit=0.24, p=0.60),
-        A.HueSaturationValue(hue_shift_limit=16, sat_shift_limit=26, val_shift_limit=20, p=0.40),
-        A.ImageCompression(quality_range=(55, 95), p=0.25),
-        A.Normalize(mean=MEAN, std=STD),
-        ToTensorV2(),
-    ])
-    val_tf = A.Compose([A.Normalize(mean=MEAN, std=STD), ToTensorV2()])
-
-    train_ds = make_dataset(train_pairs, img_size, train_tf, True, cc0_textures_ram, train_scene_bgs, args.cc0_swap_prob, args.stripe_prob)
-    val_ds = make_dataset(val_pairs, img_size, val_tf, False, [], [], 0.0, 0.0)
+    train_ds = make_dataset(train_pairs, img_size, True, cc0_textures_ram, scene_jpegs_ram, args.stripe_prob)
+    val_ds = make_dataset(val_pairs, img_size, False, [], [], 0.0)
 
     train_loader = DataLoader(
         train_ds,
@@ -622,30 +726,6 @@ def train_one(
         model = model.to(memory_format=torch.channels_last)
     ema = ModelEMA(model, decay=0.996)
 
-    teacher = None
-    if args.use_kd and not args.dry_run:
-        if TEACHER_CKPT.is_file():
-            try:
-                import segmentation_models_pytorch as smp
-
-                teacher = smp.FPN(
-                    encoder_name="tu-convnext_small.fb_in22k_ft_in1k_384",
-                    encoder_weights=None,
-                    in_channels=3,
-                    classes=1,
-                ).to(device)
-                t_ck = torch.load(TEACHER_CKPT, map_location=device, weights_only=False)
-                teacher.load_state_dict(t_ck.get("model", t_ck) if isinstance(t_ck, dict) else t_ck, strict=False)
-                teacher.eval()
-                for p in teacher.parameters():
-                    p.requires_grad_(False)
-                print(f"  Teacher KD ENABLED from {TEACHER_CKPT}")
-            except Exception as e:
-                print(f"  [warn] Teacher KD unavailable ({e}); using hard-GT only")
-                teacher = None
-        else:
-            print(f"  [warn] --use-kd requested but checkpoint missing: {TEACHER_CKPT}")
-
     try:
         opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4, fused=use_cuda)
     except TypeError:
@@ -659,6 +739,7 @@ def train_one(
         it = iter(train_loader)
         for step in range(1, 3):
             x, y_m, y_d = next(it)
+            x, y_m = gpu_batch_augment(x, y_m, is_train=True)
             opt.zero_grad(set_to_none=True)
             out = model(x)
             m_log = out[0] if dual_head else out
@@ -674,10 +755,10 @@ def train_one(
         return
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    last_ckpt = OUT_DIR / f"{target_name}_v221_last.pt"
-    best_ckpt = OUT_DIR / f"{target_name}_v221_best.pt"
-    out_w16 = OUT_DIR / f"{target_name}_v221_w16.onnx"
-    out_metrics = OUT_DIR / f"{target_name}_v221_metrics.json"
+    last_ckpt = OUT_DIR / f"{target_name}_v222_last.pt"
+    best_ckpt = OUT_DIR / f"{target_name}_v222_best.pt"
+    out_w16 = OUT_DIR / f"{target_name}_v222_w16.onnx"
+    out_metrics = OUT_DIR / f"{target_name}_v222_metrics.json"
 
     start_epoch = 1
     best_score = -1e9
@@ -699,10 +780,11 @@ def train_one(
         with torch.no_grad():
             for x, y_m, y_d in val_loader:
                 x = x.to(device, non_blocking=True)
-                if use_cuda:
-                    x = x.to(memory_format=torch.channels_last)
                 y_m = y_m.to(device, non_blocking=True)
                 y_d = y_d.to(device, non_blocking=True)
+                x, y_m = gpu_batch_augment(x, y_m, is_train=False)
+                if use_cuda:
+                    x = x.to(memory_format=torch.channels_last)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
                     out = net(x)
                     m_log = out[0] if dual_head else out
@@ -736,24 +818,16 @@ def train_one(
         loss_sum = 0.0
         for x, y_m, y_d in train_loader:
             x = x.to(device, non_blocking=True)
-            if use_cuda:
-                x = x.to(memory_format=torch.channels_last)
             y_m = y_m.to(device, non_blocking=True)
             y_d = y_d.to(device, non_blocking=True)
+            x, y_m = gpu_batch_augment(x, y_m, is_train=True)
+            if use_cuda:
+                x = x.to(memory_format=torch.channels_last)
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
                 out = model(x)
                 m_log = out[0] if dual_head else out
-                hard_loss = compute_seg_loss(m_log, y_m, y_d, bce_none)
-                if teacher is not None:
-                    with torch.no_grad():
-                        tx = torch.nn.functional.interpolate(x.float(), size=(640, 640), mode="bilinear", align_corners=False) if img_size != 640 else x.float()
-                        t_prob = torch.sigmoid(teacher(tx))
-                        if t_prob.shape[-2:] != (img_size, img_size):
-                            t_prob = torch.nn.functional.interpolate(t_prob, size=(img_size, img_size), mode="bilinear", align_corners=False)
-                    loss = 0.65 * hard_loss + 0.35 * bce_doc(m_log.float(), t_prob.float())
-                else:
-                    loss = hard_loss
+                loss = compute_seg_loss(m_log, y_m, y_d, bce_none)
                 if dual_head:
                     loss = loss + 0.35 * bce_doc(out[1].float(), y_d.float())
             loss.backward()
@@ -779,30 +853,13 @@ def train_one(
             best_score = score
             chosen = ema.ema.state_dict() if use_ema else model.state_dict()
             torch.save(
-                {
-                    "model": chosen,
-                    "used": tag,
-                    "val_iou": mean_iou,
-                    "neg_fp": mean_neg,
-                    "doc_fpr": doc_fpr,
-                    "doc_fnr": doc_fnr,
-                    "epoch": ep,
-                    "best_score": best_score,
-                },
+                {"model": chosen, "used": tag, "val_iou": mean_iou, "neg_fp": mean_neg, "doc_fpr": doc_fpr, "doc_fnr": doc_fnr, "epoch": ep, "best_score": best_score},
                 best_ckpt,
             )
             print(f"    -> New best saved ({best_score:.4f}, {tag})")
 
         torch.save(
-            {
-                "epoch": ep,
-                "model": model.state_dict(),
-                "ema": ema.ema.state_dict(),
-                "ema_updates": ema.updates,
-                "opt": opt.state_dict(),
-                "sched": sched.state_dict(),
-                "best_score": best_score,
-            },
+            {"epoch": ep, "model": model.state_dict(), "ema": ema.ema.state_dict(), "ema_updates": ema.updates, "opt": opt.state_dict(), "sched": sched.state_dict(), "best_score": best_score},
             last_ckpt,
         )
 
@@ -811,7 +868,7 @@ def train_one(
     model_cpu.load_state_dict(ck["model"])
     export_info = export_w16_with_xnnpack_audit(model_cpu, img_size, dual_head, out_w16)
     metrics = {
-        "version": "2.2.1",
+        "version": "2.2.2",
         "target": target_name,
         "encoder": encoder_name,
         "img_size": img_size,
@@ -836,9 +893,7 @@ def main() -> int:
     ap.add_argument("--epochs", type=int, default=15)
     ap.add_argument("--batch-size", type=int, default=0)
     ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--cc0-swap-prob", type=float, default=0.60)
     ap.add_argument("--stripe-prob", type=float, default=0.08)
-    ap.add_argument("--use-kd", action="store_true", default=False)
     ap.add_argument("--resume", action="store_true", default=False)
     ap.add_argument("--dry-run", action="store_true", default=False)
     ap.add_argument("--seed", type=int, default=42)
@@ -850,24 +905,26 @@ def main() -> int:
     try:
         buckets, cc0_textures_ram = collect_pairs_and_textures(args.work_dir, skip_extract=args.dry_run)
         train_pairs, val_pairs, train_scene_bgs = stratified_unique_split(buckets, val_frac=0.05, seed=args.seed)
-        pos_n = sum(1 for _, _, d, _ in train_pairs if d > 0.5)
+        pos_n = sum(1 for _, _, d, _, _ in train_pairs if d > 0.5)
         neg_n = len(train_pairs) - pos_n
-        real_pos_n = sum(1 for _, _, d, is_r in train_pairs if d > 0.5 and is_r)
+        real_pos_n = sum(1 for _, _, d, is_r, _ in train_pairs if d > 0.5 and is_r)
+        uv_pos_n = sum(1 for _, _, d, _, tag in train_pairs if d > 0.5 and tag == "uvdoc")
         print(
-            f"Leak-free v2.2.1 split -> train={len(train_pairs)} (pos={pos_n}, neg={neg_n}, "
-            f"neg_ratio={neg_n/max(1,len(train_pairs)):.3f}, real_pos_share={real_pos_n/max(1,pos_n):.3f}), "
-            f"val={len(val_pairs)} (unique only), train_scene_bgs={len(train_scene_bgs)}"
+            f"Leak-free v2.2.2 split -> train={len(train_pairs)} (pos={pos_n}, neg={neg_n}, "
+            f"neg_ratio={neg_n/max(1,len(train_pairs)):.3f}, real_pos_share={real_pos_n/max(1,pos_n):.3f}, "
+            f"uvdoc_share={uv_pos_n/max(1,pos_n):.3f}), val={len(val_pairs)} (unique only)"
         )
+        scene_jpegs_ram = preload_scene_jpegs_ram(train_scene_bgs)
 
         if args.dry_run:
-            train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures_ram, train_scene_bgs, args)
+            train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
             print("DRY-RUN COMPLETE: OK!")
             return 0
 
         if args.target in ("live256", "both"):
-            train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures_ram, train_scene_bgs, args)
+            train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
         if args.target in ("stage2_512", "both"):
-            train_one("stage2_512_mnv4", args.stage2_encoder, 512, False, 128, 48, train_pairs, val_pairs, cc0_textures_ram, train_scene_bgs, args)
+            train_one("stage2_512_mnv4", args.stage2_encoder, 512, False, 128, 48, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
     except KeyboardInterrupt:
         interrupted = True
         print("\nManual interrupt (KeyboardInterrupt) — keeping Colab GPU alive!")
