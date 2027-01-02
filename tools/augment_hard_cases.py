@@ -132,6 +132,127 @@ def _apply_cast_shadow(img_bgr: np.ndarray, rng: random.Random) -> np.ndarray:
     return np.clip(img_bgr.astype(np.float32) * mult[:, :, None], 0, 255).astype(np.uint8)
 
 
+def prepare_scene_background(
+    bg_bgr: np.ndarray,
+    out_w: int,
+    out_h: int,
+    rng: random.Random,
+    vivid: bool = False,
+) -> np.ndarray:
+    """
+    Aspect-preserving random crop (70%-100% of source scene) for real indoor/room/rug photos.
+    Never tiles the photo, preserving natural perspective and furniture scale.
+    """
+    bh, bw = bg_bgr.shape[:2]
+    if bh < 16 or bw < 16:
+        return np.full((out_h, out_w, 3), 120, dtype=np.uint8)
+
+    target_ar = out_w / float(max(1, out_h))
+    src_ar = bw / float(max(1, bh))
+    if src_ar >= target_ar:
+        max_h = bh
+        max_w = int(round(bh * target_ar))
+    else:
+        max_w = bw
+        max_h = int(round(bw / target_ar))
+    crop_frac = rng.uniform(0.70, 1.00)
+    cw = max(16, min(bw, int(round(max_w * crop_frac))))
+    ch = max(16, min(bh, int(round(max_h * crop_frac))))
+    x0 = rng.randint(0, max(0, bw - cw))
+    y0 = rng.randint(0, max(0, bh - ch))
+    crop = bg_bgr[y0 : y0 + ch, x0 : x0 + cw]
+    if rng.random() < 0.5:
+        crop = cv2.flip(crop, 1)
+    interp = cv2.INTER_AREA if (cw > out_w or ch > out_h) else cv2.INTER_LINEAR
+    out = cv2.resize(crop, (out_w, out_h), interpolation=interp)
+
+    hsv = cv2.cvtColor(out, cv2.COLOR_BGR2HSV).astype(np.float32)
+    if vivid:
+        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * rng.uniform(1.10, 1.45), 0, 255)
+        hsv[:, :, 2] = np.clip(hsv[:, :, 2] * rng.uniform(0.68, 1.15), 0, 255)
+    else:
+        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * rng.uniform(0.78, 1.22), 0, 255)
+        hsv[:, :, 2] = np.clip(hsv[:, :, 2] * rng.uniform(0.55, 1.14), 0, 255)
+    out_f = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR).astype(np.float32)
+
+    angle = rng.uniform(0, 2 * math.pi)
+    gx = np.linspace(-1.0, 1.0, out_w, dtype=np.float32)[None, :]
+    gy = np.linspace(-1.0, 1.0, out_h, dtype=np.float32)[:, None]
+    grad = gx * math.cos(angle) + gy * math.sin(angle)
+    amp = rng.uniform(0.06, 0.22)
+    out_f *= np.clip(1.0 + amp * grad, 0.58, 1.26)[:, :, None]
+    return np.clip(out_f, 0, 255).astype(np.uint8)
+
+
+def _scale_and_place_foreground(
+    img_bgr: np.ndarray,
+    mask_u8: np.ndarray,
+    rng: random.Random,
+    scale_range: tuple[float, float],
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Crops tightly around mask, optionally rotates (-18..18 deg) & scales so max side equals
+    clamp(s, 0.32, 0.96) * max(h, w), then places at a random valid offset inside the canvas.
+    """
+    h, w = img_bgr.shape[:2]
+    fg_bin = (mask_u8 > 127).astype(np.uint8)
+    ys, xs = np.where(fg_bin > 0)
+    if ys.size < 100:
+        return img_bgr, fg_bin
+
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    crop_im = img_bgr[y0:y1, x0:x1]
+    crop_mk = fg_bin[y0:y1, x0:x1]
+
+    # Small random rotation around tight crop center.
+    ang = rng.uniform(-18.0, 18.0)
+    ch, cw = crop_mk.shape[:2]
+    M = cv2.getRotationMatrix2D((cw * 0.5, ch * 0.5), ang, 1.0)
+    cos_a, sin_a = abs(M[0, 0]), abs(M[0, 1])
+    nw = max(8, int(math.ceil(ch * sin_a + cw * cos_a)))
+    nh = max(8, int(math.ceil(ch * cos_a + cw * sin_a)))
+    M[0, 2] += (nw * 0.5) - cw * 0.5
+    M[1, 2] += (nh * 0.5) - ch * 0.5
+    rot_im = cv2.warpAffine(crop_im, M, (nw, nh), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+    rot_mk = cv2.warpAffine(crop_mk, M, (nw, nh), flags=cv2.INTER_NEAREST, borderValue=0)
+
+    # Re-tighten after rotation.
+    rys, rxs = np.where(rot_mk > 0)
+    if rys.size < 64:
+        return img_bgr, fg_bin
+    rot_im = rot_im[int(rys.min()) : int(rys.max()) + 1, int(rxs.min()) : int(rxs.max()) + 1]
+    rot_mk = rot_mk[int(rys.min()) : int(rys.max()) + 1, int(rxs.min()) : int(rxs.max()) + 1]
+    rh, rw = rot_mk.shape[:2]
+
+    s = max(0.32, min(0.96, rng.uniform(scale_range[0], scale_range[1])))
+    target_max = s * float(max(h, w))
+    fit_sc = min(target_max / float(max(rh, rw)), 0.96 * w / float(rw), 0.96 * h / float(rh))
+    tw = max(12, int(round(rw * fit_sc)))
+    th = max(12, int(round(rh * fit_sc)))
+    interp = cv2.INTER_AREA if fit_sc < 1.0 else cv2.INTER_LINEAR
+    sc_im = cv2.resize(rot_im, (tw, th), interpolation=interp)
+    sc_mk = (cv2.resize(rot_mk, (tw, th), interpolation=cv2.INTER_NEAREST) > 0).astype(np.uint8)
+
+    # Random placement keeping >= 92% of the document inside frame.
+    pad_x = int(0.04 * tw)
+    pad_y = int(0.04 * th)
+    ox = rng.randint(-pad_x, max(-pad_x, w - tw + pad_x))
+    oy = rng.randint(-pad_y, max(-pad_y, h - th + pad_y))
+
+    canvas_im = np.zeros_like(img_bgr)
+    canvas_mk = np.zeros((h, w), dtype=np.uint8)
+    dx0, dy0 = max(0, ox), max(0, oy)
+    dx1, dy1 = min(w, ox + tw), min(h, oy + th)
+    if dx1 <= dx0 or dy1 <= dy0:
+        return img_bgr, fg_bin
+    sx0, sy0 = dx0 - ox, dy0 - oy
+    sx1, sy1 = sx0 + (dx1 - dx0), sy0 + (dy1 - dy0)
+    canvas_im[dy0:dy1, dx0:dx1] = sc_im[sy0:sy1, sx0:sx1]
+    canvas_mk[dy0:dy1, dx0:dx1] = sc_mk[sy0:sy1, sx0:sx1]
+    return canvas_im, canvas_mk
+
+
 def composite_on_background(
     img_bgr: np.ndarray,
     mask_u8: np.ndarray,
@@ -139,15 +260,26 @@ def composite_on_background(
     rng: random.Random,
     vivid: bool = False,
     add_cast_shadow: bool = False,
+    is_scene_bg: bool = False,
+    scale_range: tuple[float, float] = (1.0, 1.0),
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Replaces background outside `mask_u8` with warped CC0 texture + soft contact shadow
-    + feathered edge alpha. Preserves GT mask geometry (optional synchronized jitter only
-    if needed by caller; here mask stays exact for crisp pixel alignment).
+    Replaces background outside `mask_u8` with either a warped CC0 texture (`is_scene_bg=False`)
+    or a natural aspect-preserving crop of a real room/carpet scene (`is_scene_bg=True`), with
+    optional random foreground scaling/placement (`scale_range`), soft contact shadow, feathered
+    edge alpha, and optional cast shadow.
     """
     h, w = img_bgr.shape[:2]
-    fg_bin = (mask_u8 > 127).astype(np.uint8)
-    bg = warp_background_surface(bg_bgr, w, h, rng, vivid=vivid).astype(np.float32)
+    if scale_range[0] < 0.98:
+        fg_src, fg_bin = _scale_and_place_foreground(img_bgr, mask_u8, rng, scale_range)
+    else:
+        fg_src = img_bgr
+        fg_bin = (mask_u8 > 127).astype(np.uint8)
+
+    if is_scene_bg:
+        bg = prepare_scene_background(bg_bgr, w, h, rng, vivid=vivid).astype(np.float32)
+    else:
+        bg = warp_background_surface(bg_bgr, w, h, rng, vivid=vivid).astype(np.float32)
 
     # Soft offset contact shadow applied strictly outside page mask.
     dx = rng.randint(6, 22) * rng.choice((-1, 1))
@@ -165,7 +297,7 @@ def composite_on_background(
     alpha = np.clip(dist_in / feather_px, 0.0, 1.0).astype(np.float32)
 
     # Subtle ambient color bleed (match a tiny fraction of background warmth onto page).
-    fg = img_bgr.astype(np.float32)
+    fg = fg_src.astype(np.float32)
     bg_mean = bg.mean(axis=(0, 1))
     tint_strength = rng.uniform(0.0, 0.06)
     tint = (bg_mean / (bg_mean.mean() + 1e-5)) - 1.0
@@ -348,14 +480,106 @@ def run_demo(out_path: Path, seed: int = 42) -> None:
     print(f"OK: generated 16 verified augment samples -> {out_path}")
 
 
+def run_demo_v221(out_path: Path, seed: int = 42) -> None:
+    import json
+
+    rng = random.Random(seed)
+    ext = Path(r"E:\DocScanAI-cache\clean_v22_audit\extracted\clean_v22")
+    deny_path = REPO_ROOT / "tools" / "v22_denylist.json"
+    deny = json.loads(deny_path.read_text(encoding="utf-8")).get("exclude_files", {}) if deny_path.is_file() else {}
+
+    def pick_pairs(bucket: str) -> list[tuple[Path, Path]]:
+        im_d = ext / bucket / "images"
+        mk_d = ext / bucket / "masks"
+        skip = set(deny.get(bucket, []))
+        return [
+            (ip, mk_d / f"{ip.stem}.png")
+            for ip in sorted(im_d.glob("*.jpg"))
+            if ip.name not in skip and (mk_d / f"{ip.stem}.png").is_file()
+        ]
+
+    def pick_bgs(bucket: str) -> list[Path]:
+        d = ext / bucket / "images" if (ext / bucket / "images").is_dir() else (ext / bucket)
+        skip = set(deny.get(bucket, []))
+        return [p for p in sorted(d.glob("*.jpg")) if p.name not in skip]
+
+    fg_pool = pick_pairs("owner_real") + pick_pairs("school_notebooks_RU")
+    rug_bgs = pick_bgs("abo_rooms")
+    room_bgs = pick_bgs("indoor_rooms")
+    cc0_bgs = pick_bgs("cc0_textures_flat")
+    assert fg_pool and rug_bgs and room_bgs and cc0_bgs, "Missing extracted clean_v22 demo pools!"
+
+    rng.shuffle(fg_pool)
+    rng.shuffle(rug_bgs)
+    rng.shuffle(room_bgs)
+    rng.shuffle(cc0_bgs)
+
+    scale_buckets = [(0.38, 0.58), (0.58, 0.78), (0.78, 0.96)]
+    tiles = []
+    tile_sz = 320
+    for i in range(16):
+        ip, mp = fg_pool[i % len(fg_pool)]
+        im = cv2.imread(str(ip), cv2.IMREAD_COLOR)
+        mk = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
+        if im is None or mk is None:
+            continue
+        sc = 640.0 / max(im.shape[:2])
+        im = cv2.resize(im, (int(round(im.shape[1] * sc)), int(round(im.shape[0] * sc))), interpolation=cv2.INTER_AREA)
+        mk = cv2.resize(mk, (im.shape[1], im.shape[0]), interpolation=cv2.INTER_NEAREST)
+
+        if i < 6:
+            bg_p, is_scene, tag = rug_bgs[i % len(rug_bgs)], True, "RUG"
+        elif i < 12:
+            bg_p, is_scene, tag = room_bgs[i % len(room_bgs)], True, "ROOM"
+        else:
+            bg_p, is_scene, tag = cc0_bgs[i % len(cc0_bgs)], False, "CC0"
+        bg = cv2.imread(str(bg_p), cv2.IMREAD_COLOR)
+        if bg is None:
+            continue
+        sr = scale_buckets[i % len(scale_buckets)]
+        aug_im, aug_mk = composite_on_background(
+            im, mk, bg, rng,
+            vivid=(not is_scene and i % 2 == 0) or (is_scene and i % 3 == 0),
+            add_cast_shadow=(i % 2 == 1),
+            is_scene_bg=is_scene,
+            scale_range=sr,
+        )
+        assert aug_im.shape == im.shape and aug_im.dtype == np.uint8 and np.isfinite(aug_im).all()
+        area_pct = 100.0 * float((aug_mk > 127).mean())
+
+        sc2 = tile_sz / float(max(aug_im.shape[:2]))
+        nw, nh = max(1, int(round(aug_im.shape[1] * sc2))), max(1, int(round(aug_im.shape[0] * sc2)))
+        canvas = np.full((tile_sz, tile_sz, 3), 24, dtype=np.uint8)
+        ox, oy = (tile_sz - nw) // 2, (tile_sz - nh) // 2
+        sm = cv2.resize(aug_im, (nw, nh), interpolation=cv2.INTER_AREA)
+        sm_mk = cv2.resize(aug_mk, (nw, nh), interpolation=cv2.INTER_NEAREST)
+        contours, _ = cv2.findContours((sm_mk > 127).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(sm, contours, -1, (0, 235, 60), 2)
+        canvas[oy : oy + nh, ox : ox + nw] = sm
+        lbl = f"{i+1:02d} {tag} a={area_pct:.0f}% {bg_p.stem[:10]}"
+        cv2.putText(canvas, lbl, (5, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(canvas, lbl, (5, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+        tiles.append(canvas)
+
+    sheet = np.vstack([np.hstack(tiles[r * 4 : (r + 1) * 4]) for r in range(4)])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_path), sheet, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    print(f"OK: generated 16 v2.2.1 anti-shortcut augment samples -> {out_path}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true", help="Generate 4x4 visual QC sheet using verified SAM-GT pairs + CC0 textures")
-    ap.add_argument("--out", type=Path, default=REPO_ROOT / "eval_out" / "augment_qc_20270101" / "aug_preview_16.jpg")
+    ap.add_argument("--demo-v221", action="store_true", help="Generate 4x4 visual QC sheet with real RUG/ROOM/CC0 backgrounds + varied scales")
+    ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
-    if args.demo:
-        run_demo(args.out, seed=args.seed)
+    if args.demo_v221:
+        out_p = args.out or (REPO_ROOT / "eval_out" / "augment_qc_v221" / "v221_aug_preview_16.jpg")
+        run_demo_v221(out_p, seed=args.seed)
+    elif args.demo:
+        out_p = args.out or (REPO_ROOT / "eval_out" / "augment_qc_20270101" / "aug_preview_16.jpg")
+        run_demo(out_p, seed=args.seed)
     return 0
 
 

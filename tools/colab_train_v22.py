@@ -1,29 +1,35 @@
 #!/usr/bin/env python3
 """
-Clean v2.2 Colab A100/L4 Trainer (Apache-2.0, 100% pure-XNNPACK ONNX export).
+Clean v2.2.1 Colab A100/L4 Trainer (Apache-2.0, 100% pure-XNNPACK ONNX export).
+
+Major v2.2.1 fixes (verified via full 25k-image audit + MobileCLIP2-S0 realism audit + FairScan val/):
+  1. Loads `tools/v22_denylist.json` -> drops broken `distractor_pack_640`, contradictory
+     `synth_curved_spread`, fake-graphic `synth_dark_cover` & `synth_white_desk_pos`,
+     mixed `comm_val`, 1,645 outdoor/leaky `coco_neg`, and 21 individual bad files.
+  2. Real-weighted, ~21%-negative balanced mix (~83% of positives are real camera photos).
+  3. Anti-shortcut background swap: composites real positives onto BOTH clean CC0 flat textures
+     (preloaded into RAM) AND training-split real `indoor_rooms`/`abo_rooms`/`coco_neg` scenes
+     with varied small/medium/large foreground scaling (`0.38..0.98`) so the model learns true
+     document geometry instead of "flat desk=doc, messy room/carpet=0".
+  4. Positives-only Dice loss + Negative top-15% hard-pixel OHEM BCE (eliminates the 45/180
+     FairScan empty-mask collapse caused by computing Dice on all-zero negative masks!).
+  5. ModelEMA (decay=0.996), GPU speedups (cudnn.benchmark, TF32, channels_last, fused AdamW,
+     large L4/A100 batches), per-epoch Drive `--resume`, and KeyboardInterrupt GPU protection.
 
 Supports:
   --target live256     -> MobileNetV4-Small + LiteBNFPN(64, 32) dual-head (probs + doc_prob)
   --target stage2_512  -> MobileNetV4-Medium/Large + LiteBNFPN(128, 48) single-head (probs 512x512)
   --target both        -> trains both sequentially
-
-Uses ONLY verified clean archives on Google Drive (`/content/drive/MyDrive/DocScanAI-v2-private/`):
-  - clean_v22/clean_v22_local_owner_and_cc0.tar (180 owner accepted upsampled 4x + 498 CC0 flat textures)
-  - clean_v22/clean_v22_public_640.tar          (1,696 school_notebooks_RU + 2,037 indoor_rooms + 82 abo_rooms 4x)
-  - commercial_data_640.tar                     (existing clean commercial set)
-  - distractor_pack_640.tar                     (hard distractors)
-  STRICTLY EXCLUDES `real_commercial_640.tar`.
-
-Applies on-the-fly CC0 copy-paste background swap (`tools/augment_hard_cases.py`, default p=0.45)
-and rare colored/B&W header-footer rule injection (default p=0.08).
-Auto-unassigns Colab GPU runtime at completion (`COLAB_AUTO_UNASSIGN=1`).
+  --dry-run            -> builds dataset, checks zero leakage, runs 2 train steps, exits 0
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -38,16 +44,29 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 import augment_hard_cases as aug_hc  # noqa: E402
 
 DRIVE_ROOT = Path("/content/drive/MyDrive/DocScanAI-v2-private")
-WORK_DIR = Path("/content/train_v22_work")
+DEFAULT_WORK_DIR = Path("/content/train_v22_work")
 OUT_DIR = DRIVE_ROOT / "clean_v22" / "models"
+DENYLIST_PATH = REPO_ROOT / "tools" / "v22_denylist.json"
 TEACHER_CKPT = DRIVE_ROOT / "checkpoints" / "stage2_convnext_small_640" / "best.pt"
 
 MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
 BANNED_XNNPACK_OPS = {"LayerNormalization", "InstanceNormalization", "Erf", "Shape", "Slice"}
+SCENE_BG_BUCKETS = {"indoor_rooms (MIT)", "abo_rooms_rugs (CC-BY-4.0)", "commercial_data_640/coco_neg"}
 
 
-def extract_if_present(tar_path: Path, marker_dir: Path) -> bool:
+def load_denylist() -> tuple[set[str], dict[str, set[str]]]:
+    if not DENYLIST_PATH.is_file():
+        print(f"  [warn] denylist not found at {DENYLIST_PATH}; proceeding without extra excludes")
+        return set(), {}
+    raw = json.loads(DENYLIST_PATH.read_text(encoding="utf-8"))
+    excluded_buckets = {str(b).strip().lower() for b in raw.get("excluded_buckets", [])}
+    exclude_files = {str(k): {str(f) for f in v} for k, v in raw.get("exclude_files", {}).items()}
+    print(f"Loaded denylist v{raw.get('version', '?')}: {len(excluded_buckets)} excluded buckets, {sum(len(v) for v in exclude_files.values())} excluded files")
+    return excluded_buckets, exclude_files
+
+
+def extract_if_present(tar_path: Path, marker_dir: Path, work_dir: Path) -> bool:
     if marker_dir.is_dir() and any(marker_dir.rglob("*.jpg")):
         return True
     if not tar_path.is_file():
@@ -55,131 +74,184 @@ def extract_if_present(tar_path: Path, marker_dir: Path) -> bool:
         return False
     marker_dir.parent.mkdir(parents=True, exist_ok=True)
     print(f"  Extracting {tar_path.name} ({tar_path.stat().st_size / (1024*1024):.1f} MB)...")
-    subprocess.run(["tar", "-xf", str(tar_path), "-C", str(WORK_DIR)], check=True)
+    subprocess.run(["tar", "-xf", str(tar_path), "-C", str(work_dir)], check=True)
     return True
 
 
 def is_clean_cc0_texture(img_path: Path) -> bool:
-    """Rejects textures with black top/bottom padding bars (e.g. WoodSiding009 / Wood047)."""
+    """Rejects textures with black padding on ANY of the 4 outer edges."""
     im = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
     if im is None or im.shape[0] < 64 or im.shape[1] < 64:
         return False
-    top_mean = float(im[:8, :, :].mean())
-    bot_mean = float(im[-8:, :, :].mean())
-    if top_mean < 12.0 or bot_mean < 12.0:
-        return False
-    return True
+    b = 8
+    edges = (im[:b, :, :], im[-b:, :, :], im[:, :b, :], im[:, -b:, :])
+    return all(float(e.mean()) >= 12.0 for e in edges)
 
 
-def collect_pairs_and_textures() -> tuple[dict[str, list[tuple[Path, Path | None, float, int, bool]]], list[Path]]:
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_local_owner_and_cc0.tar", WORK_DIR / "clean_v22" / "owner_real")
-    extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_public_640.tar", WORK_DIR / "clean_v22" / "school_notebooks_RU")
-    extract_if_present(DRIVE_ROOT / "commercial_data_640.tar", WORK_DIR / "commercial_data_640")
-    extract_if_present(DRIVE_ROOT / "distractor_pack_640.tar", WORK_DIR / "distractor_pack_640")
+def collect_pairs_and_textures(
+    work_dir: Path,
+    skip_extract: bool = False,
+) -> tuple[dict[str, list[tuple[Path, Path | None, float, int, bool, str]]], list[np.ndarray]]:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if not skip_extract:
+        extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_local_owner_and_cc0.tar", work_dir / "clean_v22" / "owner_real", work_dir)
+        extract_if_present(DRIVE_ROOT / "clean_v22" / "clean_v22_public_640.tar", work_dir / "clean_v22" / "school_notebooks_RU", work_dir)
+        extract_if_present(DRIVE_ROOT / "commercial_data_640.tar", work_dir / "commercial_data_640", work_dir)
 
-    # 1. Flat CC0 textures (filtered for zero black-border padding)
-    tex_dir = WORK_DIR / "clean_v22" / "cc0_textures_flat"
-    cc0_textures = [p for p in sorted(tex_dir.glob("*.jpg")) if is_clean_cc0_texture(p)] if tex_dir.is_dir() else []
-    print(f"Clean CC0 flat textures loaded: {len(cc0_textures)}")
+    excluded_buckets, exclude_files = load_denylist()
 
-    # Keep buckets of UNIQUE paths; repeat factor is applied STRICTLY AFTER train/val split.
-    # Tuple: (image_path, mask_path_or_none, is_doc, repeat, is_real)
-    buckets: dict[str, list[tuple[Path, Path | None, float, int, bool]]] = {}
+    # 1. Flat CC0 textures (denylist + strict 4-edge check, preloaded into RAM <= 640px)
+    tex_dir = work_dir / "clean_v22" / "cc0_textures_flat"
+    tex_deny = exclude_files.get("cc0_textures_flat", set())
+    cc0_textures_ram: list[np.ndarray] = []
+    if tex_dir.is_dir():
+        for p in sorted(tex_dir.glob("*.jpg")):
+            if p.name in tex_deny or not is_clean_cc0_texture(p):
+                continue
+            im = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if im is None:
+                continue
+            if max(im.shape[:2]) > 640:
+                sc = 640.0 / max(im.shape[:2])
+                im = cv2.resize(im, (int(round(im.shape[1] * sc)), int(round(im.shape[0] * sc))), interpolation=cv2.INTER_AREA)
+            cc0_textures_ram.append(im)
+    print(f"Clean CC0 flat textures preloaded into RAM: {len(cc0_textures_ram)}")
+
+    # Bucket tuple: (image_path, mask_path_or_none, is_doc, repeat, is_real, bucket_key)
+    buckets: dict[str, list[tuple[Path, Path | None, float, int, bool, str]]] = {}
 
     def add_pos_folder(
         folder: Path,
+        deny_key: str,
+        label: str,
         repeat: int = 1,
-        label: str = "",
         is_real: bool = True,
         max_items: int = 0,
     ) -> int:
         im_dir, mk_dir = folder / "images", folder / "masks"
         if not im_dir.is_dir() or not mk_dir.is_dir():
             return 0
-        key = label or folder.name
-        items: list[tuple[Path, Path | None, float, int, bool]] = []
+        skip = exclude_files.get(deny_key, set())
+        items: list[tuple[Path, Path | None, float, int, bool, str]] = []
+        skipped_n = 0
         for ip in sorted(im_dir.glob("*.jpg")):
+            if ip.name in skip:
+                skipped_n += 1
+                continue
             mp = mk_dir / f"{ip.stem}.png"
             if mp.is_file():
-                items.append((ip, mp, 1.0, repeat, is_real))
+                items.append((ip, mp, 1.0, repeat, is_real, label))
         if max_items > 0 and len(items) > max_items:
             items = random.Random(42).sample(items, max_items)
             items.sort(key=lambda t: t[0])
         if items:
-            buckets[key] = items
-        print(f"  [+] {key:38s}: {len(items):5d} unique (train x{repeat}, real={is_real})")
+            buckets[label] = items
+        print(f"  [+] {label:40s}: {len(items):5d} unique (deny={skipped_n:4d}, x{repeat:2d}, real={is_real})")
         return len(items)
 
-    def add_neg_folder(folder: Path, repeat: int = 1, label: str = "", is_real: bool = True) -> int:
+    def add_neg_folder(
+        folder: Path,
+        deny_key: str,
+        label: str,
+        repeat: int = 1,
+        is_real: bool = True,
+        max_items: int = 0,
+    ) -> int:
         im_dir = folder / "images" if (folder / "images").is_dir() else folder
         if not im_dir.is_dir():
             return 0
-        key = label or folder.name
-        items = [(ip, None, 0.0, repeat, is_real) for ip in sorted(im_dir.glob("*.jpg"))]
+        skip = exclude_files.get(deny_key, set())
+        items: list[tuple[Path, Path | None, float, int, bool, str]] = []
+        skipped_n = 0
+        for ip in sorted(im_dir.glob("*.jpg")):
+            if ip.name in skip:
+                skipped_n += 1
+                continue
+            items.append((ip, None, 0.0, repeat, is_real, label))
+        if max_items > 0 and len(items) > max_items:
+            items = random.Random(42).sample(items, max_items)
+            items.sort(key=lambda t: t[0])
         if items:
-            buckets[key] = items
-        print(f"  [-] {key:38s}: {len(items):5d} unique (train x{repeat}, real={is_real})")
+            buckets[label] = items
+        print(f"  [-] {label:40s}: {len(items):5d} unique (deny={skipped_n:4d}, x{repeat:2d}, real={is_real})")
         return len(items)
 
-    add_pos_folder(WORK_DIR / "clean_v22" / "owner_real", repeat=10, label="owner_real (v2.2)", is_real=True)
-    add_pos_folder(WORK_DIR / "clean_v22" / "school_notebooks_RU", repeat=3, label="school_notebooks_RU (MIT)", is_real=True)
-    add_neg_folder(WORK_DIR / "clean_v22" / "indoor_rooms", repeat=2, label="indoor_rooms (MIT)", is_real=True)
-    add_neg_folder(WORK_DIR / "clean_v22" / "abo_rooms", repeat=12, label="abo_rooms_rugs (CC-BY-4.0)", is_real=True)
+    # Core REAL positives (~83% of all training positives)
+    add_pos_folder(work_dir / "clean_v22" / "owner_real", "owner_real", "owner_real (v2.2)", repeat=14, is_real=True)
+    add_pos_folder(work_dir / "clean_v22" / "school_notebooks_RU", "school_notebooks_RU", "school_notebooks_RU (MIT)", repeat=3, is_real=True)
 
-    # Include clean buckets from commercial_data_640 & distractor_pack_640
-    for root_name in ("commercial_data_640", "distractor_pack_640"):
-        root = WORK_DIR / root_name
-        if not root.is_dir():
-            continue
-        for sub in sorted(p for p in root.iterdir() if p.is_dir()):
-            sub_low = sub.name.lower()
-            # comm_val mixes positive and negative masks without 'neg' in its name;
-            # stratified_unique_split already builds a clean 5% val split from each bucket.
-            if sub_low == "comm_val":
-                print(f"  [skip] {root_name}/{sub.name} (mixed pos/neg val folder)")
+    # Core REAL indoor negatives (also serve as training-split anti-shortcut backgrounds!)
+    add_neg_folder(work_dir / "clean_v22" / "indoor_rooms", "indoor_rooms", "indoor_rooms (MIT)", repeat=1, is_real=True, max_items=1500)
+    add_neg_folder(work_dir / "clean_v22" / "abo_rooms", "abo_rooms", "abo_rooms_rugs (CC-BY-4.0)", repeat=5, is_real=True)
+
+    # Strictly curated commercial_data_640 buckets (distractor_pack_640 permanently excluded)
+    comm_specs = {
+        "sd15": ("pos", 800, 2, True),
+        "synth_flat_receipt": ("pos", 700, 1, False),
+        "synth_spiral_sliver": ("pos", 700, 1, False),
+        "synth_white_on_white": ("pos", 400, 1, False),
+        "coco_neg": ("neg", 0, 1, True),
+        "synth_white_desk_neg": ("neg", 350, 1, False),
+    }
+    comm_root = work_dir / "commercial_data_640"
+    if comm_root.is_dir():
+        for sub in sorted(p for p in comm_root.iterdir() if p.is_dir()):
+            rel_key = f"commercial_data_640/{sub.name}"
+            if rel_key.lower() in excluded_buckets or sub.name.lower() in excluded_buckets:
+                print(f"  [skip] {rel_key} (excluded by denylist)")
                 continue
-            if "neg" in sub_low:
-                is_real = not sub_low.startswith("synth_")
-                add_neg_folder(sub, repeat=1, label=f"{root_name}/{sub.name}", is_real=is_real)
+            spec = comm_specs.get(sub.name)
+            if spec is None:
+                print(f"  [skip] {rel_key} (not in v2.2.1 curated recipe)")
+                continue
+            kind, cap, rep, is_real = spec
+            if kind == "pos":
+                add_pos_folder(sub, rel_key, rel_key, repeat=rep, is_real=is_real, max_items=cap)
             else:
-                is_synth = sub_low.startswith("synth_")
-                cap = 1500 if (root_name == "commercial_data_640" and is_synth) else 0
-                add_pos_folder(
-                    sub,
-                    repeat=1,
-                    label=f"{root_name}/{sub.name}",
-                    is_real=not is_synth,
-                    max_items=cap,
-                )
+                add_neg_folder(sub, rel_key, rel_key, repeat=rep, is_real=is_real, max_items=cap)
 
-    return buckets, cc0_textures
+    return buckets, cc0_textures_ram
 
 
 def stratified_unique_split(
-    buckets: dict[str, list[tuple[Path, Path | None, float, int, bool]]],
+    buckets: dict[str, list[tuple[Path, Path | None, float, int, bool, str]]],
     val_frac: float = 0.05,
     seed: int = 42,
-) -> tuple[list[tuple[Path, Path | None, float, bool]], list[tuple[Path, Path | None, float, bool]]]:
-    """Splits strictly on unique image paths per bucket BEFORE applying train repeat factors."""
+) -> tuple[
+    list[tuple[Path, Path | None, float, bool]],
+    list[tuple[Path, Path | None, float, bool]],
+    list[Path],
+]:
+    """
+    Splits strictly on unique image paths per bucket BEFORE applying train repeat factors.
+    Returns (train_pairs, val_pairs, train_scene_bgs) with asserted zero leakage.
+    """
     rng = random.Random(seed)
     train_pairs: list[tuple[Path, Path | None, float, bool]] = []
     val_pairs: list[tuple[Path, Path | None, float, bool]] = []
+    train_scene_bg_set: set[Path] = set()
+
     for key in sorted(buckets.keys()):
         items = list(buckets[key])
         rng.shuffle(items)
         n_val = max(1, int(round(len(items) * val_frac))) if len(items) >= 20 else 0
-        for ip, mp, is_doc, _rep, is_real in items[:n_val]:
+        for ip, mp, is_doc, _rep, is_real, _bk in items[:n_val]:
             val_pairs.append((ip, mp, is_doc, is_real))
-        for ip, mp, is_doc, rep, is_real in items[n_val:]:
+        for ip, mp, is_doc, rep, is_real, bk in items[n_val:]:
             for _ in range(rep):
                 train_pairs.append((ip, mp, is_doc, is_real))
+            if bk in SCENE_BG_BUCKETS and mp is None:
+                train_scene_bg_set.add(ip)
+
     rng.shuffle(train_pairs)
     rng.shuffle(val_pairs)
+    train_scene_bgs = sorted(train_scene_bg_set)
+
     train_set = {p[0] for p in train_pairs}
     val_set = {p[0] for p in val_pairs}
-    assert train_set.isdisjoint(val_set), f"Train/val leakage detected: {len(train_set & val_set)} overlapping files!"
-    return train_pairs, val_pairs
+    assert train_set.isdisjoint(val_set), f"Train/val leakage detected: {len(train_set & val_set)} overlaps!"
+    assert train_scene_bg_set.isdisjoint(val_set), f"Scene-bg/val leakage detected: {len(train_scene_bg_set & val_set)} overlaps!"
+    return train_pairs, val_pairs, train_scene_bgs
 
 
 def build_student_model(encoder_name: str, dual_head: bool, fpn_ch: int, s2_ch: int):
@@ -242,6 +314,65 @@ def build_student_model(encoder_name: str, dual_head: bool, fpn_ch: int, s2_ch: 
     return PureXnnpackFPNStudent()
 
 
+class ModelEMA:
+    def __init__(self, model, decay: float = 0.996):
+        import torch
+
+        self.decay = decay
+        self.ema = copy.deepcopy(model).eval()
+        for p in self.ema.parameters():
+            p.requires_grad_(False)
+        self.updates = 0
+        self._torch = torch
+
+    def update(self, model) -> None:
+        with self._torch.no_grad():
+            self.updates += 1
+            d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+            msd = model.state_dict()
+            for k, v in self.ema.state_dict().items():
+                if v.dtype.is_floating_point:
+                    v.mul_(d).add_(msd[k].detach(), alpha=1.0 - d)
+                else:
+                    v.copy_(msd[k])
+
+
+def compute_seg_loss(m_log, y_m, y_d, bce_none, neg_ohem_frac: float = 0.15):
+    """
+    Positives-only Dice + BCE (NEVER computes Dice on all-zero negative masks!)
+    plus negative hard-pixel OHEM BCE (50% full mean + 50% top-15% hardest pixels).
+    """
+    import torch
+
+    pos_mask = y_d.squeeze(1) > 0.5
+    neg_mask = ~pos_mask
+    bs = max(1, m_log.size(0))
+    total = m_log.new_zeros(())
+
+    if pos_mask.any():
+        lm = m_log[pos_mask].float()
+        ym = y_m[pos_mask].float()
+        bce_pos = bce_none(lm, ym).mean()
+        p = torch.sigmoid(lm)
+        inter = (p * ym).sum(dim=(1, 2, 3))
+        union = p.sum(dim=(1, 2, 3)) + ym.sum(dim=(1, 2, 3))
+        dice_pos = (1.0 - (2.0 * inter + 1.0) / (union + 1.0)).mean()
+        pos_w = float(pos_mask.sum().item()) / float(bs)
+        total = total + pos_w * (bce_pos + dice_pos)
+
+    if neg_mask.any():
+        ln = m_log[neg_mask].float()
+        yn = y_m[neg_mask].float()
+        bn = bce_none(ln, yn).flatten(1)
+        k = max(1, int(round(bn.size(1) * neg_ohem_frac)))
+        hard_bce = bn.topk(k, dim=1).values.mean()
+        bce_neg = 0.5 * bn.mean() + 0.5 * hard_bce
+        neg_w = float(neg_mask.sum().item()) / float(bs)
+        total = total + neg_w * bce_neg
+
+    return total
+
+
 def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16: Path) -> dict:
     import onnx
     from onnx import TensorProto, helper, numpy_helper
@@ -260,9 +391,10 @@ def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16
                 return torch.sigmoid(out[0]), torch.sigmoid(out[1])
             return torch.sigmoid(out)
 
-    cpu_net = WrapProb(model.cpu().eval()).eval()
+    cpu_net = WrapProb(model.cpu().float().eval()).eval()
     dummy = torch.randn(1, 3, img_size, img_size)
     fp32_tmp = Path("/content") / f"{out_w16.stem}_fp32.onnx"
+    fp32_tmp.parent.mkdir(parents=True, exist_ok=True)
     out_names = ["probs", "doc_prob"] if dual_head else ["probs"]
     try:
         torch.onnx.export(
@@ -315,55 +447,21 @@ def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16
     }
 
 
-def train_one(
-    target_name: str,
-    encoder_name: str,
+def make_dataset(
+    pairs: list[tuple[Path, Path | None, float, bool]],
     img_size: int,
-    dual_head: bool,
-    fpn_ch: int,
-    s2_ch: int,
-    train_pairs: list[tuple[Path, Path | None, float, bool]],
-    val_pairs: list[tuple[Path, Path | None, float, bool]],
-    cc0_textures: list[Path],
-    args: argparse.Namespace,
-) -> None:
-    import albumentations as A
-    from albumentations.pytorch import ToTensorV2
-    import shutil
+    tf,
+    is_train: bool,
+    cc0_textures_ram: list[np.ndarray],
+    train_scene_bgs: list[Path],
+    cc0_swap_prob: float,
+    stripe_prob: float,
+):
     import torch
-    import torch.nn as nn
-    from torch.utils.data import DataLoader, Dataset
+    from torch.utils.data import Dataset
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    amp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
-    vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if torch.cuda.is_available() else 0.0
-    if args.batch_size > 0:
-        batch_size = args.batch_size
-    elif vram_gb >= 35:
-        batch_size = 64 if img_size == 256 else 32
-    elif vram_gb >= 20:
-        batch_size = 32 if img_size == 256 else 16
-    else:
-        batch_size = 24 if img_size == 256 else 8
-    num_workers = min(8, os.cpu_count() or 4)
-    print(f"\n==================== TRAIN {target_name} ({encoder_name}, {img_size}px, bs={batch_size}, nw={num_workers}, ep={args.epochs}) ====================")
-
-    train_tf = A.Compose([
-        A.RandomRotate90(p=0.75),
-        A.HorizontalFlip(p=0.5),
-        A.VerticalFlip(p=0.25),
-        A.Affine(scale=(0.82, 1.06), translate_percent=(-0.04, 0.04), rotate=(-12, 12), border_mode=cv2.BORDER_REFLECT_101, p=0.45),
-        A.RandomShadow(shadow_roi=(0, 0, 1, 1), num_shadows_limit=(1, 3), shadow_dimension=5, p=0.40),
-        A.RandomBrightnessContrast(brightness_limit=0.24, contrast_limit=0.24, p=0.60),
-        A.HueSaturationValue(hue_shift_limit=16, sat_shift_limit=26, val_shift_limit=20, p=0.40),
-        A.ImageCompression(quality_range=(55, 95), p=0.30),
-        A.Normalize(mean=MEAN, std=STD),
-        ToTensorV2(),
-    ])
-    val_tf = A.Compose([A.Normalize(mean=MEAN, std=STD), ToTensorV2()])
-
-    class CleanV22Dataset(Dataset):
-        def __init__(self, pairs, tf, is_train: bool):
+    class CleanV221Dataset(Dataset):
+        def __init__(self):
             self.pairs = pairs
             self.tf = tf
             self.is_train = is_train
@@ -376,27 +474,57 @@ def train_one(
             ip, mp, is_doc, is_real = self.pairs[idx]
             bgr = cv2.imread(str(ip), cv2.IMREAD_COLOR)
             if bgr is None:
-                print(f"  [warn] unreadable image skipped safely: {ip}")
                 rgb = np.zeros((img_size, img_size, 3), dtype=np.uint8)
                 msk_f = np.zeros((img_size, img_size), dtype=np.float32)
                 aug = self.tf(image=rgb, mask=msk_f)
                 return aug["image"], aug["mask"].unsqueeze(0), torch.tensor([0.0], dtype=torch.float32)
+
             h, w = bgr.shape[:2]
             if mp is not None:
                 m_raw = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
                 if m_raw is None:
-                    print(f"  [warn] unreadable mask treated as empty: {mp}")
                     msk = np.zeros((h, w), dtype=np.uint8)
                     is_doc = 0.0
                 else:
                     msk = (m_raw > 127).astype(np.uint8) * 255
-                swap_p = args.cc0_swap_prob if is_real else min(0.10, args.cc0_swap_prob * 0.2)
-                if self.is_train and cc0_textures and rng.random() < swap_p and m_raw is not None:
-                    bg = cv2.imread(str(rng.choice(cc0_textures)), cv2.IMREAD_COLOR)
-                    if bg is not None:
-                        bgr, msk = aug_hc.composite_on_background(bgr, msk, bg, rng, vivid=(rng.random() < 0.45), add_cast_shadow=(rng.random() < 0.35))
-                if self.is_train and rng.random() < args.stripe_prob and m_raw is not None:
-                    bgr = aug_hc.inject_colored_header_stripe(bgr, msk, rng)
+
+                if self.is_train and m_raw is not None:
+                    if is_real and rng.random() < cc0_swap_prob:
+                        use_scene = bool(train_scene_bgs) and (rng.random() < 0.55 or not cc0_textures_ram)
+                        if use_scene:
+                            bg = cv2.imread(str(rng.choice(train_scene_bgs)), cv2.IMREAD_COLOR)
+                            if bg is not None:
+                                sr = (0.38, 0.98) if rng.random() < 0.60 else (1.0, 1.0)
+                                bgr, msk = aug_hc.composite_on_background(
+                                    bgr, msk, bg, rng,
+                                    vivid=(rng.random() < 0.30),
+                                    add_cast_shadow=(rng.random() < 0.35),
+                                    is_scene_bg=True,
+                                    scale_range=sr,
+                                )
+                        elif cc0_textures_ram:
+                            bg = rng.choice(cc0_textures_ram)
+                            sr = (0.42, 0.98) if rng.random() < 0.45 else (1.0, 1.0)
+                            bgr, msk = aug_hc.composite_on_background(
+                                bgr, msk, bg, rng,
+                                vivid=(rng.random() < 0.50),
+                                add_cast_shadow=(rng.random() < 0.35),
+                                is_scene_bg=False,
+                                scale_range=sr,
+                            )
+                    elif (not is_real) and train_scene_bgs and rng.random() < 0.15:
+                        bg = cv2.imread(str(rng.choice(train_scene_bgs)), cv2.IMREAD_COLOR)
+                        if bg is not None:
+                            bgr, msk = aug_hc.composite_on_background(
+                                bgr, msk, bg, rng,
+                                vivid=(rng.random() < 0.25),
+                                add_cast_shadow=(rng.random() < 0.30),
+                                is_scene_bg=True,
+                                scale_range=(0.45, 0.98),
+                            )
+
+                    if rng.random() < stripe_prob:
+                        bgr = aug_hc.inject_colored_header_stripe(bgr, msk, rng)
             else:
                 msk = np.zeros((h, w), dtype=np.uint8)
 
@@ -405,29 +533,101 @@ def train_one(
             aug = self.tf(image=rgb, mask=msk_f)
             return aug["image"], aug["mask"].unsqueeze(0), torch.tensor([is_doc], dtype=torch.float32)
 
+    return CleanV221Dataset()
+
+
+def train_one(
+    target_name: str,
+    encoder_name: str,
+    img_size: int,
+    dual_head: bool,
+    fpn_ch: int,
+    s2_ch: int,
+    train_pairs: list[tuple[Path, Path | None, float, bool]],
+    val_pairs: list[tuple[Path, Path | None, float, bool]],
+    cc0_textures_ram: list[np.ndarray],
+    train_scene_bgs: list[Path],
+    args: argparse.Namespace,
+) -> None:
+    import albumentations as A
+    from albumentations.pytorch import ToTensorV2
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader
+
+    use_cuda = torch.cuda.is_available() and not args.dry_run
+    device = torch.device("cuda" if use_cuda else "cpu")
+    if use_cuda:
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    amp_dtype = torch.bfloat16 if (use_cuda and torch.cuda.is_bf16_supported()) else torch.float16
+    vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if use_cuda else 0.0
+
+    if args.dry_run:
+        batch_size = 8
+        num_workers = 0
+    else:
+        if args.batch_size > 0:
+            batch_size = args.batch_size
+        elif vram_gb >= 35:
+            batch_size = 128 if img_size == 256 else 48
+        elif vram_gb >= 20:
+            batch_size = 96 if img_size == 256 else 32
+        else:
+            batch_size = 32 if img_size == 256 else 16
+        num_workers = min(8, os.cpu_count() or 4)
+
+    print(
+        f"\n==================== TRAIN v2.2.1 {target_name} ({encoder_name}, {img_size}px, "
+        f"bs={batch_size}, nw={num_workers}, ep={args.epochs}, dev={device}) ===================="
+    )
+
+    train_tf = A.Compose([
+        A.RandomRotate90(p=0.75),
+        A.HorizontalFlip(p=0.5),
+        A.VerticalFlip(p=0.25),
+        A.Affine(scale=(0.82, 1.06), translate_percent=(-0.04, 0.04), rotate=(-12, 12), border_mode=cv2.BORDER_REFLECT_101, p=0.45),
+        A.RandomShadow(shadow_roi=(0, 0, 1, 1), num_shadows_limit=(1, 3), shadow_dimension=5, p=0.35),
+        A.RandomBrightnessContrast(brightness_limit=0.24, contrast_limit=0.24, p=0.60),
+        A.HueSaturationValue(hue_shift_limit=16, sat_shift_limit=26, val_shift_limit=20, p=0.40),
+        A.ImageCompression(quality_range=(55, 95), p=0.25),
+        A.Normalize(mean=MEAN, std=STD),
+        ToTensorV2(),
+    ])
+    val_tf = A.Compose([A.Normalize(mean=MEAN, std=STD), ToTensorV2()])
+
+    train_ds = make_dataset(train_pairs, img_size, train_tf, True, cc0_textures_ram, train_scene_bgs, args.cc0_swap_prob, args.stripe_prob)
+    val_ds = make_dataset(val_pairs, img_size, val_tf, False, [], [], 0.0, 0.0)
+
     train_loader = DataLoader(
-        CleanV22Dataset(train_pairs, train_tf, True),
+        train_ds,
         batch_size=batch_size,
         shuffle=True,
         drop_last=True,
         num_workers=num_workers,
-        pin_memory=True,
+        pin_memory=use_cuda,
         persistent_workers=(num_workers > 0),
     )
     val_loader = DataLoader(
-        CleanV22Dataset(val_pairs, val_tf, False),
+        val_ds,
         batch_size=batch_size,
         shuffle=False,
         num_workers=min(4, num_workers),
-        pin_memory=True,
+        pin_memory=use_cuda,
     )
 
     model = build_student_model(encoder_name, dual_head, fpn_ch, s2_ch).to(device)
+    if use_cuda:
+        model = model.to(memory_format=torch.channels_last)
+    ema = ModelEMA(model, decay=0.996)
+
     teacher = None
-    if args.use_kd:
+    if args.use_kd and not args.dry_run:
         if TEACHER_CKPT.is_file():
             try:
                 import segmentation_models_pytorch as smp
+
                 teacher = smp.FPN(
                     encoder_name="tu-convnext_small.fb_in22k_ft_in1k_384",
                     encoder_weights=None,
@@ -435,72 +635,80 @@ def train_one(
                     classes=1,
                 ).to(device)
                 t_ck = torch.load(TEACHER_CKPT, map_location=device, weights_only=False)
-                state = t_ck.get("model", t_ck) if isinstance(t_ck, dict) else t_ck
-                teacher.load_state_dict(state, strict=False)
+                teacher.load_state_dict(t_ck.get("model", t_ck) if isinstance(t_ck, dict) else t_ck, strict=False)
                 teacher.eval()
                 for p in teacher.parameters():
                     p.requires_grad_(False)
                 print(f"  Teacher KD ENABLED from {TEACHER_CKPT}")
             except Exception as e:
-                print(f"  [warn] Teacher KD unavailable ({e}); falling back to hard-GT only")
+                print(f"  [warn] Teacher KD unavailable ({e}); using hard-GT only")
                 teacher = None
         else:
-            print(f"  [warn] --use-kd requested but checkpoint missing: {TEACHER_CKPT}; using hard-GT only")
+            print(f"  [warn] --use-kd requested but checkpoint missing: {TEACHER_CKPT}")
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    try:
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4, fused=use_cuda)
+    except TypeError:
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=args.lr * 0.05)
-    bce = nn.BCEWithLogitsLoss()
+    bce_none = nn.BCEWithLogitsLoss(reduction="none")
+    bce_doc = nn.BCEWithLogitsLoss()
 
-    def dice_loss(logits, target):
-        p = torch.sigmoid(logits)
-        inter = (p * target).sum(dim=(1, 2, 3))
-        union = p.sum(dim=(1, 2, 3)) + target.sum(dim=(1, 2, 3))
-        return (1.0 - (2.0 * inter + 1.0) / (union + 1.0)).mean()
-
-    best_score = -1.0
-    best_ckpt = WORK_DIR / f"{target_name}_best.pt"
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    for ep in range(1, args.epochs + 1):
-        t0 = time.time()
+    if args.dry_run:
         model.train()
-        loss_sum = 0.0
-        for x, y_m, y_d in train_loader:
-            x, y_m, y_d = x.to(device, non_blocking=True), y_m.to(device, non_blocking=True), y_d.to(device, non_blocking=True)
+        it = iter(train_loader)
+        for step in range(1, 3):
+            x, y_m, y_d = next(it)
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=torch.cuda.is_available()):
-                out = model(x)
-                m_log = out[0] if dual_head else out
-                hard_loss = bce(m_log, y_m) + dice_loss(m_log, y_m)
-                if teacher is not None:
-                    with torch.no_grad():
-                        tx = torch.nn.functional.interpolate(x, size=(640, 640), mode="bilinear", align_corners=False) if img_size != 640 else x
-                        t_prob = torch.sigmoid(teacher(tx))
-                        if t_prob.shape[-2:] != (img_size, img_size):
-                            t_prob = torch.nn.functional.interpolate(t_prob, size=(img_size, img_size), mode="bilinear", align_corners=False)
-                    loss = 0.65 * hard_loss + 0.35 * bce(m_log, t_prob)
-                else:
-                    loss = hard_loss
-                if dual_head:
-                    loss = loss + 0.35 * bce(out[1], y_d)
+            out = model(x)
+            m_log = out[0] if dual_head else out
+            loss = compute_seg_loss(m_log, y_m, y_d, bce_none)
+            if dual_head:
+                loss = loss + 0.35 * bce_doc(out[1], y_d)
+            assert torch.isfinite(loss), f"Non-finite loss at dry-run step {step}: {loss}"
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
-            loss_sum += float(loss.item())
-        sched.step()
+            ema.update(model)
+            pos_n = int((y_d > 0.5).sum().item())
+            print(f"  [DRY-RUN] step {step}/2 | loss={loss.item():.4f} | batch_pos={pos_n}/{x.size(0)} | x={tuple(x.shape)} m_log={tuple(m_log.shape)}")
+        return
 
-        model.eval()
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    last_ckpt = OUT_DIR / f"{target_name}_v221_last.pt"
+    best_ckpt = OUT_DIR / f"{target_name}_v221_best.pt"
+    out_w16 = OUT_DIR / f"{target_name}_v221_w16.onnx"
+    out_metrics = OUT_DIR / f"{target_name}_v221_metrics.json"
+
+    start_epoch = 1
+    best_score = -1e9
+    if args.resume and last_ckpt.is_file():
+        ck_l = torch.load(last_ckpt, map_location=device, weights_only=False)
+        model.load_state_dict(ck_l["model"])
+        ema.ema.load_state_dict(ck_l["ema"])
+        ema.updates = int(ck_l.get("ema_updates", 0))
+        opt.load_state_dict(ck_l["opt"])
+        sched.load_state_dict(ck_l["sched"])
+        start_epoch = int(ck_l["epoch"]) + 1
+        best_score = float(ck_l.get("best_score", -1e9))
+        print(f"  Resumed {target_name} from epoch {start_epoch - 1} (best_score={best_score:.4f})")
+
+    def eval_net(net) -> tuple[float, float, float, float]:
+        net.eval()
         pos_ious, neg_fps = [], []
-        doc_fp, doc_neg, doc_fn, doc_pos = 0, 0, 0, 0
+        doc_fp = doc_neg = doc_fn = doc_pos = 0
         with torch.no_grad():
             for x, y_m, y_d in val_loader:
-                x, y_m, y_d = x.to(device), y_m.to(device), y_d.to(device)
-                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=torch.cuda.is_available()):
-                    out = model(x)
+                x = x.to(device, non_blocking=True)
+                if use_cuda:
+                    x = x.to(memory_format=torch.channels_last)
+                y_m = y_m.to(device, non_blocking=True)
+                y_d = y_d.to(device, non_blocking=True)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
+                    out = net(x)
                     m_log = out[0] if dual_head else out
-                pred = torch.sigmoid(m_log) >= 0.5
+                pred = torch.sigmoid(m_log.float()) >= 0.5
                 tgt = y_m >= 0.5
-                d_prob = torch.sigmoid(out[1]) if dual_head else None
+                d_prob = torch.sigmoid(out[1].float()) if dual_head else None
                 for b in range(x.size(0)):
                     if y_d[b].item() > 0.5:
                         inter = (pred[b] & tgt[b]).sum().item()
@@ -520,26 +728,95 @@ def train_one(
         mean_neg = float(np.mean(neg_fps)) if neg_fps else 0.0
         doc_fpr = (doc_fp / doc_neg) if doc_neg > 0 else 0.0
         doc_fnr = (doc_fn / doc_pos) if doc_pos > 0 else 0.0
-        score = mean_iou - 2.0 * mean_neg
+        return mean_iou, mean_neg, doc_fpr, doc_fnr
+
+    for ep in range(start_epoch, args.epochs + 1):
+        t0 = time.time()
+        model.train()
+        loss_sum = 0.0
+        for x, y_m, y_d in train_loader:
+            x = x.to(device, non_blocking=True)
+            if use_cuda:
+                x = x.to(memory_format=torch.channels_last)
+            y_m = y_m.to(device, non_blocking=True)
+            y_d = y_d.to(device, non_blocking=True)
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
+                out = model(x)
+                m_log = out[0] if dual_head else out
+                hard_loss = compute_seg_loss(m_log, y_m, y_d, bce_none)
+                if teacher is not None:
+                    with torch.no_grad():
+                        tx = torch.nn.functional.interpolate(x.float(), size=(640, 640), mode="bilinear", align_corners=False) if img_size != 640 else x.float()
+                        t_prob = torch.sigmoid(teacher(tx))
+                        if t_prob.shape[-2:] != (img_size, img_size):
+                            t_prob = torch.nn.functional.interpolate(t_prob, size=(img_size, img_size), mode="bilinear", align_corners=False)
+                    loss = 0.65 * hard_loss + 0.35 * bce_doc(m_log.float(), t_prob.float())
+                else:
+                    loss = hard_loss
+                if dual_head:
+                    loss = loss + 0.35 * bce_doc(out[1].float(), y_d.float())
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
+            ema.update(model)
+            loss_sum += float(loss.item())
+        sched.step()
+
+        r_iou, r_neg, r_fpr, r_fnr = eval_net(model)
+        e_iou, e_neg, e_fpr, e_fnr = eval_net(ema.ema)
+        r_score = r_iou - 2.0 * r_neg - (0.15 * (r_fpr + r_fnr) if dual_head else 0.0)
+        e_score = e_iou - 2.0 * e_neg - (0.15 * (e_fpr + e_fnr) if dual_head else 0.0)
+        use_ema = e_score >= r_score
+        mean_iou, mean_neg, doc_fpr, doc_fnr, score = (
+            (e_iou, e_neg, e_fpr, e_fnr, e_score) if use_ema else (r_iou, r_neg, r_fpr, r_fnr, r_score)
+        )
+        tag = "ema" if use_ema else "raw"
         doc_str = f" | docFPR={doc_fpr:.4f} docFNR={doc_fnr:.4f}" if dual_head else ""
-        print(f"  Ep {ep:02d}/{args.epochs} | loss={loss_sum/max(1,len(train_loader)):.4f} | valIoU={mean_iou:.4f} | negFP={mean_neg:.4f}{doc_str} | {time.time()-t0:.1f}s")
+        print(f"  Ep {ep:02d}/{args.epochs} [{tag}] | loss={loss_sum/max(1,len(train_loader)):.4f} | valIoU={mean_iou:.4f} | negFP={mean_neg:.4f}{doc_str} | {time.time()-t0:.1f}s")
+
         if score > best_score:
             best_score = score
+            chosen = ema.ema.state_dict() if use_ema else model.state_dict()
             torch.save(
-                {"model": model.state_dict(), "val_iou": mean_iou, "neg_fp": mean_neg, "doc_fpr": doc_fpr, "doc_fnr": doc_fnr, "epoch": ep},
+                {
+                    "model": chosen,
+                    "used": tag,
+                    "val_iou": mean_iou,
+                    "neg_fp": mean_neg,
+                    "doc_fpr": doc_fpr,
+                    "doc_fnr": doc_fnr,
+                    "epoch": ep,
+                    "best_score": best_score,
+                },
                 best_ckpt,
             )
+            print(f"    -> New best saved ({best_score:.4f}, {tag})")
+
+        torch.save(
+            {
+                "epoch": ep,
+                "model": model.state_dict(),
+                "ema": ema.ema.state_dict(),
+                "ema_updates": ema.updates,
+                "opt": opt.state_dict(),
+                "sched": sched.state_dict(),
+                "best_score": best_score,
+            },
+            last_ckpt,
+        )
 
     ck = torch.load(best_ckpt, map_location="cpu", weights_only=False)
-    model.load_state_dict(ck["model"])
-    shutil.copy2(best_ckpt, OUT_DIR / f"{target_name}_v22_best.pt")
-    out_w16 = OUT_DIR / f"{target_name}_v22_w16.onnx"
-    export_info = export_w16_with_xnnpack_audit(model, img_size, dual_head, out_w16)
+    model_cpu = build_student_model(encoder_name, dual_head, fpn_ch, s2_ch)
+    model_cpu.load_state_dict(ck["model"])
+    export_info = export_w16_with_xnnpack_audit(model_cpu, img_size, dual_head, out_w16)
     metrics = {
+        "version": "2.2.1",
         "target": target_name,
         "encoder": encoder_name,
         "img_size": img_size,
         "best_epoch": ck["epoch"],
+        "best_used": ck.get("used", "raw"),
         "val_iou": round(ck["val_iou"], 4),
         "neg_fp": round(ck["neg_fp"], 5),
         "export": export_info,
@@ -547,7 +824,7 @@ def train_one(
     if dual_head:
         metrics["doc_fpr"] = round(ck.get("doc_fpr", 0.0), 5)
         metrics["doc_fnr"] = round(ck.get("doc_fnr", 0.0), 5)
-    (OUT_DIR / f"{target_name}_v22_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    out_metrics.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     print(f"  DONE {target_name}: bestIoU={metrics['val_iou']} negFP={metrics['neg_fp']} -> {out_w16} ({export_info['w16_mb']} MB)")
 
 
@@ -555,30 +832,51 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", choices=["live256", "stage2_512", "both"], default="both")
     ap.add_argument("--stage2-encoder", default="mobilenetv4_conv_medium.e500_r256_in1k")
+    ap.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
     ap.add_argument("--epochs", type=int, default=15)
     ap.add_argument("--batch-size", type=int, default=0)
     ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--cc0-swap-prob", type=float, default=0.50)
+    ap.add_argument("--cc0-swap-prob", type=float, default=0.60)
     ap.add_argument("--stripe-prob", type=float, default=0.08)
     ap.add_argument("--use-kd", action="store_true", default=False)
+    ap.add_argument("--resume", action="store_true", default=False)
+    ap.add_argument("--dry-run", action="store_true", default=False)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     random.seed(args.seed)
     np.random.seed(args.seed)
+    interrupted = False
     try:
-        buckets, cc0_textures = collect_pairs_and_textures()
-        train_pairs, val_pairs = stratified_unique_split(buckets, val_frac=0.05, seed=args.seed)
-        print(f"Leak-free stratified split -> train={len(train_pairs)} (with repeats), val={len(val_pairs)} (unique only)")
+        buckets, cc0_textures_ram = collect_pairs_and_textures(args.work_dir, skip_extract=args.dry_run)
+        train_pairs, val_pairs, train_scene_bgs = stratified_unique_split(buckets, val_frac=0.05, seed=args.seed)
+        pos_n = sum(1 for _, _, d, _ in train_pairs if d > 0.5)
+        neg_n = len(train_pairs) - pos_n
+        real_pos_n = sum(1 for _, _, d, is_r in train_pairs if d > 0.5 and is_r)
+        print(
+            f"Leak-free v2.2.1 split -> train={len(train_pairs)} (pos={pos_n}, neg={neg_n}, "
+            f"neg_ratio={neg_n/max(1,len(train_pairs)):.3f}, real_pos_share={real_pos_n/max(1,pos_n):.3f}), "
+            f"val={len(val_pairs)} (unique only), train_scene_bgs={len(train_scene_bgs)}"
+        )
+
+        if args.dry_run:
+            train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures_ram, train_scene_bgs, args)
+            print("DRY-RUN COMPLETE: OK!")
+            return 0
 
         if args.target in ("live256", "both"):
-            train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures, args)
+            train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures_ram, train_scene_bgs, args)
         if args.target in ("stage2_512", "both"):
-            train_one("stage2_512_mnv4", args.stage2_encoder, 512, False, 128, 48, train_pairs, val_pairs, cc0_textures, args)
+            train_one("stage2_512_mnv4", args.stage2_encoder, 512, False, 128, 48, train_pairs, val_pairs, cc0_textures_ram, train_scene_bgs, args)
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\nManual interrupt (KeyboardInterrupt) — keeping Colab GPU alive!")
+        return 130
     finally:
-        if os.environ.get("COLAB_AUTO_UNASSIGN", "1") == "1":
+        if (not args.dry_run) and (not interrupted) and os.environ.get("COLAB_AUTO_UNASSIGN", "1") == "1":
             try:
                 from google.colab import runtime
+
                 print("Auto-unassigning Colab GPU in 15s to protect CU...")
                 time.sleep(15)
                 runtime.unassign()
