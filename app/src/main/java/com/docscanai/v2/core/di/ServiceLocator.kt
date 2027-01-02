@@ -201,7 +201,7 @@ object ServiceLocator {
             OnnxModel.load(factory, file)?.also {
                 Diag.log(
                     TAG,
-                    "Stage-2 W16 ONNX loaded bytes=${file.length()} useXnnpack=$stage2UseXnnpack shape=${it.inputShape?.contentToString()} inputs=${it.inputNames} outputs=${it.outputNames}"
+                    "Stage-2 ONNX loaded file=${file.name} bytes=${file.length()} useXnnpack=$stage2UseXnnpack shape=${it.inputShape?.contentToString()} inputs=${it.inputNames} outputs=${it.outputNames}"
                 )
             }
         } catch (t: Throwable) {

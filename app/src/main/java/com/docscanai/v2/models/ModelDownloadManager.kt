@@ -77,7 +77,7 @@ class ModelDownloadManager(
         synchronized(bundledLock) {
             // Prune obsolete extracted directories from older app versions.
             val modelsRoot = File(context.filesDir, MODELS_DIR)
-            for (obsolete in listOf("fairscan_v12_fp32", "mobileclip2_s0_w16")) {
+            for (obsolete in listOf("fairscan_v12_fp32", "mobileclip2_s0_w16", "stage2_convnext_small_640_w16")) {
                 val oldDir = File(modelsRoot, obsolete)
                 if (oldDir.exists()) runCatching { oldDir.deleteRecursively() }
             }

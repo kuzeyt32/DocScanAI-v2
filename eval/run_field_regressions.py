@@ -563,9 +563,10 @@ def main() -> int:
 
     live_path = MODELS_DIR / "live_student_256_w16.onnx"
     fs_path = MODELS_DIR / "fairscan_v1.2.0_fp32.onnx"
+    s2_int8 = MODELS_DIR / "stage2_convnext_small_640_int8.onnx"
     s2_640 = MODELS_DIR / "stage2_convnext_small_640_w16.onnx"
     s2_512 = MODELS_DIR / "stage2_convnext_nano_512_w16.onnx"
-    s2_path = s2_640 if s2_640.is_file() else s2_512
+    s2_path = s2_int8 if s2_int8.is_file() else (s2_640 if s2_640.is_file() else s2_512)
     dg_path = MODELS_DIR / "mobileclip2_s0_vision_w16.onnx"
     pb_path = MODELS_DIR / "doc_gate_prompts_v1.bin"
 

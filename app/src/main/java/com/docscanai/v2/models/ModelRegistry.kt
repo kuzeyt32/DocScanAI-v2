@@ -35,7 +35,7 @@ data class ModelSpec(
  *
  * Page detection uses the bundled **256×256 Dual-Head Live Student W16 ONNX** (`Apache-2.0`,
  * `probs` + `doc_prob`) under `assets/models/live_student_256_w16.onnx` plus the bundled
- * **Stage-2 ConvNeXt-Small 640 W16 ONNX** for high-accuracy capture refinement, so detection works
+ * **Stage-2 ConvNeXt-Small 640 Static INT8 QDQ ONNX** for high-accuracy capture refinement, so detection works
  * offline out of the box. Only **UVDoc 45x31 grid dewarp** (~31.8 MB, Apache-2.0) is offered as
  * an optional one-time download for curved-page flattening.
  */
@@ -86,10 +86,10 @@ class ModelRegistry {
         const val BUNDLED_FAIRSCAN_DIR = "fairscan_v12_fp32"
         const val BUNDLED_FAIRSCAN_FILE_NAME = "fairscan_v1.2.0_fp32.onnx"
 
-        /** Bundled Stage-2 ConvNeXt-Small FPN W16 ONNX (640x640 capture-only segmenter). */
-        const val BUNDLED_STAGE2_ASSET_PATH = "models/stage2_convnext_small_640_w16.onnx"
-        const val BUNDLED_STAGE2_DIR = "stage2_convnext_small_640_w16"
-        const val BUNDLED_STAGE2_FILE_NAME = "stage2_convnext_small_640_w16.onnx"
+        /** Bundled Stage-2 ConvNeXt-Small FPN Static INT8 QDQ ONNX (640x640 capture-only segmenter). */
+        const val BUNDLED_STAGE2_ASSET_PATH = "models/stage2_convnext_small_640_int8.onnx"
+        const val BUNDLED_STAGE2_DIR = "stage2_convnext_small_640_int8"
+        const val BUNDLED_STAGE2_FILE_NAME = "stage2_convnext_small_640_int8.onnx"
 
         /** Bundled MobileCLIP2-S0 W16 vision encoder + precomputed prompt bank (doc presence gate). */
         const val BUNDLED_DOC_GATE_ASSET_PATH = "models/mobileclip2_s0_vision_w16.onnx"
