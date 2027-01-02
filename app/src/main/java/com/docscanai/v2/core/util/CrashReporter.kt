@@ -48,6 +48,7 @@ object CrashReporter {
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             // 1) Always surface it in logcat under the single diagnostic tag.
             runCatching { Log.e(Diag.TAG, "FATAL UNCAUGHT", throwable) }
+            runCatching { Diag.flushForCrash() }
 
             // 2) Persist a report; must never itself crash the crash handler.
             runCatching { writeReport(appContext, thread, throwable) }

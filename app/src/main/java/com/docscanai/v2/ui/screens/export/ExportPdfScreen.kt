@@ -96,6 +96,7 @@ fun ExportPdfScreen(
     var pageSizeInitialized by rememberSaveable { mutableStateOf(false) }
     val savedPageSize by ServiceLocator.settingsRepository.exportPageSize
         .collectAsStateWithLifecycle(initialValue = null)
+    val pageSizeReady = pageSizeInitialized || savedPageSize != null
     var marginsEnabled by rememberSaveable { mutableStateOf(true) }
     var quality by rememberSaveable { mutableStateOf(DEFAULT_QUALITY) }
     var sourceTotalBytes by remember { mutableStateOf(0L) }
@@ -142,7 +143,7 @@ fun ExportPdfScreen(
     }
 
     fun startExport() {
-        if (exporting || pendingCount > 0) return
+        if (exporting || pendingCount > 0 || !pageSizeReady) return
         val pages = document.pages
         if (pages.isEmpty()) return
         exporting = true
@@ -329,7 +330,7 @@ fun ExportPdfScreen(
                 } else {
                     Button(
                         onClick = { startExport() },
-                        enabled = document.pages.isNotEmpty() && pendingCount == 0,
+                        enabled = document.pages.isNotEmpty() && pendingCount == 0 && pageSizeReady,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Filled.PictureAsPdf, contentDescription = null)

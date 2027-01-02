@@ -105,4 +105,18 @@ class DiagTest {
         assertTrue("Expected error marker", content.contains("E [Stage] failed"))
         assertTrue("Expected truncation marker", content.contains("…(truncated)"))
     }
+
+    @Test
+    fun flushForCrash_flushesBufferedDebugLineWithinTimeout() {
+        val dir = tmp.newFolder("diag_crash_flush")
+        Diag.initForTesting(dir, enabled = true)
+
+        Diag.log("Stage", "buffered-before-crash")
+        Diag.flushForCrash()
+
+        val logFile = File(dir, "diag_trace.log")
+        assertTrue("Expected log file to exist after flushForCrash", logFile.exists())
+        val content = logFile.readText()
+        assertTrue("Expected buffered debug line on disk, got: $content", content.contains("buffered-before-crash"))
+    }
 }

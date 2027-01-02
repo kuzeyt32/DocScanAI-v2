@@ -318,7 +318,7 @@ private fun CameraContent(
                 scope.launch(start = CoroutineStart.ATOMIC) {
                     if (!isActive || saved == null) {
                         runCatching { spoolFile.delete() }
-                        if (saved == null) stateMachine.onCaptureFailed()
+                        stateMachine.onCaptureFailed()
                         return@launch
                     }
                     // Immediately return the camera to DETECTING while disk-spooled processing runs in background.

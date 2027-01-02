@@ -15,6 +15,8 @@ import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
+import com.docscanai.v2.core.util.BitmapUtils
+import com.docscanai.v2.core.util.Diag
 import com.docscanai.v2.data.PageSize
 import com.docscanai.v2.data.ScannedPage
 import java.io.ByteArrayOutputStream
@@ -198,7 +200,11 @@ class AndroidPdfExporter(
         val bitmap = decodePageBitmap(page.imageFile, maxLongEdge, page.rotationDegrees) ?: return null
         return try {
             val out = ByteArrayOutputStream(256 * 1024)
-            bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+            val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+            if (!ok || out.size() == 0) {
+                Diag.warn("PdfExport", "JPEG compress failed for ${page.imageFile}")
+                return null
+            }
             EncodedJpeg(bitmap.width, bitmap.height, out.toByteArray())
         } finally {
             if (!bitmap.isRecycled) bitmap.recycle()
@@ -251,15 +257,14 @@ class AndroidPdfExporter(
                 if (scaled !== bitmap) bitmap.recycle()
                 bitmap = scaled
             }
-            val exifDeg = runCatching {
-                when (ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                    else -> 0
-                }
-            }.getOrDefault(0)
-            applyRotation(bitmap, rotationDegrees + exifDeg)
+            val exifOrient = runCatching {
+                ExifInterface(path).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            bitmap = BitmapUtils.applyExifOrientation(bitmap, exifOrient)
+            applyRotation(bitmap, rotationDegrees)
         } catch (t: Throwable) {
             if (!bitmap.isRecycled) bitmap.recycle()
             throw t

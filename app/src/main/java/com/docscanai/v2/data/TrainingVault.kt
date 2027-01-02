@@ -192,8 +192,9 @@ class TrainingVault(private val context: Context) {
             runCatching { it.delete() }
         }
         val jsons = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return
-        val sorted = jsons.sortedBy { it.lastModified() }.toMutableList()
         var totalBytes = dir.listFiles { f -> f.isFile }?.sumOf { it.length() } ?: 0L
+        if (jsons.size <= MAX_VAULT_ITEMS && totalBytes <= MAX_VAULT_BYTES) return
+        val sorted = selectEvictionOrder(jsons.toList()).toMutableList()
         while (sorted.size > MAX_VAULT_ITEMS || (totalBytes > MAX_VAULT_BYTES && sorted.isNotEmpty())) {
             val jf = sorted.removeAt(0)
             val stem = jf.name.removeSuffix(".json")
@@ -222,5 +223,18 @@ class TrainingVault(private val context: Context) {
         private const val JPEG_QUALITY = 92
         private const val MAX_VAULT_ITEMS = 1000
         private const val MAX_VAULT_BYTES = 300L * 1024L * 1024L
+        private val MANUALLY_CORRECTED_REGEX = Regex(""""manually_corrected"\s*:\s*true""")
+
+        internal fun isManuallyCorrectedJson(text: String): Boolean =
+            MANUALLY_CORRECTED_REGEX.containsMatchIn(text)
+
+        /** Orders eviction so uncorrected items are evicted oldest-first before manually corrected items. */
+        internal fun selectEvictionOrder(jsonFiles: List<File>): List<File> =
+            jsonFiles.sortedWith(
+                compareBy<File>(
+                    { f -> runCatching { isManuallyCorrectedJson(f.readText()) }.getOrDefault(false) },
+                    { f -> f.lastModified() }
+                )
+            )
     }
 }

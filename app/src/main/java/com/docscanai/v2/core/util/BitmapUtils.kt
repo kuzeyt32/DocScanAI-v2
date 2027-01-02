@@ -133,8 +133,13 @@ object BitmapUtils {
             }
             bmp = BitmapFactory.decodeFile(path, options) ?: return null
             bmp = downscaleToLongEdge(bmp, maxLongEdge)
-            val deg = exifDegrees(runCatching { ExifInterface(path) }.getOrNull())
-            if (deg == 0) bmp else rotate(bmp, deg)
+            val orientation = runCatching {
+                ExifInterface(path).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            applyExifOrientation(bmp, orientation)
         } catch (t: Throwable) {
             bmp?.let { runCatching { if (!it.isRecycled) it.recycle() } }
             Diag.logThrowable("BitmapUtils", t)
@@ -158,11 +163,15 @@ object BitmapUtils {
             }
             bmp = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
             bmp = downscaleToLongEdge(bmp, maxLongEdge)
-            val exif = runCatching {
-                resolver.openInputStream(uri)?.use { ExifInterface(it) }
-            }.getOrNull()
-            val deg = exifDegrees(exif)
-            if (deg == 0) bmp else rotate(bmp, deg)
+            val orientation = runCatching {
+                resolver.openInputStream(uri)?.use {
+                    ExifInterface(it).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                }
+            }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+            applyExifOrientation(bmp, orientation)
         } catch (t: Throwable) {
             bmp?.let { runCatching { if (!it.isRecycled) it.recycle() } }
             Diag.logThrowable("Import", t)
@@ -170,13 +179,59 @@ object BitmapUtils {
         }
     }
 
-    private fun exifDegrees(exif: ExifInterface?): Int = when (
-        exif?.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-    ) {
-        ExifInterface.ORIENTATION_ROTATE_90 -> 90
-        ExifInterface.ORIENTATION_ROTATE_180 -> 180
-        ExifInterface.ORIENTATION_ROTATE_270 -> 270
-        else -> 0
+    /** Returns `true` when [orientation] swaps image width and height. */
+    fun isExifSwapped(orientation: Int): Boolean =
+        orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+            orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+            orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+            orientation == ExifInterface.ORIENTATION_TRANSVERSE
+
+    /** Computes upright `(width, height)` after accounting for [exifOrientation]. */
+    fun uprightDimensions(rawWidth: Int, rawHeight: Int, exifOrientation: Int): Pair<Int, Int> =
+        if (isExifSwapped(exifOrientation)) rawHeight to rawWidth else rawWidth to rawHeight
+
+    /**
+     * Reads upright `(width, height)` for a local image file using `inJustDecodeBounds` + EXIF
+     * orientation without decoding pixels. Returns `null` if bounds are invalid.
+     */
+    fun uprightImageDimensions(path: String): Pair<Int, Int>? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val orientation = runCatching {
+            ExifInterface(path).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        return uprightDimensions(bounds.outWidth, bounds.outHeight, orientation)
+    }
+
+    /**
+     * Applies all EXIF orientation transforms (rotations, flips, transposes) to [source].
+     * Recycles [source] when a new bitmap is allocated.
+     */
+    fun applyExifOrientation(source: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return source
+        }
+        val transformed = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, false)
+        if (transformed !== source) source.recycle()
+        return transformed
     }
 
     /** A quad covering the whole image — the safe fallback when detection yields nothing. */

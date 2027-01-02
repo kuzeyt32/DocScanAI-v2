@@ -197,7 +197,8 @@ class FrameAnalyzer(
                             gateScore = gate.score
                             if (gate.passed) {
                                 accepted = rawQuad
-                                autoEligible = gate.autoCaptureEligible
+                                clippedAtBorder = PagePlausibility.isQuadClippedAtBorder(rawQuad, working.width, working.height)
+                                autoEligible = gate.autoCaptureEligible && !clippedAtBorder
                             }
                         } else {
                             val baseGate = PagePlausibility.evaluate(
@@ -231,8 +232,9 @@ class FrameAnalyzer(
                                 if (docScore != null) {
                                     if (docScore.isDocumentLive) {
                                         accepted = rawQuad
+                                        clippedAtBorder = PagePlausibility.isQuadClippedAtBorder(rawQuad, working.width, working.height)
                                         autoEligible = detection.maskScore >= DOC_GATE_MASK_AUTO_MIN &&
-                                            docScore.isDocumentAuto
+                                            docScore.isDocumentAuto && !clippedAtBorder
                                     }
                                 } else {
                                     // Gate model failed to load/evaluate: fall back to content analysis.
@@ -246,7 +248,8 @@ class FrameAnalyzer(
                                     gateScore = fallback.score
                                     if (fallback.passed) {
                                         accepted = rawQuad
-                                        autoEligible = fallback.autoCaptureEligible
+                                        clippedAtBorder = PagePlausibility.isQuadClippedAtBorder(rawQuad, working.width, working.height)
+                                        autoEligible = fallback.autoCaptureEligible && !clippedAtBorder
                                     }
                                 }
                             }

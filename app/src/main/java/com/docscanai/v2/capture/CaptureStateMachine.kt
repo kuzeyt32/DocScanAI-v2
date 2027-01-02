@@ -212,7 +212,7 @@ class CaptureStateMachine(
     private fun updateIndicator(decision: AutoCaptureStability.Decision) {
         _indicator.value = when {
             decision.stableCount <= 0 -> CaptureIndicator.NONE
-            decision.stableCount >= (stableFramesRequired - 1).coerceAtLeast(1) -> CaptureIndicator.HOLD_STEADY
+            autoCaptureEnabled && decision.stableCount >= (stableFramesRequired - 1).coerceAtLeast(1) -> CaptureIndicator.HOLD_STEADY
             else -> CaptureIndicator.DOCUMENT_DETECTED
         }
     }

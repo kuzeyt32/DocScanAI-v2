@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.docscanai.v2.capture.PreviewFrameMapping
+import com.docscanai.v2.core.util.BitmapUtils
 import com.docscanai.v2.data.EnhancementMode
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
@@ -99,11 +100,7 @@ fun PageEditScreen(
     var rawSize by remember(rawPath) { mutableStateOf<Pair<Int, Int>?>(null) }
     LaunchedEffect(rawPath) {
         rawSize = if (rawPath != null) {
-            withContext(Dispatchers.IO) {
-                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(rawPath, opts)
-                if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
-            }
+            withContext(Dispatchers.IO) { BitmapUtils.uprightImageDimensions(rawPath) }
         } else {
             null
         }
@@ -114,7 +111,17 @@ fun PageEditScreen(
         val initial = if (size != null) {
             val (rw, rh) = size
             val savedCorners = if (page?.rawFile != null) page.corners else null
-            savedCorners ?: Quad(
+            val maxX = rw.toFloat()
+            val maxY = rh.toFloat()
+            val clampedSaved = savedCorners?.let { q ->
+                Quad(
+                    topLeft = Point(q.topLeft.x.coerceIn(0f, maxX), q.topLeft.y.coerceIn(0f, maxY)),
+                    topRight = Point(q.topRight.x.coerceIn(0f, maxX), q.topRight.y.coerceIn(0f, maxY)),
+                    bottomRight = Point(q.bottomRight.x.coerceIn(0f, maxX), q.bottomRight.y.coerceIn(0f, maxY)),
+                    bottomLeft = Point(q.bottomLeft.x.coerceIn(0f, maxX), q.bottomLeft.y.coerceIn(0f, maxY))
+                )
+            }
+            clampedSaved ?: Quad(
                 topLeft = Point(rw * 0.05f, rh * 0.05f),
                 topRight = Point(rw * 0.95f, rh * 0.05f),
                 bottomRight = Point(rw * 0.95f, rh * 0.95f),

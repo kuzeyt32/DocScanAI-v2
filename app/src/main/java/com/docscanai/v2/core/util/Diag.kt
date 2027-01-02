@@ -141,6 +141,16 @@ object Diag {
         }.get(5, TimeUnit.SECONDS)
     }
 
+    /** Bounded flush called by [CrashReporter] before chaining to the default uncaught handler. */
+    fun flushForCrash(timeoutMs: Long = 500L) {
+        runCatching {
+            logExecutor.submit {
+                runCatching { writer?.flush() }
+                linesSinceFlush = 0
+            }.get(timeoutMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
     fun clearLogs(onDone: (() -> Unit)? = null) {
         val dir = logDir
         logExecutor.execute {

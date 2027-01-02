@@ -354,13 +354,11 @@ class ScanSessionViewModel(
         if (updated != null && ServiceLocator.trainingVaultEnabled) {
             withContext(Dispatchers.IO) {
                 val rawPath = page.rawFile ?: page.imageFile
-                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(rawPath, opts)
-                if (opts.outWidth > 0 && opts.outHeight > 0) {
+                BitmapUtils.uprightImageDimensions(rawPath)?.let { (w, h) ->
                     ServiceLocator.trainingVault.recordManualCorrection(
                         pageId = pageId,
-                        origWidth = opts.outWidth,
-                        origHeight = opts.outHeight,
+                        origWidth = w,
+                        origHeight = h,
                         correctedQuad = corners
                     )
                 }
@@ -401,21 +399,9 @@ class ScanSessionViewModel(
         val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
         val rawPath = page.rawFile ?: page.imageFile
         val decodedInfo = withContext(Dispatchers.IO) {
-            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            android.graphics.BitmapFactory.decodeFile(rawPath, bounds)
-            val exifOrient = runCatching {
-                androidx.exifinterface.media.ExifInterface(rawPath)
-                    .getAttributeInt(
-                        androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
-                        androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
-                    )
-            }.getOrDefault(androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL)
-            val swap = exifOrient == androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90 ||
-                exifOrient == androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270 ||
-                exifOrient == androidx.exifinterface.media.ExifInterface.ORIENTATION_TRANSPOSE ||
-                exifOrient == androidx.exifinterface.media.ExifInterface.ORIENTATION_TRANSVERSE
-            val rawW = if (swap) bounds.outHeight else bounds.outWidth
-            val rawH = if (swap) bounds.outWidth else bounds.outHeight
+            val dims = BitmapUtils.uprightImageDimensions(rawPath)
+            val rawW = dims?.first ?: 0
+            val rawH = dims?.second ?: 0
             val bmp = BitmapUtils.decodeBoundedFile(rawPath, maxLongEdge = 4096) ?: return@withContext null
             Triple(bmp, rawW, rawH)
         } ?: return null
@@ -490,7 +476,7 @@ class ScanSessionViewModel(
             }
             repository.persist()
             withContext(Dispatchers.IO) {
-                if (page.rawFile != null && oldImageFile != page.rawFile && oldImageFile != reprocessed.imageFile) {
+                if (oldImageFile != page.rawFile && oldImageFile != reprocessed.imageFile) {
                     runCatching { File(oldImageFile).delete() }
                 }
                 if (oldThumbFile != null && oldThumbFile != reprocessed.thumbnailFile) {
