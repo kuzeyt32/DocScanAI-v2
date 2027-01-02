@@ -84,14 +84,22 @@ class SessionStore(private val context: Context) {
             p.put("rotationDegrees", page.rotationDegrees)
             page.corners?.let { p.put("corners", encodeQuad(it)) }
             p.put("enhancement", encodeEnhancement(page.enhancement))
-            p.put(
-                "sagitta",
-                JSONObject()
-                    .put("left", page.sagitta.left)
-                    .put("right", page.sagitta.right)
-                    .put("top", page.sagitta.top)
-                    .put("bottom", page.sagitta.bottom)
-            )
+            val sagJson = JSONObject()
+                .put("left", page.sagitta.left)
+                .put("right", page.sagitta.right)
+                .put("top", page.sagitta.top)
+                .put("bottom", page.sagitta.bottom)
+            page.sagitta.boundaryCurve?.takeIf { it.isValid() }?.let { curve ->
+                sagJson.put(
+                    "curve",
+                    JSONObject()
+                        .put("top", encodeFloatList(curve.top))
+                        .put("bottom", encodeFloatList(curve.bottom))
+                        .put("left", encodeFloatList(curve.left))
+                        .put("right", encodeFloatList(curve.right))
+                )
+            }
+            p.put("sagitta", sagJson)
             pages.put(p)
         }
         root.put("pages", pages)
@@ -120,11 +128,17 @@ class SessionStore(private val context: Context) {
                     },
                     sagitta = if (!p.isNull("sagitta")) {
                         val s = p.getJSONObject("sagitta")
+                        val curve = if (!s.isNull("curve")) {
+                            runCatching { decodeBoundaryCurve(s.getJSONObject("curve")) }.getOrNull()
+                        } else {
+                            null
+                        }
                         PageSagitta(
                             left = s.optDouble("left", 0.0),
                             right = s.optDouble("right", 0.0),
                             top = s.optDouble("top", 0.0),
-                            bottom = s.optDouble("bottom", 0.0)
+                            bottom = s.optDouble("bottom", 0.0),
+                            boundaryCurve = curve
                         )
                     } else {
                         PageSagitta.ZERO
@@ -177,4 +191,21 @@ class SessionStore(private val context: Context) {
         contrast = o.optDouble("contrast", 1.0).toFloat(),
         shadowRemove = o.optBoolean("shadowRemove", true)
     )
+
+    private fun encodeFloatList(values: List<Float>): JSONArray = JSONArray().apply {
+        values.forEach { put(it.toDouble()) }
+    }
+
+    private fun decodeFloatList(array: JSONArray): List<Float> =
+        List(array.length()) { i -> array.getDouble(i).toFloat() }
+
+    private fun decodeBoundaryCurve(o: JSONObject): PageBoundaryCurve? {
+        val curve = PageBoundaryCurve(
+            top = decodeFloatList(o.getJSONArray("top")),
+            bottom = decodeFloatList(o.getJSONArray("bottom")),
+            left = decodeFloatList(o.getJSONArray("left")),
+            right = decodeFloatList(o.getJSONArray("right"))
+        )
+        return curve.takeIf { it.isValid() }
+    }
 }

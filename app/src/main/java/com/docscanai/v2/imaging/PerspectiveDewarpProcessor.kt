@@ -2,6 +2,7 @@ package com.docscanai.v2.imaging
 
 import android.graphics.Bitmap
 import com.docscanai.v2.core.util.Diag
+import com.docscanai.v2.data.PageBoundaryCurve
 import com.docscanai.v2.data.PageSagitta
 import com.docscanai.v2.data.Point
 import com.docscanai.v2.data.Quad
@@ -14,6 +15,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import org.opencv.android.Utils
 import org.opencv.core.Core
+import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point as CvPoint
@@ -72,13 +74,24 @@ class PerspectiveDewarpProcessor(
                 stage = gridOut
                 Diag.log("Warp", "UVDoc 45x31 single-remap applied")
             } else {
-                stage = warpWithGeometry(rgba, geometry)
-                if (stage == null) {
-                    Diag.warn("Warp", "perspectiveWarp returned null; keeping un-warped page")
-                    Diag.stageExit("Warp", System.currentTimeMillis() - start, "fallback=source")
-                    return source
+                val curve = sagitta.boundaryCurve?.takeIf { it.isCurved() }
+                val coonsOut = if (curve != null) {
+                    warpWithCoonsCurve(rgba, geometry, curve)
+                } else {
+                    null
                 }
-                Diag.log("Warp", "perspective homography only")
+                if (coonsOut != null) {
+                    stage = coonsOut
+                    Diag.log("Warp", "Coons mask-boundary single-remap applied")
+                } else {
+                    stage = warpWithGeometry(rgba, geometry)
+                    if (stage == null) {
+                        Diag.warn("Warp", "perspectiveWarp returned null; keeping un-warped page")
+                        Diag.stageExit("Warp", System.currentTimeMillis() - start, "fallback=source")
+                        return source
+                    }
+                    Diag.log("Warp", "perspective homography only")
+                }
             }
 
             rgba.release()
@@ -175,6 +188,92 @@ class PerspectiveDewarpProcessor(
         }
     }
 
+    private fun warpWithCoonsCurve(
+        original: Mat,
+        geometry: PerspectiveGeometry,
+        curve: PageBoundaryCurve
+    ): Mat? {
+        val pageW = geometry.outW
+        val pageH = geometry.outH
+        val pagePixels = pageW.toLong() * pageH.toLong()
+        if (pageW < 3 || pageH < 3 || pagePixels <= 0L || pagePixels > MAX_COONS_PIXELS) return null
+        val srcDiag = kotlin.math.ceil(hypot(original.cols().toDouble(), original.rows().toDouble())).toInt()
+        if (max(pageW, pageH) > srcDiag) return null
+
+        val grid = CoonsBoundaryDewarp.buildCoonsGrid(curve) ?: return null
+        val hInv = Mat()
+        val mapXMat = Mat()
+        val mapYMat = Mat()
+        val dst = Mat()
+        var ok = false
+        return try {
+            val det = Core.invert(geometry.transform, hInv)
+            if (!det.isFinite() || det == 0.0) return null
+            val hInvArr = DoubleArray(9)
+            hInv.get(0, 0, hInvArr)
+            if (hInvArr.any { !it.isFinite() }) return null
+
+            val wMax = (pageW - 1).toDouble()
+            val hMax = (pageH - 1).toDouble()
+            val gCount = grid.cols * grid.rows
+            val xSmall = FloatArray(gCount) { i -> (grid.u[i] * wMax).toFloat() }
+            val ySmall = FloatArray(gCount) { i -> (grid.v[i] * hMax).toFloat() }
+
+            val pxArr = NeuralGridDewarp.upsampleGridCatmullRom(xSmall, grid.cols, grid.rows, pageW, pageH)
+            val pyArr = NeuralGridDewarp.upsampleGridCatmullRom(ySmall, grid.cols, grid.rows, pageW, pageH)
+            val srcWMax = (original.cols() - 1).toDouble()
+            val srcHMax = (original.rows() - 1).toDouble()
+            val nPix = pagePixels.toInt()
+            var oobCount = 0
+
+            for (i in 0 until nPix) {
+                val px = pxArr[i].toDouble()
+                val py = pyArr[i].toDouble()
+                val w = hInvArr[6] * px + hInvArr[7] * py + hInvArr[8]
+                if (!w.isFinite() || abs(w) < 1e-9) return null
+                val ox = (hInvArr[0] * px + hInvArr[1] * py + hInvArr[2]) / w
+                val oy = (hInvArr[3] * px + hInvArr[4] * py + hInvArr[5]) / w
+                if (!ox.isFinite() || !oy.isFinite()) return null
+                if (ox < 0.0 || ox > srcWMax || oy < 0.0 || oy > srcHMax) oobCount++
+                pxArr[i] = ox.toFloat()
+                pyArr[i] = oy.toFloat()
+            }
+
+            if (oobCount.toDouble() / nPix.toDouble() > COONS_MAX_OOB_FRACTION) {
+                Diag.warn("Warp", "Coons map OOB fraction exceeded; fallback")
+                return null
+            }
+
+            val minJac = WarpPolicy.minJacobian(pxArr, pyArr, pageW, pageH)
+            Diag.log(
+                "Warp",
+                "coons out=${pageW}x$pageH dev=${String.format(java.util.Locale.US, "%.4f", grid.maxDeviation)} " +
+                    "gridJac=${String.format(java.util.Locale.US, "%.3f", grid.minNormJacobian)} " +
+                    "minJac=${String.format(java.util.Locale.US, "%.4f", minJac)}"
+            )
+            if (!minJac.isFinite() || minJac <= 0.0) {
+                Diag.warn("Warp", "Coons map folds (minJac=$minJac); fallback")
+                return null
+            }
+
+            mapXMat.create(pageH, pageW, CvType.CV_32FC1)
+            mapYMat.create(pageH, pageW, CvType.CV_32FC1)
+            mapXMat.put(0, 0, pxArr)
+            mapYMat.put(0, 0, pyArr)
+            Imgproc.remap(original, dst, mapXMat, mapYMat, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
+            ok = true
+            dst
+        } catch (t: Throwable) {
+            Diag.logThrowable("Warp", t)
+            null
+        } finally {
+            hInv.release()
+            mapXMat.release()
+            mapYMat.release()
+            if (!ok) dst.release()
+        }
+    }
+
     private fun warpWithGeometry(src: Mat, geometry: PerspectiveGeometry): Mat? {
         val out = Mat()
         return try {
@@ -193,6 +292,8 @@ class PerspectiveDewarpProcessor(
 
     companion object {
         private const val MAX_LONG_EDGE = 2600
+        private const val MAX_COONS_PIXELS = 2601L * 2601L
+        private const val COONS_MAX_OOB_FRACTION = 0.05
         private const val MIN_EDGE = 64
         private const val MIN_AREA_FRACTION = 0.02
 

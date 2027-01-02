@@ -180,7 +180,7 @@ object MaskQuadExtractor {
                 return null
             }
 
-            val sagitta = bestContourMask?.let { computeSagitta(it, orderedMask) } ?: PageSagitta.ZERO
+            val sagitta = bestContourMask?.let { computeSagitta(it, orderedMask, computeCurve = !fastLive) } ?: PageSagitta.ZERO
 
             val (insideMean, outsideMean) = if (bestInsideMean > 0.0) {
                 bestInsideMean to bestOutsideMean
@@ -349,7 +349,11 @@ object MaskQuadExtractor {
         return (if (inCnt > 0) inSum / inCnt else 0.0) to (if (outCnt > 0) outSum / outCnt else 0.0)
     }
 
-    private fun computeSagitta(contour: Array<Vec2>, quadCw: Array<Vec2>): PageSagitta {
+    private fun computeSagitta(
+        contour: Array<Vec2>,
+        quadCw: Array<Vec2>,
+        computeCurve: Boolean
+    ): PageSagitta {
         if (contour.size < 4 || quadCw.size != 4) return PageSagitta.ZERO
         val srcM = MatOfPoint2f(*Array(4) { i -> CvPoint(quadCw[i].x, quadCw[i].y) })
         val dstM = MatOfPoint2f(CvPoint(0.0, 0.0), CvPoint(1.0, 0.0), CvPoint(1.0, 1.0), CvPoint(0.0, 1.0))
@@ -359,6 +363,9 @@ object MaskQuadExtractor {
             hMat = hTransform
             val h = DoubleArray(9)
             hTransform.get(0, 0, h)
+            val uArr = if (computeCurve) DoubleArray(contour.size) else null
+            val vArr = if (computeCurve) DoubleArray(contour.size) else null
+            var validCount = 0
             var minU = 0.0; var maxU = 1.0; var minV = 0.0; var maxV = 1.0
             for (p in contour) {
                 val w = h[6] * p.x + h[7] * p.y + h[8]
@@ -370,12 +377,25 @@ object MaskQuadExtractor {
                 if (u > maxU) maxU = u
                 if (v < minV) minV = v
                 if (v > maxV) maxV = v
+                if (uArr != null && vArr != null) {
+                    uArr[validCount] = u
+                    vArr[validCount] = v
+                    validCount++
+                }
+            }
+            val curve = if (uArr != null && vArr != null && validCount >= 32) {
+                val uTrim = if (validCount == uArr.size) uArr else uArr.copyOf(validCount)
+                val vTrim = if (validCount == vArr.size) vArr else vArr.copyOf(validCount)
+                com.docscanai.v2.imaging.CoonsBoundaryDewarp.extractBoundaryCurve(uTrim, vTrim)
+            } else {
+                null
             }
             PageSagitta(
                 left = max(0.0, -minU).coerceAtMost(0.18),
                 right = max(0.0, maxU - 1.0).coerceAtMost(0.18),
                 top = max(0.0, -minV).coerceAtMost(0.18),
-                bottom = max(0.0, maxV - 1.0).coerceAtMost(0.18)
+                bottom = max(0.0, maxV - 1.0).coerceAtMost(0.18),
+                boundaryCurve = curve
             )
         } catch (_: Throwable) {
             PageSagitta.ZERO

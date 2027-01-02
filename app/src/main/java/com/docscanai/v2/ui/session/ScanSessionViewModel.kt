@@ -334,6 +334,7 @@ class ScanSessionViewModel(
             targetMode = mode,
             // Avoid double-cropping when rawFile is absent and page.imageFile is already cropped.
             quadOverride = if (page.rawFile != null) page.corners else null,
+            sagittaOverride = if (page.rawFile != null) page.sagitta else com.docscanai.v2.data.PageSagitta.ZERO,
             useFullFrameWhenNull = (page.rawFile == null && mode != EnhancementMode.UNCUT),
             updateCornersFromResult = false,
             errorPrefix = "Mode change failed."
@@ -348,7 +349,9 @@ class ScanSessionViewModel(
             pageId = pageId,
             targetMode = targetMode,
             quadOverride = corners,
+            sagittaOverride = com.docscanai.v2.data.PageSagitta.ZERO,
             updateCornersFromResult = false,
+            clearSagitta = true,
             errorPrefix = "Re-crop failed."
         )
         if (updated != null && ServiceLocator.trainingVaultEnabled) {
@@ -394,7 +397,8 @@ class ScanSessionViewModel(
         updateCornersFromResult: Boolean,
         errorPrefix: String,
         useFullFrameWhenNull: Boolean = false,
-        sagittaOverride: com.docscanai.v2.data.PageSagitta = com.docscanai.v2.data.PageSagitta.ZERO
+        sagittaOverride: com.docscanai.v2.data.PageSagitta = com.docscanai.v2.data.PageSagitta.ZERO,
+        clearSagitta: Boolean = false
     ): ScannedPage? {
         val page = repository.document.value.pages.firstOrNull { it.id == pageId } ?: return null
         val rawPath = page.rawFile ?: page.imageFile
@@ -471,7 +475,11 @@ class ScanSessionViewModel(
                     thumbnailFile = reprocessed.thumbnailFile,
                     enhancement = reprocessed.enhancement,
                     corners = restoredCorners,
-                    sagitta = if (updateCornersFromResult) reprocessed.sagitta else current.sagitta
+                    sagitta = when {
+                        updateCornersFromResult -> reprocessed.sagitta
+                        clearSagitta -> com.docscanai.v2.data.PageSagitta.ZERO
+                        else -> current.sagitta
+                    }
                 )
             }
             repository.persist()
