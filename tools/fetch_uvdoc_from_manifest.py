@@ -17,6 +17,8 @@ import os
 import struct
 import subprocess
 import sys
+import tarfile
+import threading
 import time
 import urllib.request
 import zipfile
@@ -103,6 +105,8 @@ def _http_range(url: str, start: int, end_inclusive: int, retries: int = 4) -> b
                 headers={"User-Agent": USER_AGENT, "Range": f"bytes={start}-{end_inclusive}"},
             )
             with urllib.request.urlopen(req, timeout=35) as resp:
+                if resp.status != 206:
+                    raise RuntimeError(f"Expected HTTP 206 Partial Content, got {resp.status}")
                 return resp.read()
         except Exception as e:
             last_err = e
@@ -121,11 +125,17 @@ def _read_zip_member_bytes(url: str, info: zipfile.ZipInfo) -> bytes:
     if len(buf) < need:
         buf += _http_range(url, info.header_offset + len(buf), info.header_offset + need - 1)
     comp = buf[data_start:need]
+    if len(comp) != info.compress_size:
+        raise RuntimeError(f"Truncated ZIP payload for {info.filename}: got {len(comp)} != {info.compress_size}")
     if info.compress_type == zipfile.ZIP_STORED:
-        return comp
-    if info.compress_type == zipfile.ZIP_DEFLATED:
-        return zlib.decompress(comp, -15)
-    raise RuntimeError(f"Unsupported compression type {info.compress_type} for {info.filename}")
+        data = comp
+    elif info.compress_type == zipfile.ZIP_DEFLATED:
+        data = zlib.decompress(comp, -15)
+    else:
+        raise RuntimeError(f"Unsupported compression type {info.compress_type} for {info.filename}")
+    if (zlib.crc32(data) & 0xFFFFFFFF) != (info.CRC & 0xFFFFFFFF):
+        raise RuntimeError(f"ZIP CRC-32 mismatch for {info.filename}")
+    return data
 
 
 def ensure_h5py():
@@ -165,7 +175,12 @@ def fetch_uvdoc_clean(
     im_dir.mkdir(parents=True, exist_ok=True)
     mk_dir.mkdir(parents=True, exist_ok=True)
 
-    missing = [it for it in items if not ((im_dir / it[0]).is_file() and (mk_dir / f"{Path(it[0]).stem}.png").is_file())]
+    def _is_ready(it: list[str]) -> bool:
+        ip = im_dir / it[0]
+        mp = mk_dir / f"{Path(it[0]).stem}.png"
+        return ip.is_file() and mp.is_file() and ip.stat().st_size > 0 and mp.stat().st_size > 0
+
+    missing = [it for it in items if not _is_ready(it)]
     if not missing:
         print(f"  UVDoc clean set already complete at {out_dir} ({len(items)} pairs)")
     else:
@@ -182,29 +197,42 @@ def fetch_uvdoc_clean(
             if ik in info_map and sk in info_map:
                 tasks.append((fn, info_map[ik], info_map[sk]))
 
+        h5_lock = threading.Lock()
+
         def _worker(task: tuple[str, zipfile.ZipInfo, zipfile.ZipInfo]) -> bool:
             fn, img_zi, seg_zi = task
             im_out = im_dir / fn
             mk_out = mk_dir / f"{Path(fn).stem}.png"
+            im_tmp = im_out.with_name(im_out.name + ".tmp.jpg")
+            mk_tmp = mk_out.with_name(mk_out.name + ".tmp.png")
             try:
                 img_bytes = _read_zip_member_bytes(url, img_zi)
                 bgr = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
                 if bgr is None:
                     return False
                 seg_bytes = _read_zip_member_bytes(url, seg_zi)
-                with h5py.File(io.BytesIO(seg_bytes), "r") as hf:
-                    # Verified MATLAB 7.3 HDF5 column-major transpose!
-                    arr = np.squeeze(np.array(hf["seg"])).T
+                with h5_lock:
+                    with h5py.File(io.BytesIO(seg_bytes), "r") as hf:
+                        # Verified MATLAB 7.3 HDF5 column-major transpose!
+                        arr = np.squeeze(np.array(hf["seg"])).T
                 h, w = bgr.shape[:2]
                 m_bin = (cv2.resize((arr > 0.5).astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0).astype(np.uint8)
                 sc = max_side / float(max(h, w))
                 nw, nh = max(1, int(round(w * sc))), max(1, int(round(h * sc)))
                 bgr_s = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
                 mk_s = (cv2.resize(m_bin, (nw, nh), interpolation=cv2.INTER_NEAREST) > 0).astype(np.uint8) * 255
-                cv2.imwrite(str(im_out), bgr_s, [cv2.IMWRITE_JPEG_QUALITY, 90])
-                cv2.imwrite(str(mk_out), mk_s)
+                ok1 = bool(cv2.imwrite(str(im_tmp), bgr_s, [cv2.IMWRITE_JPEG_QUALITY, 90]))
+                ok2 = bool(cv2.imwrite(str(mk_tmp), mk_s))
+                if not (ok1 and ok2 and im_tmp.stat().st_size > 0 and mk_tmp.stat().st_size > 0):
+                    im_tmp.unlink(missing_ok=True)
+                    mk_tmp.unlink(missing_ok=True)
+                    return False
+                os.replace(im_tmp, im_out)
+                os.replace(mk_tmp, mk_out)
                 return True
             except Exception:
+                im_tmp.unlink(missing_ok=True)
+                mk_tmp.unlink(missing_ok=True)
                 return False
 
         ok_n = 0
@@ -218,18 +246,21 @@ def fetch_uvdoc_clean(
                 if i % 300 == 0 or i == len(tasks):
                     print(f"    UVDoc fetch: {i:4d}/{len(tasks)} | ok={ok_n} fail={fail_n} | {time.time() - t0:.1f}s")
 
-    total_ready = sum(1 for it in items if (im_dir / it[0]).is_file() and (mk_dir / f"{Path(it[0]).stem}.png").is_file())
+    total_ready = sum(1 for it in items if _is_ready(it))
     if cache_tar_path is not None and limit == 0 and total_ready >= int(len(items) * 0.98) and not cache_tar_path.is_file():
+        tmp_tar = cache_tar_path.with_suffix(".tar.tmp")
         try:
             cache_tar_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_tar = cache_tar_path.with_suffix(".tar.tmp")
-            work_root = out_dir.parent.parent
-            rel_sub = out_dir.relative_to(work_root).as_posix()
             print(f"  Caching UVDoc tar to Drive for instant future runs: {cache_tar_path} ...")
-            subprocess.run(["tar", "-cf", str(tmp_tar), "-C", str(work_root), rel_sub], check=True)
+            with tarfile.open(tmp_tar, "w") as tf:
+                for p in sorted(im_dir.glob("*.jpg")):
+                    tf.add(p, arcname=f"clean_v22/uvdoc_ccby/images/{p.name}")
+                for p in sorted(mk_dir.glob("*.png")):
+                    tf.add(p, arcname=f"clean_v22/uvdoc_ccby/masks/{p.name}")
             os.replace(tmp_tar, cache_tar_path)
             print(f"  Cached {cache_tar_path.name} ({cache_tar_path.stat().st_size / (1024 * 1024):.1f} MB)")
         except Exception as e:
+            tmp_tar.unlink(missing_ok=True)
             print(f"  [warn] could not cache tar to {cache_tar_path}: {e}")
     return total_ready
 

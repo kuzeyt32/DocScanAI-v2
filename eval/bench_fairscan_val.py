@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import sys
 import urllib.request
@@ -49,15 +50,21 @@ def ensure_dataset() -> Path:
 
     zip_path = CACHE_DIR / "fairscan-dataset-v2.1.zip"
     if not zip_path.is_file() or zip_path.stat().st_size < 10_000_000:
+        tmp_zip = zip_path.with_suffix(".zip.tmp")
         print(f"Downloading {ZIP_URL} -> {zip_path} ...")
-        req = urllib.request.Request(ZIP_URL, headers={"User-Agent": "DocScanAI-v2-Eval/1.0"})
-        with urllib.request.urlopen(req, timeout=180) as resp, zip_path.open("wb") as out:
-            while True:
-                chunk = resp.read(1 << 20)
-                if not chunk:
-                    break
-                out.write(chunk)
-        print(f"Downloaded {zip_path.stat().st_size / (1024*1024):.1f} MB")
+        try:
+            req = urllib.request.Request(ZIP_URL, headers={"User-Agent": "DocScanAI-v2-Eval/1.0"})
+            with urllib.request.urlopen(req, timeout=180) as resp, tmp_zip.open("wb") as out:
+                while True:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            os.replace(tmp_zip, zip_path)
+            print(f"Downloaded {zip_path.stat().st_size / (1024*1024):.1f} MB")
+        except Exception:
+            tmp_zip.unlink(missing_ok=True)
+            raise
 
     print(f"Extracting {zip_path} -> {CACHE_DIR} ...")
     with zipfile.ZipFile(zip_path, "r") as zf:

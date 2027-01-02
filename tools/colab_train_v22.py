@@ -349,7 +349,7 @@ def gpu_batch_augment(x, y_m, is_train: bool):
         theta[:, 1, 2] = torch.where(do_aff, ty, torch.zeros_like(ty))
         grid = F.affine_grid(theta, size=x.size(), align_corners=False)
         x = F.grid_sample(x, grid, mode="bilinear", padding_mode="reflection", align_corners=False)
-        y_m = F.grid_sample(y_m, grid, mode="nearest", padding_mode="zeros", align_corners=False)
+        y_m = F.grid_sample(y_m, grid, mode="nearest", padding_mode="reflection", align_corners=False)
 
         # 3. Vectorized brightness, contrast, per-channel color gain & gamma jitter
         br = torch.empty(B, 1, 1, 1, device=device).uniform_(-0.18, 0.18)
@@ -464,26 +464,46 @@ class ModelEMA:
                     v.copy_(msd[k])
 
 
-def compute_seg_loss(m_log, y_m, y_d, bce_none, neg_ohem_frac: float = 0.15):
+def compute_seg_loss(
+    m_log,
+    y_m,
+    y_d,
+    bce_none,
+    neg_ohem_frac: float = 0.15,
+    boundary_weight: float = 1.5,
+):
     """
-    Branchless, zero-sync positives-only Dice + BCE plus negative top-15% hard-pixel OHEM BCE.
-    Mathematically identical to separate pos/neg averaging with zero `.any()` / `.item()` CUDA stalls.
+    Branchless, zero-sync positives-only Dice + boundary-aware BCE plus negative top-15% hard-pixel
+    OHEM BCE. Adds zero mobile inference overhead; morphological 5px boundary band is extracted on
+    GPU via `F.max_pool2d` inside `torch.no_grad()`.
     """
     import torch
+    import torch.nn.functional as F
 
     lm = m_log.float()
     ym = y_m.float()
     pos_f = (y_d.squeeze(1) > 0.5).float()
     neg_f = 1.0 - pos_f
 
-    bce_flat = bce_none(lm, ym).flatten(1)
+    bce_map = bce_none(lm, ym)
+    if boundary_weight > 0.0:
+        with torch.no_grad():
+            dil = F.max_pool2d(ym, kernel_size=5, stride=1, padding=2)
+            ero = 1.0 - F.max_pool2d(1.0 - ym, kernel_size=5, stride=1, padding=2)
+            edge_band = ((dil - ero) > 0.5).float()
+            w_map = 1.0 + boundary_weight * edge_band
+        bce_pos_mean = (bce_map * w_map).flatten(1).sum(dim=1) / w_map.flatten(1).sum(dim=1).clamp(min=1.0)
+    else:
+        bce_pos_mean = bce_map.flatten(1).mean(dim=1)
+
+    bce_flat = bce_map.flatten(1)
     bce_mean = bce_flat.mean(dim=1)
 
     p = torch.sigmoid(lm)
     inter = (p * ym).sum(dim=(1, 2, 3))
     union = p.sum(dim=(1, 2, 3)) + ym.sum(dim=(1, 2, 3))
     dice_per_sample = 1.0 - (2.0 * inter + 1.0) / (union + 1.0)
-    pos_loss = bce_mean + dice_per_sample
+    pos_loss = bce_pos_mean + dice_per_sample
 
     k = max(1, int(round(bce_flat.size(1) * neg_ohem_frac)))
     hard_bce = bce_flat.topk(k, dim=1).values.mean(dim=1)
@@ -540,8 +560,11 @@ def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16
         if init.data_type == TensorProto.FLOAT and len(init.dims) >= 2:
             arr = numpy_helper.to_array(init)
             if arr.size >= 256:
+                f16_arr = arr.astype(np.float16)
+                if not np.isfinite(f16_arr).all():
+                    continue
                 f16_name = init.name + "__f16"
-                new_inits.append(numpy_helper.from_array(arr.astype(np.float16), name=f16_name))
+                new_inits.append(numpy_helper.from_array(f16_arr, name=f16_name))
                 cast_nodes.append(helper.make_node("Cast", inputs=[f16_name], outputs=[init.name], to=TensorProto.FLOAT))
                 converted += 1
     if cast_nodes:
@@ -552,6 +575,7 @@ def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16
         nodes = list(m.graph.node)
         del m.graph.node[:]
         m.graph.node.extend(cast_nodes + nodes)
+    onnx.checker.check_model(m)
     out_w16.parent.mkdir(parents=True, exist_ok=True)
     onnx.save(m, str(out_w16), save_as_external_data=False)
     try:
@@ -559,14 +583,24 @@ def export_w16_with_xnnpack_audit(model, img_size: int, dual_head: bool, out_w16
     except OSError:
         pass
 
+    with torch.no_grad():
+        pt_raw = cpu_net(dummy)
+        pt_list = [t.numpy() for t in (pt_raw if dual_head else (pt_raw,))]
     sess = ort.InferenceSession(str(out_w16), providers=["CPUExecutionProvider"])
     outs = sess.run(out_names, {"input": dummy.numpy()})
+    max_diffs = {}
+    for n, pt_o, ort_o in zip(out_names, pt_list, outs):
+        assert np.isfinite(ort_o).all(), f"Non-finite ORT output for {n}!"
+        diff = float(np.max(np.abs(pt_o - ort_o)))
+        max_diffs[n] = round(diff, 6)
+        assert diff < 1e-2, f"PyTorch vs ORT W16 parity failed for {n}: max_diff={diff:.6f}"
     shapes = {n: list(o.shape) for n, o in zip(out_names, outs)}
     return {
         "w16_mb": round(out_w16.stat().st_size / (1024 * 1024), 2),
         "converted_weights": converted,
         "op_histogram": dict(sorted(ops.items())),
         "output_shapes": shapes,
+        "pt_ort_max_diff": max_diffs,
     }
 
 
@@ -604,9 +638,8 @@ def make_dataset(
             will_swap = (mp is not None) and self.is_train and (rng.random() < swap_p)
             will_desk_blob = (mp is None) and self.is_train and (tag == "desk_neg") and cc0_textures_ram and (rng.random() < 0.35)
 
-            # Fast libjpeg 1/2 DCT decode when 256px and no full-res compositing needed!
-            decode_flag = cv2.IMREAD_REDUCED_COLOR_2 if (img_size <= 256 and not will_swap and not will_desk_blob) else cv2.IMREAD_COLOR
-            bgr = cv2.imread(str(ip), decode_flag)
+            # Decode full 640px frame to match Android RgbTensorPrep.kt resize parity & avoid double-aliasing masks.
+            bgr = cv2.imread(str(ip), cv2.IMREAD_COLOR)
             if bgr is None:
                 return (
                     torch.zeros((3, img_size, img_size), dtype=torch.uint8),
@@ -621,7 +654,7 @@ def make_dataset(
                     msk = np.zeros((h, w), dtype=np.uint8)
                     is_doc = 0.0
                 else:
-                    if m_raw.shape[:2] != (h, w):
+                    if will_swap and m_raw.shape[:2] != (h, w):
                         m_raw = cv2.resize(m_raw, (w, h), interpolation=cv2.INTER_NEAREST)
                     msk = (m_raw > 127).astype(np.uint8) * 255
 
@@ -668,7 +701,8 @@ def make_dataset(
                     bgr = aug_hc.make_white_desk_distractor_negative(bgr, rng.choice(cc0_textures_ram), rng)
                 msk = np.zeros((bgr.shape[0], bgr.shape[1]), dtype=np.uint8)
 
-            rgb = cv2.cvtColor(cv2.resize(bgr, (img_size, img_size), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+            interp = cv2.INTER_AREA if (bgr.shape[1] > img_size or bgr.shape[0] > img_size) else cv2.INTER_LINEAR
+            rgb = cv2.cvtColor(cv2.resize(bgr, (img_size, img_size), interpolation=interp), cv2.COLOR_BGR2RGB)
             msk_u8 = (cv2.resize(msk, (img_size, img_size), interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8)
             x_t = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)))
             y_t = torch.from_numpy(msk_u8).unsqueeze(0)
@@ -765,8 +799,13 @@ def train_one(
     except TypeError:
         opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=args.lr * 0.05)
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_cuda and amp_dtype == torch.float16))
     bce_none = nn.BCEWithLogitsLoss(reduction="none")
-    bce_doc = nn.BCEWithLogitsLoss()
+    pos_tr = sum(1 for _, _, d, _, _ in train_pairs if d > 0.5)
+    neg_tr = max(1, len(train_pairs) - pos_tr)
+    doc_pos_w = torch.tensor([neg_tr / max(1, pos_tr)], device=device, dtype=torch.float32)
+    bce_doc = nn.BCEWithLogitsLoss(pos_weight=doc_pos_w)
+    boundary_w = float(getattr(args, "boundary_weight", 1.5))
 
     if args.dry_run:
         model.train()
@@ -777,7 +816,7 @@ def train_one(
             opt.zero_grad(set_to_none=True)
             out = model(x)
             m_log = out[0] if dual_head else out
-            loss = compute_seg_loss(m_log, y_m, y_d, bce_none)
+            loss = compute_seg_loss(m_log, y_m, y_d, bce_none, boundary_weight=boundary_w)
             if dual_head:
                 loss = loss + 0.35 * bce_doc(out[1], y_d)
             assert torch.isfinite(loss), f"Non-finite loss at dry-run step {step}: {loss}"
@@ -801,15 +840,26 @@ def train_one(
     out_w16 = OUT_DIR / f"{target_name}_v222_w16.onnx"
     out_metrics = OUT_DIR / f"{target_name}_v222_metrics.json"
 
+    def _atomic_torch_save(payload: dict, path: Path) -> None:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        torch.save(payload, tmp)
+        os.replace(tmp, path)
+
     start_epoch = 1
     best_score = -1e9
     if args.resume and last_ckpt.is_file():
         ck_l = torch.load(last_ckpt, map_location=device, weights_only=False)
+        ckpt_enc = ck_l.get("encoder_name")
+        if ckpt_enc and ckpt_enc != encoder_name:
+            raise RuntimeError(f"Resume encoder mismatch: ckpt={ckpt_enc} vs requested={encoder_name}")
         model.load_state_dict(ck_l["model"])
         ema.ema.load_state_dict(ck_l["ema"])
         ema.updates = int(ck_l.get("ema_updates", 0))
         opt.load_state_dict(ck_l["opt"])
         sched.load_state_dict(ck_l["sched"])
+        sched.T_max = args.epochs
+        if "scaler" in ck_l and ck_l["scaler"]:
+            scaler.load_state_dict(ck_l["scaler"])
         start_epoch = int(ck_l["epoch"]) + 1
         best_score = float(ck_l.get("best_score", -1e9))
         print(f"  Resumed {target_name} from epoch {start_epoch - 1} (best_score={best_score:.4f})")
@@ -850,8 +900,9 @@ def train_one(
 
                 if dual_head:
                     d_prob = torch.sigmoid(out[1].float()).squeeze(1)
-                    doc_fn_t += (is_pos & (d_prob < 0.5)).sum()
-                    doc_fp_t += (is_neg & (d_prob >= 0.5)).sum()
+                    # Match exact Android FrameAnalyzer.kt dual-head gates (live >= 0.45, auto >= 0.55).
+                    doc_fn_t += (is_pos & (d_prob < 0.55)).sum()
+                    doc_fp_t += (is_neg & (d_prob >= 0.45)).sum()
 
         pn = int(pos_cnt.item())
         nn_ = int(neg_cnt.item())
@@ -876,13 +927,17 @@ def train_one(
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
                 out = train_net(x)
                 m_log = out[0] if dual_head else out
-                loss = compute_seg_loss(m_log, y_m, y_d, bce_none)
+                loss = compute_seg_loss(m_log, y_m, y_d, bce_none, boundary_weight=boundary_w)
                 if dual_head:
                     loss = loss + 0.35 * bce_doc(out[1].float(), y_d.float())
-            loss.backward()
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            opt.step()
-            ema.update(model)
+            prev_scale = scaler.get_scale()
+            scaler.step(opt)
+            scaler.update()
+            if scaler.get_scale() >= prev_scale:
+                ema.update(model)
             loss_sum_t += loss.detach().double()
         sched.step()
         loss_sum = float(loss_sum_t.item())
@@ -902,17 +957,19 @@ def train_one(
         if score > best_score:
             best_score = score
             chosen = ema.ema.state_dict() if use_ema else model.state_dict()
-            torch.save(
-                {"model": chosen, "used": tag, "val_iou": mean_iou, "neg_fp": mean_neg, "doc_fpr": doc_fpr, "doc_fnr": doc_fnr, "epoch": ep, "best_score": best_score},
+            _atomic_torch_save(
+                {"encoder_name": encoder_name, "model": chosen, "used": tag, "val_iou": mean_iou, "neg_fp": mean_neg, "doc_fpr": doc_fpr, "doc_fnr": doc_fnr, "epoch": ep, "best_score": best_score},
                 best_ckpt,
             )
             print(f"    -> New best saved ({best_score:.4f}, {tag})")
 
-        torch.save(
-            {"epoch": ep, "model": model.state_dict(), "ema": ema.ema.state_dict(), "ema_updates": ema.updates, "opt": opt.state_dict(), "sched": sched.state_dict(), "best_score": best_score},
+        _atomic_torch_save(
+            {"encoder_name": encoder_name, "epoch": ep, "model": model.state_dict(), "ema": ema.ema.state_dict(), "ema_updates": ema.updates, "opt": opt.state_dict(), "sched": sched.state_dict(), "scaler": scaler.state_dict(), "best_score": best_score},
             last_ckpt,
         )
 
+    if not best_ckpt.is_file():
+        raise RuntimeError(f"No valid best checkpoint produced at {best_ckpt} (all epochs invalid/NaN?)")
     ck = torch.load(best_ckpt, map_location="cpu", weights_only=False)
     model_cpu = build_student_model(encoder_name, dual_head, fpn_ch, s2_ch)
     model_cpu.load_state_dict(ck["model"])
@@ -944,6 +1001,7 @@ def main() -> int:
     ap.add_argument("--batch-size", type=int, default=0)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--stripe-prob", type=float, default=0.08)
+    ap.add_argument("--boundary-weight", type=float, default=1.5, help="GPU 5px morphological boundary BCE boost (0 disables)")
     ap.add_argument("--resume", action="store_true", default=False)
     ap.add_argument("--compile", action="store_true", default=False, help="Enable torch.compile on CUDA for faster A100/L4 epochs")
     ap.add_argument("--dry-run", action="store_true", default=False)

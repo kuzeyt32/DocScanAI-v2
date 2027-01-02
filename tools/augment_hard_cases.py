@@ -215,7 +215,7 @@ def _scale_and_place_foreground(
     nh = max(8, int(math.ceil(ch * cos_a + cw * sin_a)))
     M[0, 2] += (nw * 0.5) - cw * 0.5
     M[1, 2] += (nh * 0.5) - ch * 0.5
-    rot_im = cv2.warpAffine(crop_im, M, (nw, nh), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+    rot_im = cv2.warpAffine(crop_im, M, (nw, nh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     rot_mk = cv2.warpAffine(crop_mk, M, (nw, nh), flags=cv2.INTER_NEAREST, borderValue=0)
 
     # Subtle 3D projective perspective tilt (+-5% corner displacement) applied identically to RGB & mask.
@@ -233,7 +233,7 @@ def _scale_and_place_foreground(
             [pad_x + rng.uniform(-px, px), pad_y + nh - 1 + rng.uniform(-py, py)],
         ])
         Hp = cv2.getPerspectiveTransform(src, dst)
-        rot_im = cv2.warpPerspective(rot_im, Hp, (pw, ph), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+        rot_im = cv2.warpPerspective(rot_im, Hp, (pw, ph), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         rot_mk = cv2.warpPerspective(rot_mk, Hp, (pw, ph), flags=cv2.INTER_NEAREST, borderValue=0)
 
     # Re-tighten after rotation + perspective tilt.
@@ -321,7 +321,8 @@ def _apply_unified_camera_pipeline(img_bgr: np.ndarray, rng: random.Random) -> n
         out = cv2.GaussianBlur(out, (0, 0), sigmaX=sigma, sigmaY=sigma)
     if rng.random() < 0.65:
         std = rng.uniform(1.5, 5.5)
-        noise = np.random.normal(0.0, std, size=out.shape).astype(np.float32)
+        np_rng = np.random.default_rng(rng.getrandbits(64))
+        noise = np_rng.normal(0.0, std, size=out.shape).astype(np.float32)
         out = np.clip(out.astype(np.float32) + noise, 0, 255).astype(np.uint8)
     if rng.random() < 0.60:
         q = rng.randint(62, 92)
@@ -443,7 +444,8 @@ def composite_on_background(
         out = _apply_cast_shadow(out, rng)
     if unified_camera and rng.random() < 0.65:
         out = _apply_unified_camera_pipeline(out, rng)
-    return out, (fg_bin * 255).astype(np.uint8)
+    gt_out = fg_eroded if int(fg_eroded.sum()) >= 64 else fg_bin
+    return out, (gt_out * 255).astype(np.uint8)
 
 
 def inject_colored_header_stripe(

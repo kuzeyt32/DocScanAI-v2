@@ -42,7 +42,7 @@ FS_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
 FS_STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
 CAPTURE_THRESHOLDS = (0.50, 0.70, 0.80, 0.90)
 MIN_AREA_RATIO = 0.02
-BOUNDS_MARGIN_FRAC = 0.05
+BOUNDS_MARGIN_FRAC = 0.12
 FN_PENALTY = 1.6
 
 
@@ -67,7 +67,9 @@ def doc_gate_score(
     neg_prompts: np.ndarray,
     dim: int,
 ) -> dict[str, Any]:
-    rgb = cv2.cvtColor(cv2.resize(bgr, (256, 256), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    bh, bw = bgr.shape[:2]
+    interp = cv2.INTER_AREA if (bw > 256 or bh > 256) else cv2.INTER_LINEAR
+    rgb = cv2.cvtColor(cv2.resize(bgr, (256, 256), interpolation=interp), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     inp = np.transpose(rgb, (2, 0, 1))[None, ...].astype(np.float32)
     emb = sess.run([out_name], {in_name: inp})[0][0].astype(np.float64)
     if emb.shape[0] != dim:
@@ -425,7 +427,7 @@ def eval_vs_gt_mask(crop_report: dict[str, Any], gt_bool: np.ndarray) -> dict[st
         pred_full = cv2.resize(probs_c.astype(np.float32), (gw, gh), interpolation=cv2.INTER_LINEAR) > 0.5
         mask_gt_iou = _binary_iou(pred_full, gt_bool)
     quad_gt_iou = 0.0
-    qn = crop_report.get("quad_norm")
+    qn = crop_report.get("_quad_norm_exact") or crop_report.get("quad_norm")
     if qn and len(qn) == 4:
         poly = np.zeros((gh, gw), dtype=np.uint8)
         pts = np.round(np.array([[p[0] * gw, p[1] * gh] for p in qn])).astype(np.int32)
@@ -450,7 +452,10 @@ def eval_mask_crop(
     rgb = cv2.cvtColor(cv2.resize(bgr, (mw, mh), interpolation=interp), cv2.COLOR_BGR2RGB).astype(np.float32)
     inp = np.transpose((rgb - FS_MEAN) / FS_STD, (2, 0, 1))[None, ...].astype(np.float32)
     probs = sess.run([out_name], {in_name: inp})[0][0, 0]
-    probs_c = np.where(np.isfinite(probs), np.clip(probs, 0.0, 1.0), 0.0).astype(np.float64)
+    probs_clean = np.where(np.isfinite(probs), probs, 0.0).astype(np.float64)
+    if float(probs_clean.min()) < -0.01 or float(probs_clean.max()) > 1.01:
+        probs_clean = 1.0 / (1.0 + np.exp(-np.clip(probs_clean, -30.0, 30.0)))
+    probs_c = np.clip(probs_clean, 0.0, 1.0)
 
     prob_u8 = np.clip(np.round(probs_c * 255.0), 0, 255).astype(np.uint8)
     prob_smooth = cv2.GaussianBlur(prob_u8, (3, 3), 0)
@@ -502,19 +507,21 @@ def eval_mask_crop(
 
     if best_quad is None:
         _, bin_u8 = cv2.threshold(prob_smooth, 0.50 * 255.0, 255, cv2.THRESH_BINARY)
-        contour = _biggest_contour(bin_u8)
+        cleaned = cv2.morphologyEx(bin_u8, cv2.MORPH_OPEN, k_open)
+        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, k_close)
+        contour = _biggest_contour(cleaned)
         if contour is not None and len(contour) >= 3:
             best_quad = _min_area_rect_clamped(contour, mw, mh)
 
     if best_quad is None:
-        return {"found": False, "convex": False, "mask_iou": 0.0, "soft_iou": 0.0}
+        return {"found": False, "convex": False, "mask_iou": 0.0, "soft_iou": 0.0, "_probs_c": probs_c}
 
     clamped_final = _clamp_near_bounds(best_quad, mw, mh, BOUNDS_MARGIN_FRAC)
     if clamped_final is None:
-        return {"found": False, "convex": False, "mask_iou": 0.0, "soft_iou": 0.0}
+        return {"found": False, "convex": False, "mask_iou": 0.0, "soft_iou": 0.0, "_probs_c": probs_c}
     ordered_final = _order_quad_cw(clamped_final)
     if _polygon_area(ordered_final) < MIN_AREA_RATIO * float(mw * mh) or not _is_convex_quad(ordered_final):
-        return {"found": False, "convex": False, "mask_iou": 0.0, "soft_iou": 0.0}
+        return {"found": False, "convex": False, "mask_iou": 0.0, "soft_iou": 0.0, "_probs_c": probs_c}
 
     poly = np.zeros((mh, mw), dtype=np.uint8)
     cv2.fillPoly(poly, [np.round(ordered_final).astype(np.int32)], 1)
@@ -528,6 +535,7 @@ def eval_mask_crop(
         "mask_iou": round(mask_iou, 4),
         "soft_iou": round(best_score, 4),
         "quad_norm": [[round(p[0] / mw, 3), round(p[1] / mh, 3)] for p in ordered_final],
+        "_quad_norm_exact": [[(p[0] + 0.5) / mw, (p[1] + 0.5) / mh] for p in ordered_final],
         "_probs_c": probs_c,
     }
 
@@ -543,8 +551,10 @@ def dual_head_doc_score(
     bgr: np.ndarray,
     img_size: int = 256,
 ) -> dict[str, Any]:
+    bh, bw = bgr.shape[:2]
+    interp = cv2.INTER_AREA if (bw > img_size or bh > img_size) else cv2.INTER_LINEAR
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    resized = cv2.resize(rgb, (img_size, img_size), interpolation=cv2.INTER_AREA).astype(np.float32)
+    resized = cv2.resize(rgb, (img_size, img_size), interpolation=interp).astype(np.float32)
     norm = (resized - FS_MEAN) / FS_STD
     inp = np.ascontiguousarray(np.transpose(norm, (2, 0, 1))[None, ...], dtype=np.float32)
     outs = sess.run([probs_out, doc_out], {in_name: inp})
