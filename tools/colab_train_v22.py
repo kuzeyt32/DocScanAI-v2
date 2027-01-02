@@ -42,6 +42,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+# Prevent OpenCV/OpenCL thread-pool mutex deadlocks across Linux DataLoader fork()!
+cv2.setNumThreads(0)
+try:
+    cv2.ocl.setUseOpenCL(False)
+except Exception:
+    pass
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 import augment_hard_cases as aug_hc  # noqa: E402
