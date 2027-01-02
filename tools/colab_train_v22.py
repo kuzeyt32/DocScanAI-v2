@@ -471,6 +471,36 @@ class ModelEMA:
                     v.copy_(msd[k])
 
 
+def compute_selection_score(
+    mean_iou: float,
+    p10_iou: float,
+    miss50_rate: float,
+    neg_fp: float,
+    dual_head: bool = False,
+    doc_fpr: float = 0.0,
+    doc_fnr: float = 0.0,
+) -> float:
+    """Tail-protected checkpoint selection score penalizing bimodal 0.0000 misses."""
+    return (
+        mean_iou
+        + 0.10 * p10_iou
+        - 0.35 * miss50_rate
+        - 2.0 * neg_fp
+        - (0.15 * (doc_fpr + doc_fnr) if dual_head else 0.0)
+    )
+
+
+def compute_kd_loss(student_logits, teacher_probs):
+    """Clean-room soft-label binary cross-entropy distillation loss (handles spatial resize)."""
+    import torch.nn.functional as F
+
+    tp = teacher_probs.float()
+    sl = student_logits.float()
+    if tp.shape[-2:] != sl.shape[-2:]:
+        tp = F.interpolate(tp, size=sl.shape[-2:], mode="area")
+    return F.binary_cross_entropy_with_logits(sl, tp.clamp(0.0, 1.0))
+
+
 def compute_seg_loss(
     m_log,
     y_m,
@@ -738,9 +768,11 @@ def train_one(
     cc0_textures_ram: list[np.ndarray],
     scene_jpegs_ram: list[bytes],
     args: argparse.Namespace,
-) -> None:
+    teacher_ckpt_override: Path | None = None,
+) -> Path | None:
     import torch
     import torch.nn as nn
+    import torch.nn.functional as F
     from torch.utils.data import DataLoader
 
     use_cuda = torch.cuda.is_available() and not args.dry_run
@@ -825,6 +857,30 @@ def train_one(
     doc_pos_w = torch.tensor([neg_tr / max(1, pos_tr)], device=device, dtype=torch.float32)
     bce_doc = nn.BCEWithLogitsLoss(pos_weight=doc_pos_w)
     boundary_w = float(getattr(args, "boundary_weight", 1.5))
+    kd_weight = float(getattr(args, "kd_weight", 0.25)) if dual_head else 0.0
+    teacher_ckpt = teacher_ckpt_override or getattr(args, "teacher_ckpt", None)
+    teacher_net = None
+    teacher_img_size = 512
+    teacher_used = None
+    if dual_head and kd_weight > 0.0 and teacher_ckpt is not None:
+        t_path = Path(teacher_ckpt)
+        if t_path.is_file():
+            t_ck = torch.load(t_path, map_location="cpu", weights_only=False)
+            t_enc = t_ck.get("encoder_name", getattr(args, "stage2_encoder", "mobilenetv4_conv_medium.e500_r256_in1k"))
+            teacher_img_size = int(t_ck.get("img_size", 512))
+            teacher_net = build_student_model(t_enc, False, 128, 48).to(device)
+            teacher_net.load_state_dict(t_ck["model"])
+            teacher_net.eval()
+            for p in teacher_net.parameters():
+                p.requires_grad_(False)
+            if use_cuda:
+                teacher_net = teacher_net.to(memory_format=torch.channels_last)
+            teacher_used = str(t_path)
+            print(f"  [KD] Enabled clean-room teacher={t_path.name} ({t_enc}, {teacher_img_size}px, kd_weight={kd_weight:.2f})")
+        elif args.dry_run:
+            print(f"  [KD] Skipping missing teacher in dry-run: {t_path}")
+        else:
+            print(f"  [KD] Warning: teacher checkpoint not found ({t_path}); training without KD")
 
     if args.dry_run:
         model.train()
@@ -856,7 +912,7 @@ def train_one(
                 tmp_w16 = Path(td) / f"{target_name}_dryrun_w16.onnx"
                 info = export_w16_with_xnnpack_audit(ema.ema, img_size, dual_head, tmp_w16)
                 print(f"  [DRY-RUN EXPORT PASS] {target_name}: {info['w16_mb']} MB, shapes={info['output_shapes']}")
-        return
+        return None
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     last_ckpt = OUT_DIR / f"{target_name}_{run_tag}_last.pt"
@@ -888,10 +944,9 @@ def train_one(
         best_score = float(ck_l.get("best_score", -1e9))
         print(f"  Resumed {target_name} from epoch {start_epoch - 1} (best_score={best_score:.4f})")
 
-    def eval_net(net) -> tuple[float, float, float, float]:
+    def eval_net(net) -> tuple[float, float, float, float, float, float]:
         net.eval()
-        pos_iou_sum = torch.zeros((), device=device, dtype=torch.float64)
-        pos_cnt = torch.zeros((), device=device, dtype=torch.long)
+        pos_ious: list[float] = []
         neg_fp_sum = torch.zeros((), device=device, dtype=torch.float64)
         neg_cnt = torch.zeros((), device=device, dtype=torch.long)
         doc_fp_t = torch.zeros((), device=device, dtype=torch.long)
@@ -915,8 +970,8 @@ def train_one(
                 inter = (pred & tgt).sum(dim=(1, 2, 3)).double()
                 union = (pred | tgt).sum(dim=(1, 2, 3)).double()
                 ious = torch.where(union > 0, inter / union.clamp(min=1.0), torch.zeros_like(inter))
-                pos_iou_sum += torch.where(is_pos, ious, torch.zeros_like(ious)).sum()
-                pos_cnt += is_pos.sum()
+                if bool(is_pos.any().item()):
+                    pos_ious.extend(ious[is_pos].cpu().tolist())
 
                 neg_fp = pred.float().mean(dim=(1, 2, 3)).double()
                 neg_fp_sum += torch.where(is_neg, neg_fp, torch.zeros_like(neg_fp)).sum()
@@ -928,13 +983,15 @@ def train_one(
                     doc_fn_t += (is_pos & (d_prob < 0.55)).sum()
                     doc_fp_t += (is_neg & (d_prob >= 0.45)).sum()
 
-        pn = int(pos_cnt.item())
+        pn = len(pos_ious)
         nn_ = int(neg_cnt.item())
-        mean_iou = float(pos_iou_sum.item() / pn) if pn > 0 else 0.0
+        mean_iou = float(np.mean(pos_ious)) if pn > 0 else 0.0
+        p10_iou = float(np.percentile(pos_ious, 10)) if pn > 0 else 0.0
+        miss50_rate = float(sum(1 for v in pos_ious if v < 0.50) / pn) if pn > 0 else 0.0
         mean_neg = float(neg_fp_sum.item() / nn_) if nn_ > 0 else 0.0
         doc_fpr = (int(doc_fp_t.item()) / nn_) if (dual_head and nn_ > 0) else 0.0
         doc_fnr = (int(doc_fn_t.item()) / pn) if (dual_head and pn > 0) else 0.0
-        return mean_iou, mean_neg, doc_fpr, doc_fnr
+        return mean_iou, p10_iou, miss50_rate, mean_neg, doc_fpr, doc_fnr
 
     for ep in range(start_epoch, args.epochs + 1):
         t0 = time.time()
@@ -952,13 +1009,22 @@ def train_one(
                 out = train_net(x)
                 m_log = out[0] if dual_head else out
                 loss = compute_seg_loss(
-                m_log, y_m, y_d, bce_none,
-                neg_ohem_frac=neg_ohem_frac,
-                boundary_weight=boundary_w,
-                neg_weight=neg_weight,
-            )
+                    m_log, y_m, y_d, bce_none,
+                    neg_ohem_frac=neg_ohem_frac,
+                    boundary_weight=boundary_w,
+                    neg_weight=neg_weight,
+                )
                 if dual_head:
                     loss = loss + 0.35 * bce_doc(out[1].float(), y_d.float())
+                    if teacher_net is not None and kd_weight > 0.0:
+                        with torch.no_grad():
+                            tx = x
+                            if x.shape[-2:] != (teacher_img_size, teacher_img_size):
+                                tx = F.interpolate(x, size=(teacher_img_size, teacher_img_size), mode="bilinear", align_corners=False)
+                            if use_cuda:
+                                tx = tx.to(memory_format=torch.channels_last)
+                            t_prob = torch.sigmoid(teacher_net(tx).float())
+                        loss = loss + kd_weight * compute_kd_loss(m_log, t_prob)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -971,23 +1037,41 @@ def train_one(
         sched.step()
         loss_sum = float(loss_sum_t.item())
 
-        r_iou, r_neg, r_fpr, r_fnr = eval_net(model)
-        e_iou, e_neg, e_fpr, e_fnr = eval_net(ema.ema)
-        r_score = r_iou - 2.0 * r_neg - (0.15 * (r_fpr + r_fnr) if dual_head else 0.0)
-        e_score = e_iou - 2.0 * e_neg - (0.15 * (e_fpr + e_fnr) if dual_head else 0.0)
+        r_iou, r_p10, r_miss, r_neg, r_fpr, r_fnr = eval_net(model)
+        e_iou, e_p10, e_miss, e_neg, e_fpr, e_fnr = eval_net(ema.ema)
+        r_score = compute_selection_score(r_iou, r_p10, r_miss, r_neg, dual_head, r_fpr, r_fnr)
+        e_score = compute_selection_score(e_iou, e_p10, e_miss, e_neg, dual_head, e_fpr, e_fnr)
         use_ema = e_score >= r_score
-        mean_iou, mean_neg, doc_fpr, doc_fnr, score = (
-            (e_iou, e_neg, e_fpr, e_fnr, e_score) if use_ema else (r_iou, r_neg, r_fpr, r_fnr, r_score)
+        mean_iou, p10_iou, miss50_rate, mean_neg, doc_fpr, doc_fnr, score = (
+            (e_iou, e_p10, e_miss, e_neg, e_fpr, e_fnr, e_score)
+            if use_ema
+            else (r_iou, r_p10, r_miss, r_neg, r_fpr, r_fnr, r_score)
         )
         tag = "ema" if use_ema else "raw"
         doc_str = f" | docFPR={doc_fpr:.4f} docFNR={doc_fnr:.4f}" if dual_head else ""
-        print(f"  Ep {ep:02d}/{args.epochs} [{tag}] | loss={loss_sum/max(1,len(train_loader)):.4f} | valIoU={mean_iou:.4f} | negFP={mean_neg:.4f}{doc_str} | {time.time()-t0:.1f}s")
+        print(
+            f"  Ep {ep:02d}/{args.epochs} [{tag}] | loss={loss_sum/max(1,len(train_loader)):.4f} | "
+            f"valIoU={mean_iou:.4f} p10={p10_iou:.4f} miss50={miss50_rate:.4f} | negFP={mean_neg:.4f}{doc_str} | {time.time()-t0:.1f}s"
+        )
 
         if score > best_score:
             best_score = score
             chosen = ema.ema.state_dict() if use_ema else model.state_dict()
             _atomic_torch_save(
-                {"encoder_name": encoder_name, "model": chosen, "used": tag, "val_iou": mean_iou, "neg_fp": mean_neg, "doc_fpr": doc_fpr, "doc_fnr": doc_fnr, "epoch": ep, "best_score": best_score},
+                {
+                    "encoder_name": encoder_name,
+                    "img_size": img_size,
+                    "model": chosen,
+                    "used": tag,
+                    "val_iou": mean_iou,
+                    "p10_iou": p10_iou,
+                    "miss50_rate": miss50_rate,
+                    "neg_fp": mean_neg,
+                    "doc_fpr": doc_fpr,
+                    "doc_fnr": doc_fnr,
+                    "epoch": ep,
+                    "best_score": best_score,
+                },
                 best_ckpt,
             )
             print(f"    -> New best saved ({best_score:.4f}, {tag})")
@@ -1013,14 +1097,22 @@ def train_one(
         "best_epoch": ck["epoch"],
         "best_used": ck.get("used", "raw"),
         "val_iou": round(ck["val_iou"], 4),
+        "p10_iou": round(ck.get("p10_iou", 0.0), 4),
+        "miss50_rate": round(ck.get("miss50_rate", 0.0), 4),
         "neg_fp": round(ck["neg_fp"], 5),
         "export": export_info,
     }
     if dual_head:
         metrics["doc_fpr"] = round(ck.get("doc_fpr", 0.0), 5)
         metrics["doc_fnr"] = round(ck.get("doc_fnr", 0.0), 5)
+        metrics["kd_weight"] = kd_weight
+        metrics["teacher_used"] = teacher_used
     out_metrics.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    print(f"  DONE {target_name}: bestIoU={metrics['val_iou']} negFP={metrics['neg_fp']} -> {out_w16} ({export_info['w16_mb']} MB)")
+    print(
+        f"  DONE {target_name}: bestIoU={metrics['val_iou']} p10={metrics['p10_iou']} "
+        f"miss50={metrics['miss50_rate']} negFP={metrics['neg_fp']} -> {out_w16} ({export_info['w16_mb']} MB)"
+    )
+    return best_ckpt
 
 
 def main() -> int:
@@ -1036,6 +1128,8 @@ def main() -> int:
     ap.add_argument("--neg-weight", type=float, default=-1.0, help="Negative seg loss weight (-1 = auto: 0.85 live256 / 0.65 stage2_512)")
     ap.add_argument("--neg-ohem-frac", type=float, default=0.10, help="Top hard-pixel fraction for negative OHEM BCE")
     ap.add_argument("--run-tag", default="v223", help="Checkpoint/ONNX version suffix on Drive (prevents overwriting v222)")
+    ap.add_argument("--kd-weight", type=float, default=0.25, help="Clean-room Stage-2->live256 KD BCE weight (0 disables)")
+    ap.add_argument("--teacher-ckpt", type=Path, default=None, help="Optional Stage-2 .pt teacher checkpoint for live256 KD")
     ap.add_argument("--resume", action="store_true", default=False)
     ap.add_argument("--compile", action="store_true", default=False, help="Enable torch.compile on CUDA for faster A100/L4 epochs")
     ap.add_argument("--dry-run", action="store_true", default=False)
@@ -1061,17 +1155,24 @@ def main() -> int:
         scene_jpegs_ram = preload_scene_jpegs_ram(train_scene_bgs)
 
         if args.dry_run:
-            if args.target in ("live256", "both"):
-                train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
             if args.target in ("stage2_512", "both"):
                 train_one("stage2_512_mnv4", args.stage2_encoder, 512, False, 128, 48, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
+            if args.target in ("live256", "both"):
+                train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
             print("DRY-RUN COMPLETE: OK!")
             return 0
 
-        if args.target in ("live256", "both"):
-            train_one("live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
+        # Train Stage-2 first when --target both so live_student_256 can self-distill from it automatically.
+        stage2_best: Path | None = None
         if args.target in ("stage2_512", "both"):
-            train_one("stage2_512_mnv4", args.stage2_encoder, 512, False, 128, 48, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
+            stage2_best = train_one("stage2_512_mnv4", args.stage2_encoder, 512, False, 128, 48, train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args)
+        if args.target in ("live256", "both"):
+            auto_teacher = args.teacher_ckpt or (stage2_best if (args.target == "both" and args.kd_weight > 0.0) else None)
+            train_one(
+                "live_student_256", "mobilenetv4_conv_small.e3600_r256_in1k", 256, True, 64, 32,
+                train_pairs, val_pairs, cc0_textures_ram, scene_jpegs_ram, args,
+                teacher_ckpt_override=auto_teacher,
+            )
     except KeyboardInterrupt:
         interrupted = True
         print("\nManual interrupt (KeyboardInterrupt) — keeping Colab GPU alive!")

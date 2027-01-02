@@ -178,6 +178,21 @@ class TestV222Pipeline(unittest.TestCase):
         l_half = float(trainer.compute_seg_loss(logits_pos, ym_neg, yd_neg, bce_none, neg_weight=0.5).item())
         self.assertAlmostEqual(l_half, 0.5 * l_full, places=5)
 
+    def test_selection_score_penalizes_bimodal_zeros(self) -> None:
+        balanced = trainer.compute_selection_score(mean_iou=0.955, p10_iou=0.89, miss50_rate=0.0, neg_fp=0.0)
+        bimodal = trainer.compute_selection_score(mean_iou=0.970, p10_iou=0.00, miss50_rate=0.14, neg_fp=0.0)
+        self.assertGreater(balanced, bimodal)
+
+    def test_compute_kd_loss_resizes_and_backprops(self) -> None:
+        torch.manual_seed(11)
+        student_logits = torch.randn(2, 1, 256, 256, requires_grad=True)
+        teacher_probs = torch.sigmoid(torch.randn(2, 1, 512, 512))
+        loss = trainer.compute_kd_loss(student_logits, teacher_probs)
+        self.assertTrue(torch.isfinite(loss).item())
+        loss.backward()
+        self.assertTrue(torch.isfinite(student_logits.grad).all().item())
+        self.assertGreater(float(student_logits.grad.abs().max().item()), 0.0)
+
     def test_denylist_and_uvdoc_manifest_integrity(self) -> None:
         dl = json.loads((REPO_ROOT / "tools" / "v22_denylist.json").read_text(encoding="utf-8"))
         excl_b = {b.lower() for b in dl.get("excluded_buckets", [])}
